@@ -170,12 +170,8 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                 );
                 SessionHandle =
                     $"{Desktop}/session/{SenderOf(request)}/{options["session_handle_token"].GetString()}";
-                Respond(
-                    context,
-                    request,
-                    options,
-                    CreateSessionResponse,
-                    (ref MessageWriter w) => WriteString(ref w, "session_handle", SessionHandle)
+                Respond(context, request, options, CreateSessionResponse, (ref MessageWriter w) =>
+                    WriteString(ref w, "session_handle", SessionHandle)
                 );
                 break;
             }

@@ -66,8 +66,7 @@ public sealed partial class ScreenCastPortal : IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
-        string address =
-            DBusAddress.Session
+        string address = DBusAddress.Session
             ?? throw new PortalException(
                 "No D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is not set)."
             );
@@ -134,8 +133,7 @@ public sealed partial class ScreenCastPortal : IAsyncDisposable
                 cancellationToken
             )
             .ConfigureAwait(false);
-        string session =
-            PortalRequests.String(created, "session_handle")
+        string session = PortalRequests.String(created, "session_handle")
             ?? PortalRequests.SessionPath(_connection, sessionToken);
 
         ScreenCastSession started = new(

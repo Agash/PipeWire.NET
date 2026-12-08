@@ -246,8 +246,8 @@ public sealed class GraphSurfaceTests
         );
 
         PipeWireModule details = await reg.ReadModuleDetailsAsync(factoryModule.Id, cts.Token);
-        string args =
-            details.Properties.GetValueOrDefault(PipeWireKeys.MODULE_ARGS) ?? string.Empty;
+        string args = details.Properties.GetValueOrDefault(PipeWireKeys.MODULE_ARGS)
+            ?? string.Empty;
         bool passiveAllowed = System.Text.RegularExpressions.Regex.IsMatch(
             args,
             @"allow\.link\.passive\s*[=:]\s*true",

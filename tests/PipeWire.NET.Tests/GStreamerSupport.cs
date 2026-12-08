@@ -91,8 +91,7 @@ internal sealed class GstTestSource : IAsyncDisposable
             $"stream-properties=props,node.name={nodeName},media.class={mediaClass}"
         );
 
-        var proc =
-            Process.Start(psi)
+        var proc = Process.Start(psi)
             ?? throw new InvalidOperationException("Failed to start gst-launch-1.0.");
         var source = new GstTestSource(proc);
         try
@@ -209,8 +208,7 @@ internal sealed class GstTestSource : IAsyncDisposable
         AppendBranch(psi, video.Head, video.Node, "Video/Source", asyncStateChange: false);
         AppendBranch(psi, audio.Head, audio.Node, "Audio/Source", asyncStateChange: false);
 
-        Process proc =
-            Process.Start(psi)
+        Process proc = Process.Start(psi)
             ?? throw new InvalidOperationException("Failed to start gst-launch-1.0.");
         var source = new GstTestSource(proc);
         try

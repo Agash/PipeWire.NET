@@ -82,9 +82,8 @@ public sealed partial class ScreenCastSession : IAsyncDisposable
         }
 
         return await _connection
-            .CallMethodAsync(
-                call,
-                static (message, _) => message.GetBodyReader().ReadHandle<SafeFileHandle>()
+            .CallMethodAsync(call, static (message, _) =>
+                message.GetBodyReader().ReadHandle<SafeFileHandle>()
             )
             .WaitAsync(cancellationToken)
             .ConfigureAwait(false);

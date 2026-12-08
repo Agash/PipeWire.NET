@@ -86,8 +86,8 @@ internal sealed class CliTool
         foreach (string a in args)
             psi.ArgumentList.Add(a);
 
-        using Process proc =
-            Process.Start(psi) ?? throw new InvalidOperationException($"failed to start {Path}");
+        using Process proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"failed to start {Path}");
 
         Task<string> stdout = proc.StandardOutput.ReadToEndAsync(cancellationToken);
         Task<string> stderr = proc.StandardError.ReadToEndAsync(cancellationToken);

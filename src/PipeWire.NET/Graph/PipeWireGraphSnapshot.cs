@@ -68,77 +68,57 @@ public sealed class PipeWireGraphSnapshot
     private object? _objectsByIdLock;
 
     private FrozenDictionary<uint, PipeWireNode> NodesById =>
-        LazyInitializer.EnsureInitialized(
-            ref _nodesById,
-            ref _nodesByIdLock,
-            () => Nodes.ToFrozenDictionary(static n => n.NodeId)
+        LazyInitializer.EnsureInitialized(ref _nodesById, ref _nodesByIdLock, () =>
+            Nodes.ToFrozenDictionary(static n => n.NodeId)
         );
 
     private FrozenDictionary<uint, PipeWirePort> PortsById =>
-        LazyInitializer.EnsureInitialized(
-            ref _portsById,
-            ref _portsByIdLock,
-            () => Ports.ToFrozenDictionary(static p => p.PortId)
+        LazyInitializer.EnsureInitialized(ref _portsById, ref _portsByIdLock, () =>
+            Ports.ToFrozenDictionary(static p => p.PortId)
         );
 
     private FrozenDictionary<uint, PipeWireLink> LinksById =>
-        LazyInitializer.EnsureInitialized(
-            ref _linksById,
-            ref _linksByIdLock,
-            () => Links.ToFrozenDictionary(static l => l.LinkId)
+        LazyInitializer.EnsureInitialized(ref _linksById, ref _linksByIdLock, () =>
+            Links.ToFrozenDictionary(static l => l.LinkId)
         );
 
     private FrozenDictionary<uint, ImmutableArray<PipeWireLink>> LinksByNode =>
-        LazyInitializer.EnsureInitialized(
-            ref _linksByNode,
-            ref _linksByNodeLock,
-            () =>
-                Links
-                    .SelectMany(l =>
-                        new[] { (Node: l.InputNodeId, Link: l), (Node: l.OutputNodeId, Link: l) }
-                    )
-                    .GroupBy(static x => x.Node)
-                    .ToFrozenDictionary(
-                        static g => g.Key,
-                        static g => g.Select(static x => x.Link).Distinct().ToImmutableArray()
-                    )
+        LazyInitializer.EnsureInitialized(ref _linksByNode, ref _linksByNodeLock, () =>
+            Links
+                .SelectMany(l =>
+                    new[] { (Node: l.InputNodeId, Link: l), (Node: l.OutputNodeId, Link: l) }
+                )
+                .GroupBy(static x => x.Node)
+                .ToFrozenDictionary(
+                    static g => g.Key,
+                    static g => g.Select(static x => x.Link).Distinct().ToImmutableArray()
+                )
         );
 
     private FrozenDictionary<uint, ImmutableArray<PipeWirePort>> PortsByNode =>
-        LazyInitializer.EnsureInitialized(
-            ref _portsByNode,
-            ref _portsByNodeLock,
-            () =>
-                Ports
-                    .GroupBy(static p => p.NodeId)
-                    .ToFrozenDictionary(static g => g.Key, static g => g.ToImmutableArray())
+        LazyInitializer.EnsureInitialized(ref _portsByNode, ref _portsByNodeLock, () =>
+            Ports
+                .GroupBy(static p => p.NodeId)
+                .ToFrozenDictionary(static g => g.Key, static g => g.ToImmutableArray())
         );
 
     private FrozenDictionary<uint, ImmutableArray<PipeWireLink>> InputLinksByPort =>
-        LazyInitializer.EnsureInitialized(
-            ref _inputLinksByPort,
-            ref _inputLinksByPortLock,
-            () =>
-                Links
-                    .GroupBy(static l => l.InputPortId)
-                    .ToFrozenDictionary(static g => g.Key, static g => g.ToImmutableArray())
+        LazyInitializer.EnsureInitialized(ref _inputLinksByPort, ref _inputLinksByPortLock, () =>
+            Links
+                .GroupBy(static l => l.InputPortId)
+                .ToFrozenDictionary(static g => g.Key, static g => g.ToImmutableArray())
         );
 
     private FrozenDictionary<uint, ImmutableArray<PipeWireLink>> OutputLinksByPort =>
-        LazyInitializer.EnsureInitialized(
-            ref _outputLinksByPort,
-            ref _outputLinksByPortLock,
-            () =>
-                Links
-                    .GroupBy(static l => l.OutputPortId)
-                    .ToFrozenDictionary(static g => g.Key, static g => g.ToImmutableArray())
+        LazyInitializer.EnsureInitialized(ref _outputLinksByPort, ref _outputLinksByPortLock, () =>
+            Links
+                .GroupBy(static l => l.OutputPortId)
+                .ToFrozenDictionary(static g => g.Key, static g => g.ToImmutableArray())
         );
 
     private FrozenDictionary<uint, IPipeWireObject> ObjectsById =>
-        LazyInitializer.EnsureInitialized(
-            ref _objectsById,
-            ref _objectsByIdLock,
-            () => Objects.ToFrozenDictionary(static o => o.Id)
+        LazyInitializer.EnsureInitialized(ref _objectsById, ref _objectsByIdLock, () =>
+            Objects.ToFrozenDictionary(static o => o.Id)
         );
 
     /// <summary>
@@ -284,8 +264,7 @@ public sealed class PipeWireGraphSnapshot
     /// <summary>Looks up any object by id, whatever kind it is.</summary>
     public bool TryGetObject(uint id, [NotNullWhen(true)] out IPipeWireObject? value)
     {
-        value =
-            GetNode(id)
+        value = GetNode(id)
             ?? (IPipeWireObject?)GetPort(id)
             ?? GetLink(id)
             ?? ObjectsById.GetValueOrDefault(id);

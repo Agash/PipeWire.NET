@@ -1068,15 +1068,13 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
 
         PipeWireGraphSnapshot graph = Current;
 
-        PipeWirePort output =
-            graph.GetPort(outputPortId)
+        PipeWirePort output = graph.GetPort(outputPortId)
             ?? throw new ArgumentException(
                 $"{outputPortId} is not a port in the current graph.",
                 nameof(outputPortId)
             );
 
-        PipeWirePort input =
-            graph.GetPort(inputPortId)
+        PipeWirePort input = graph.GetPort(inputPortId)
             ?? throw new ArgumentException(
                 $"{inputPortId} is not a port in the current graph.",
                 nameof(inputPortId)
@@ -1470,8 +1468,7 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        PipeWireNode node =
-            Current.GetNode(nodeId)
+        PipeWireNode node = Current.GetNode(nodeId)
             ?? throw new ArgumentException(
                 $"{nodeId} is not a node in the current graph.",
                 nameof(nodeId)
@@ -1498,8 +1495,7 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        PipeWireDevice device =
-            Current.GetDevice(deviceId)
+        PipeWireDevice device = Current.GetDevice(deviceId)
             ?? throw new ArgumentException(
                 $"{deviceId} is not a device in the current graph.",
                 nameof(deviceId)
@@ -1531,8 +1527,7 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        PipeWireClient client =
-            Current.GetClient(clientId)
+        PipeWireClient client = Current.GetClient(clientId)
             ?? throw new ArgumentException(
                 $"{clientId} is not a client in the current graph.",
                 nameof(clientId)
@@ -1564,8 +1559,7 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        PipeWirePort port =
-            Current.GetPort(portId)
+        PipeWirePort port = Current.GetPort(portId)
             ?? throw new ArgumentException(
                 $"{portId} is not a port in the current graph.",
                 nameof(portId)
@@ -1664,8 +1658,7 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        PipeWireLink link =
-            Current.GetLink(linkId)
+        PipeWireLink link = Current.GetLink(linkId)
             ?? throw new ArgumentException(
                 $"{linkId} is not a link in the current graph.",
                 nameof(linkId)
@@ -1918,69 +1911,58 @@ public sealed partial class PipeWireRegistry : IDisposable, IAsyncDisposable
         bool replaced;
         if (_sources.TryGetValue(id, out PipeWireNode? node))
         {
-            replaced = TryReplace(
-                node.Properties,
-                merged =>
-                    _sources[id] = PipeWireGlobalParser.ParseNode(
-                        id,
-                        node.Permissions,
-                        node.InterfaceVersion,
-                        merged
-                    )
+            replaced = TryReplace(node.Properties, merged =>
+                _sources[id] = PipeWireGlobalParser.ParseNode(
+                    id,
+                    node.Permissions,
+                    node.InterfaceVersion,
+                    merged
+                )
             );
         }
         else if (_ports.TryGetValue(id, out PipeWirePort? port))
         {
-            replaced = TryReplace(
-                port.Properties,
-                merged =>
-                {
-                    if (
-                        PipeWireGlobalParser.TryParsePort(
-                            id,
-                            port.Permissions,
-                            port.InterfaceVersion,
-                            merged,
-                            out PipeWirePort? rebuilt,
-                            out _,
-                            out _
-                        )
+            replaced = TryReplace(port.Properties, merged =>
+            {
+                if (
+                    PipeWireGlobalParser.TryParsePort(
+                        id,
+                        port.Permissions,
+                        port.InterfaceVersion,
+                        merged,
+                        out PipeWirePort? rebuilt,
+                        out _,
+                        out _
                     )
-                        _ports[id] = rebuilt!;
-                }
-            );
+                )
+                    _ports[id] = rebuilt!;
+            });
         }
         else if (_links.TryGetValue(id, out PipeWireLink? link))
         {
-            replaced = TryReplace(
-                link.Properties,
-                merged =>
-                {
-                    if (
-                        PipeWireGlobalParser.TryParseLink(
-                            id,
-                            link.Permissions,
-                            link.InterfaceVersion,
-                            merged,
-                            out PipeWireLink? rebuilt,
-                            out _,
-                            out _
-                        )
+            replaced = TryReplace(link.Properties, merged =>
+            {
+                if (
+                    PipeWireGlobalParser.TryParseLink(
+                        id,
+                        link.Permissions,
+                        link.InterfaceVersion,
+                        merged,
+                        out PipeWireLink? rebuilt,
+                        out _,
+                        out _
                     )
-                        _links[id] = rebuilt!;
-                }
-            );
+                )
+                    _links[id] = rebuilt!;
+            });
         }
         else if (_objects.TryGetValue(id, out IPipeWireObject? other))
         {
-            replaced = TryReplace(
-                other.Properties,
-                merged =>
-                {
-                    if (RebuildOther(other, merged) is { } rebuilt)
-                        _objects[id] = rebuilt;
-                }
-            );
+            replaced = TryReplace(other.Properties, merged =>
+            {
+                if (RebuildOther(other, merged) is { } rebuilt)
+                    _objects[id] = rebuilt;
+            });
         }
         else
         {

@@ -387,8 +387,8 @@ public sealed class PipeWireAudioOutput : IDisposable, IAsyncDisposable
         d->chunk->size = 0;
 
         var samples = new Span<byte>(d->data, max);
-        int written =
-            FillSamples?.Invoke(this, samples, fmt.SampleRate, fmt.Channels, fmt.Format) ?? 0;
+        int written = FillSamples?.Invoke(this, samples, fmt.SampleRate, fmt.Channels, fmt.Format)
+            ?? 0;
         written = Math.Clamp(written, 0, max);
 
         // Down to a whole number of frames. A producer that returns a byte count mid-frame would
@@ -477,8 +477,7 @@ public sealed class PipeWireAudioOutput : IDisposable, IAsyncDisposable
     /// <exception cref="PipeWireException">The stream reached its error state instead.</exception>
     public Task WaitForStreamingAsync(CancellationToken cancellationToken = default)
     {
-        PipeWireStreamCore core =
-            _core
+        PipeWireStreamCore core = _core
             ?? throw new InvalidOperationException(
                 "Connect before waiting for the stream to start."
             );
@@ -501,8 +500,8 @@ public sealed class PipeWireAudioOutput : IDisposable, IAsyncDisposable
     /// <exception cref="PipeWireException">The stream reached its error state instead.</exception>
     public Task<uint> WaitForNodeIdAsync(CancellationToken cancellationToken = default)
     {
-        PipeWireStreamCore core =
-            _core ?? throw new InvalidOperationException("Connect before waiting for the node id.");
+        PipeWireStreamCore core = _core
+            ?? throw new InvalidOperationException("Connect before waiting for the node id.");
 
         return core.WaitForNodeIdAsync(cancellationToken);
     }
@@ -541,8 +540,8 @@ public sealed class PipeWireAudioOutput : IDisposable, IAsyncDisposable
         if (values.IsEmpty)
             throw new ArgumentException("a control needs at least one value.", nameof(values));
 
-        PipeWireStreamCore core =
-            _core ?? throw new InvalidOperationException("Connect before setting a control.");
+        PipeWireStreamCore core = _core
+            ?? throw new InvalidOperationException("Connect before setting a control.");
 
         core.SetControl(id, values, cancellationToken);
     }
