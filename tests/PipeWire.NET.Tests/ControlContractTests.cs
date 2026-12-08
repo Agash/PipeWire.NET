@@ -408,20 +408,16 @@ public sealed class ControlContractTests : PipeWireTestBase
         var snapshot = new PipeWireGraphSnapshot(1, [], [], [], devices);
 
         var faults = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        Parallel.For(
-            0,
-            64,
-            _ =>
-            {
-                ImmutableArray<PipeWireDevice> read = snapshot.Devices;
-                if (read.Length != 50)
-                    faults.Enqueue($"saw {read.Length} devices");
+        Parallel.For(0, 64, _ =>
+        {
+            ImmutableArray<PipeWireDevice> read = snapshot.Devices;
+            if (read.Length != 50)
+                faults.Enqueue($"saw {read.Length} devices");
 
-                ImmutableArray<PipeWireClient> clients = snapshot.Clients;
-                if (clients.Length != 0)
-                    faults.Enqueue($"saw {clients.Length} clients");
-            }
-        );
+            ImmutableArray<PipeWireClient> clients = snapshot.Clients;
+            if (clients.Length != 0)
+                faults.Enqueue($"saw {clients.Length} clients");
+        });
 
         Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
     }

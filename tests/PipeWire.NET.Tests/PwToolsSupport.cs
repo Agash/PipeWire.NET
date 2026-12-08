@@ -78,8 +78,8 @@ internal static class PwTools
         foreach (string a in args)
             psi.ArgumentList.Add(a);
 
-        using Process proc =
-            Process.Start(psi) ?? throw new InvalidOperationException($"failed to start {exe}");
+        using Process proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"failed to start {exe}");
 
         Task<string> stdout = proc.StandardOutput.ReadToEndAsync(ct);
         Task<string> stderr = proc.StandardError.ReadToEndAsync(ct);
@@ -311,8 +311,7 @@ internal static class PwTools
         psi.ArgumentList.Add("-n");
         psi.ArgumentList.Add(name);
 
-        Process proc =
-            Process.Start(psi)
+        Process proc = Process.Start(psi)
             ?? throw new InvalidOperationException("failed to start pw-loopback");
 
         var loopback = new Loopback(proc, name);

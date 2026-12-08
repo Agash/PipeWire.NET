@@ -811,16 +811,15 @@ public sealed class UpstreamExampleTests
         );
         await using PipeWirePortProxy bound = reg.BindPort(ump.PortId);
         uint umpId = ump.Id;
-        ump =
-            await reg.WaitForAsync(
-                    g =>
-                        g.GetPort(umpId) is { } p
-                        && p.Properties.GetValueOrDefault("control.ump") is not null
-                            ? p
-                            : null,
-                    cts.Token
-                )
-                .OrDefaultWithin(TimeSpan.FromSeconds(5), cts.Token)
+        ump = await reg.WaitForAsync(
+                g =>
+                    g.GetPort(umpId) is { } p
+                    && p.Properties.GetValueOrDefault("control.ump") is not null
+                        ? p
+                        : null,
+                cts.Token
+            )
+            .OrDefaultWithin(TimeSpan.FromSeconds(5), cts.Token)
             ?? ump;
 
         // The daemon only records the distinction from 1.6.8; before that a UMP port really is

@@ -99,8 +99,8 @@ public sealed class ChaosSoakTests : PipeWireTestBase
             string target;
             try
             {
-                target =
-                    File.ResolveLinkTarget(entry, returnFinalTarget: false)?.Name ?? "(unresolved)";
+                target = File.ResolveLinkTarget(entry, returnFinalTarget: false)?.Name
+                    ?? "(unresolved)";
             }
             catch (IOException)
             {
@@ -207,9 +207,8 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         foreach (string socket in added)
         {
             string inode = socket["socket:[".Length..].TrimEnd(']');
-            string? line = Array.Find(
-                unix,
-                l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries).Any(f => f == inode)
+            string? line = Array.Find(unix, l =>
+                l.Split(' ', StringSplitOptions.RemoveEmptyEntries).Any(f => f == inode)
             );
 
             described.Add(

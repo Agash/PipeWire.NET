@@ -405,8 +405,7 @@ public sealed partial class PipeWireAudioCapture : IAsyncDisposable
     /// <exception cref="PipeWireException">The stream reached its error state instead.</exception>
     public Task WaitForStreamingAsync(CancellationToken cancellationToken = default)
     {
-        PipeWireStreamCore core =
-            _core
+        PipeWireStreamCore core = _core
             ?? throw new InvalidOperationException(
                 "Connect before waiting for the stream to start."
             );
@@ -429,8 +428,8 @@ public sealed partial class PipeWireAudioCapture : IAsyncDisposable
     /// <exception cref="PipeWireException">The stream reached its error state instead.</exception>
     public Task<uint> WaitForNodeIdAsync(CancellationToken cancellationToken = default)
     {
-        PipeWireStreamCore core =
-            _core ?? throw new InvalidOperationException("Connect before waiting for the node id.");
+        PipeWireStreamCore core = _core
+            ?? throw new InvalidOperationException("Connect before waiting for the node id.");
 
         return core.WaitForNodeIdAsync(cancellationToken);
     }
@@ -469,8 +468,8 @@ public sealed partial class PipeWireAudioCapture : IAsyncDisposable
         if (values.IsEmpty)
             throw new ArgumentException("a control needs at least one value.", nameof(values));
 
-        PipeWireStreamCore core =
-            _core ?? throw new InvalidOperationException("Connect before setting a control.");
+        PipeWireStreamCore core = _core
+            ?? throw new InvalidOperationException("Connect before setting a control.");
 
         core.SetControl(id, values, cancellationToken);
     }

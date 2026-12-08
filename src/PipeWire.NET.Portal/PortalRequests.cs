@@ -62,9 +62,8 @@ internal static class PortalRequests
             )
             .ConfigureAwait(false);
         string path = await connection
-            .CallMethodAsync(
-                call,
-                static (message, _) => message.GetBodyReader().ReadObjectPathAsString()
+            .CallMethodAsync(call, static (message, _) =>
+                message.GetBodyReader().ReadObjectPathAsString()
             )
             .ConfigureAwait(false);
         waiter.Expect(path);
@@ -121,9 +120,8 @@ internal static class PortalRequests
             );
             writer.WriteString(@interface);
             writer.WriteString(property);
-            return connection.CallMethodAsync(
-                writer.CreateMessage(),
-                static (message, _) => message.GetBodyReader().ReadVariantValue()
+            return connection.CallMethodAsync(writer.CreateMessage(), static (message, _) =>
+                message.GetBodyReader().ReadVariantValue()
             );
         }
         finally

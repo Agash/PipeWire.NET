@@ -1247,8 +1247,8 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
         d->chunk->size = 0;
 
         var pixels = new Span<byte>(d->data, byteLen);
-        bool publish =
-            FillFrame?.Invoke(this, pixels, stride, fmt.Width, fmt.Height, fmt.Format) ?? false;
+        bool publish = FillFrame?.Invoke(this, pixels, stride, fmt.Width, fmt.Height, fmt.Format)
+            ?? false;
 
         if (!publish)
             return;
@@ -1888,16 +1888,15 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
                     out releaseFd
                 );
             else
-                n =
-                    AllocateDmaBuf?.Invoke(
-                        this,
-                        index,
-                        _width,
-                        _height,
-                        Format.Modifier,
-                        device,
-                        planes
-                    ) ?? 0;
+                n = AllocateDmaBuf?.Invoke(
+                    this,
+                    index,
+                    _width,
+                    _height,
+                    Format.Modifier,
+                    device,
+                    planes
+                ) ?? 0;
 
             // The handler's return value indexes the span above, and it is the application's
             // number rather than this library's. A larger one is a caller mistake, not a bigger
@@ -2362,8 +2361,7 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
     /// <exception cref="PipeWireException">The stream reached its error state instead.</exception>
     public Task WaitForStreamingAsync(CancellationToken cancellationToken = default)
     {
-        PipeWireStreamCore core =
-            _core
+        PipeWireStreamCore core = _core
             ?? throw new InvalidOperationException(
                 "Connect before waiting for the stream to start."
             );
@@ -2386,8 +2384,8 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
     /// <exception cref="PipeWireException">The stream reached its error state instead.</exception>
     public Task<uint> WaitForNodeIdAsync(CancellationToken cancellationToken = default)
     {
-        PipeWireStreamCore core =
-            _core ?? throw new InvalidOperationException("Connect before waiting for the node id.");
+        PipeWireStreamCore core = _core
+            ?? throw new InvalidOperationException("Connect before waiting for the node id.");
 
         return core.WaitForNodeIdAsync(cancellationToken);
     }
@@ -2426,8 +2424,8 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
         if (values.IsEmpty)
             throw new ArgumentException("a control needs at least one value.", nameof(values));
 
-        PipeWireStreamCore core =
-            _core ?? throw new InvalidOperationException("Connect before setting a control.");
+        PipeWireStreamCore core = _core
+            ?? throw new InvalidOperationException("Connect before setting a control.");
 
         core.SetControl(id, values, cancellationToken);
     }

@@ -137,10 +137,8 @@ public sealed partial class PipeWireSecurityContextProxy : IDisposable, IAsyncDi
 
         // Held for the whole round trip, not just the call that starts it: the daemon receives
         // copies over the socket and closes those, never these.
-        return FdInterop.BorrowAsync(
-            listenFd,
-            closeFd,
-            (listen, close) => CreateAsync(listen, close, properties, cancellationToken)
+        return FdInterop.BorrowAsync(listenFd, closeFd, (listen, close) =>
+            CreateAsync(listen, close, properties, cancellationToken)
         );
     }
 

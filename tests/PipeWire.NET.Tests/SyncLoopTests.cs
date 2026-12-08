@@ -116,8 +116,7 @@ public sealed class SyncLoopTests
 
         PipeWireProcessLatency? reported = await control.GetProcessLatencyAsync(cts.Token);
         if (reported?.Ns != announcedNs)
-            reported =
-                await announced.Task.OrDefaultWithin(TimeSpan.FromSeconds(4), cts.Token)
+            reported = await announced.Task.OrDefaultWithin(TimeSpan.FromSeconds(4), cts.Token)
                 ?? reported;
 
         Assert.IsNotNull(

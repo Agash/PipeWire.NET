@@ -806,8 +806,7 @@ public sealed class ExportedNodeTests
             psi.ArgumentList.Add(arg);
         }
 
-        using Process gst =
-            Process.Start(psi)
+        using Process gst = Process.Start(psi)
             ?? throw new InvalidOperationException("gst-launch-1.0 did not start");
 
         // Both streams drained: a child writing to a pipe nobody reads blocks once it fills, and a

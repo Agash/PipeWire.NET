@@ -86,8 +86,8 @@ internal static class PwTop
         psi.ArgumentList.Add("-n");
         psi.ArgumentList.Add(Math.Max(2, batches).ToString(CultureInfo.InvariantCulture));
 
-        using Process proc =
-            Process.Start(psi) ?? throw new InvalidOperationException("could not start pw-top.");
+        using Process proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("could not start pw-top.");
 
         string stdout = await proc.StandardOutput.ReadToEndAsync(ct);
         await proc.WaitForExitAsync(ct);

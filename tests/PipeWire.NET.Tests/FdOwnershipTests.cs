@@ -338,8 +338,7 @@ public sealed partial class FdOwnershipTests : PipeWireTestBase
     /// </remarks>
     private static async Task<Socket> ConnectDaemonSocketAsync(CancellationToken ct)
     {
-        string runtimeDir =
-            Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR")
+        string runtimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR")
             ?? throw new AssertFailedException(
                 "XDG_RUNTIME_DIR is not set; where is the daemon socket?"
             );

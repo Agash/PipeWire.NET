@@ -187,16 +187,12 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
         var released = new TaskCompletionSource();
         bool openDuringAwait = false;
 
-        Task borrow = FdInterop.BorrowAsync(
-            handle,
-            handle,
-            async (first, second) =>
-            {
-                Assert.AreEqual(first, second);
-                await released.Task.ConfigureAwait(false);
-                openDuringAwait = Fcntl(first, FGetFd) >= 0;
-            }
-        );
+        Task borrow = FdInterop.BorrowAsync(handle, handle, async (first, second) =>
+        {
+            Assert.AreEqual(first, second);
+            await released.Task.ConfigureAwait(false);
+            openDuringAwait = Fcntl(first, FGetFd) >= 0;
+        });
 
         released.SetResult();
         await borrow;

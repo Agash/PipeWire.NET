@@ -59,8 +59,7 @@ public sealed partial class CameraPortal : IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
-        string address =
-            DBusAddress.Session
+        string address = DBusAddress.Session
             ?? throw new PortalException(
                 "No D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is not set)."
             );
@@ -145,9 +144,8 @@ public sealed partial class CameraPortal : IAsyncDisposable
         }
 
         return await _connection
-            .CallMethodAsync(
-                call,
-                static (message, _) => message.GetBodyReader().ReadHandle<SafeFileHandle>()
+            .CallMethodAsync(call, static (message, _) =>
+                message.GetBodyReader().ReadHandle<SafeFileHandle>()
             )
             .WaitAsync(cancellationToken)
             .ConfigureAwait(false);

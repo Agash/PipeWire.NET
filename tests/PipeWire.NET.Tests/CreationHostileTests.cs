@@ -56,9 +56,8 @@ public sealed class CreationHostileTests : PipeWireTestBase
                 .ExecuteAsync(cts.Token);
 
             PipeWirePort[] ports = await PortsAsync(registry, node.NodeId, cts.Token);
-            PipeWirePort? input = Array.Find(
-                ports,
-                p => p.PortDirection == PipeWirePortDirection.In
+            PipeWirePort? input = Array.Find(ports, p =>
+                p.PortDirection == PipeWirePortDirection.In
             );
             if (input is null)
                 Assert.Inconclusive("the node published no input port.");

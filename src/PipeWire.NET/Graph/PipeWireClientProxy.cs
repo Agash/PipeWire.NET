@@ -265,8 +265,8 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
 
         unsafe int Read(uint from, uint howMany)
         {
-            BoundProxy proxy =
-                _bound ?? throw new ObjectDisposedException(nameof(PipeWireClientProxy));
+            BoundProxy proxy = _bound
+                ?? throw new ObjectDisposedException(nameof(PipeWireClientProxy));
 
             using (_ctx.Lock())
                 return Native.pw_client_get_permissions((pw_client*)proxy.Object, from, howMany);
