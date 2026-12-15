@@ -14,8 +14,8 @@ dest="$here/external"
 mkdir -p "$dest"
 
 pipewire_ref="${PIPEWIRE_REF:-$(tr -d '[:space:]' < "$here/generate/HEADER-VERSION")}"
-wireplumber_ref="${WIREPLUMBER_REF:-0.5.16}"
-gstreamer_ref="${GSTREAMER_REF:-1.26.6}"
+wireplumber_ref="${WIREPLUMBER_REF:-0.5.21}"
+gstreamer_ref="${GSTREAMER_REF:-1.28.10}"
 
 # Shallow and blobless. The whole history is not the point; being able to read one revision is.
 clone() {

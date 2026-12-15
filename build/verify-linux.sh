@@ -24,8 +24,8 @@
 #                        (on any exit), so only the sound-card split is excluded there; "0" keeps it
 #                        stock and excludes what a stock daemon cannot survive
 #
-# Upstream bugs decide how the legs are set up (HANDOFF, "Upstream bugs"). Two are still in 1.6.9:
-# the bind window and the update_permissions crash. A third, the session wedge, is fixed in 1.6.9
+# Upstream bugs decide how the legs are set up (HANDOFF, "Upstream bugs"). Two are still in 1.6.12:
+# the bind window and the update_permissions crash in src/pipewire/global.c. A third, the session wedge, is fixed in 1.6.9
 # but freezes the session on 1.6.8 and earlier. The private sessions load module-metadata with
 # repro/module-metadata.patch, so a change a served store makes while another client binds it still
 # reaches the consumers already bound (and, before 1.6.9, a store withdrawn while WirePlumber's bind
