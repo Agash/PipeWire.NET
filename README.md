@@ -62,7 +62,7 @@ wanted. [docs/choosing-a-type.md](docs/choosing-a-type.md) is one table per case
 | Runtime  | `libpipewire-0.3.so.0` (ships with any PipeWire install)             |
 | PipeWire | Bindings generated against 1.6.12; see [version policy](#pipewire-version-policy) |
 | Daemon   | A running PipeWire daemon plus a session manager such as WirePlumber |
-| .NET     | .NET 10, or .NET 11 (preview)                                        |
+| .NET     | .NET 11, or .NET 10                                                  |
 
 ```sh
 sudo apt-get install pipewire wireplumber     # Debian / Ubuntu

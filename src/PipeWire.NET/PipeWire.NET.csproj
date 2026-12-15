@@ -3,7 +3,7 @@
     <!-- net11.0 requires the .NET 11 preview SDK. global.json (rollForward latestFeature,
          allowPrerelease) selects it when installed; CI installs it explicitly. Building with
          only the .NET 10 SDK errors with NETSDK1045 - install the 11 preview SDK to target it. -->
-    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
     <IsAotCompatible>true</IsAotCompatible>
     <!-- IsAotCompatible only runs the analyzers on this project; this also checks that everything
          it references is annotated compatible. -->
