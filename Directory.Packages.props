@@ -5,9 +5,8 @@
   <!-- $(DotNetPackageVersion) follows the target framework; Directory.Build.targets sets it. -->
   <ItemGroup>
     <PackageVersion Include="DotNet.ReproducibleBuilds" Version="2.0.5" />
-    <!-- A stable target should not carry a preview dependency: net10 consumers would otherwise be
-         forced onto an unreleased package for no API they use. Kept split across the merge - the
-         bump on main moved a single unconditional entry, which would put the preview back on net10. -->
+    <!-- Each target framework takes the runtime packages of its own servicing line, so net10.0
+         consumers are not pulled onto .NET 11 packages for no API they use. -->
     <PackageVersion
       Include="Microsoft.Extensions.Logging.Abstractions"
       Version="$(DotNetPackageVersion)"
