@@ -60,7 +60,7 @@ wanted. [docs/choosing-a-type.md](docs/choosing-a-type.md) is one table per case
 | -------- | -------------------------------------------------------------------- |
 | OS       | Linux (x64 / arm64)                                                  |
 | Runtime  | `libpipewire-0.3.so.0` (ships with any PipeWire install)             |
-| PipeWire | Bindings generated against 1.6.9; see [version policy](#pipewire-version-policy) |
+| PipeWire | Bindings generated against 1.6.12; see [version policy](#pipewire-version-policy) |
 | Daemon   | A running PipeWire daemon plus a session manager such as WirePlumber |
 | .NET     | .NET 10, or .NET 11 (preview)                                        |
 
@@ -318,7 +318,7 @@ filters, the SPA pod codec - are ordinary C#.
 To regenerate after a PipeWire version bump, on Linux with `libpipewire-0.3-dev` and `libclang-dev`:
 
 ```sh
-dotnet tool install --global ClangSharpPInvokeGenerator --version 21.1.8.3
+dotnet tool install --global ClangSharpPInvokeGenerator --version 23.1.5
 bash generate/generate.sh
 ```
 

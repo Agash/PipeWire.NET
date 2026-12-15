@@ -2126,11 +2126,13 @@ itimerspec
 pw_thread_loop_get_time
 --exclude
 pw_thread_loop_timed_wait_full
-# pw_data_loop_get_thread / pw_data_loop_set_thread_utils take spa_thread / spa_thread_utils from
-# spa/support/thread.h, which is not traversed. The data loop is wanted only for pw_data_loop_get_loop,
-# to serialise an exported node's io updates with its processing; its thread is never managed here.
+# pw_data_loop_get_thread, pw_data_loop_set_thread_utils and pw_thread_loop_set_thread_utils take
+# spa_thread / spa_thread_utils from spa/support/thread.h, which is not traversed. The data loop is
+# wanted only for pw_data_loop_get_loop, to serialise an exported node's io updates with its
+# processing, and no loop's thread is managed here.
 pw_data_loop_get_thread
 pw_data_loop_set_thread_utils
+pw_thread_loop_set_thread_utils
 
 --generate
 disable-runtime-marshalling

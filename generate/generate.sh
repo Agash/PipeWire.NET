@@ -4,7 +4,7 @@
 # Run on Linux (or WSL) with libpipewire-0.3-dev and libclang-dev installed:
 #
 #   sudo apt-get install -y libpipewire-0.3-dev libclang-dev
-#   dotnet tool install --global ClangSharpPInvokeGenerator --version 21.1.8.3
+#   dotnet tool install --global ClangSharpPInvokeGenerator --version 23.1.5
 #   bash generate/generate.sh
 #
 # The generated files are committed; downstream consumers do not run this.
@@ -33,7 +33,7 @@ TOOL="$HOME/.dotnet/tools/ClangSharpPInvokeGenerator"
 
 if ! [ -x "$TOOL" ] && ! command -v ClangSharpPInvokeGenerator &>/dev/null; then
   echo "ERROR: ClangSharpPInvokeGenerator not found."
-  echo "Install: dotnet tool install --global ClangSharpPInvokeGenerator --version 21.1.8.3"
+  echo "Install: dotnet tool install --global ClangSharpPInvokeGenerator --version 23.1.5"
   exit 1
 fi
 [ -x "$TOOL" ] || TOOL=ClangSharpPInvokeGenerator
@@ -74,10 +74,9 @@ fi
 # The dotnet tool packaging does not bundle native libclang/libClangSharp; load them from the NuGet
 # runtime packages on the LD path. The natives and the clang builtin-include directory must share a
 # major, and that major is what this pins: libclang handed another major's headers does not fail, it
-# parses less and exits 0, which writes a truncated contract. The tool itself is still published at
-# 21.1.8.x and loads whichever natives it is pointed at.
-LIBCLANG_VERSION=22.1.8
-CLANGSHARP_VERSION=22.1.8.2
+# parses less and exits 0, which writes a truncated contract. The tool is pinned to the same version.
+LIBCLANG_VERSION=23.1.5
+CLANGSHARP_VERSION=23.1.5
 LIBCLANG_NATIVE="$HOME/.nuget/packages/libclang.runtime.linux-x64/$LIBCLANG_VERSION/runtimes/linux-x64/native"
 CLANGSHARP_NATIVE="$HOME/.nuget/packages/libclangsharp.runtime.linux-x64/$CLANGSHARP_VERSION/runtimes/linux-x64/native"
 
@@ -100,7 +99,7 @@ export LD_LIBRARY_PATH="$LIBCLANG_NATIVE:$CLANGSHARP_NATIVE:${LD_LIBRARY_PATH:-}
 # handed clang 22's builtin headers does not fail. It parses less, ClangSharp emits fewer
 # declarations, and the run reports success - which produces a truncated naming block or a
 # truncated set of bindings that looks like a deliberate reduction in the diff.
-LIBCLANG_MAJOR=22
+LIBCLANG_MAJOR="${LIBCLANG_VERSION%%.*}"
 
 CLANG_INC=""
 for candidate in /usr/lib/llvm-$LIBCLANG_MAJOR/lib/clang/*/include                  /usr/lib/clang/$LIBCLANG_MAJOR*/include; do

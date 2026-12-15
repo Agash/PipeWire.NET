@@ -90,15 +90,15 @@ jobs:
 
       - name: Install ClangSharpPInvokeGenerator + native runtime packages
         run: |
-          dotnet tool install --global ClangSharpPInvokeGenerator --version 21.1.8.3
+          dotnet tool install --global ClangSharpPInvokeGenerator --version 23.1.5
           # The dotnet tool packaging does not bundle libclang/libClangSharp;
           # pull matching native packages and let generate.sh point LD at them.
           mkdir -p /tmp/clangsharp-bootstrap
           cd /tmp/clangsharp-bootstrap
           dotnet new console -o dummy -n dummy --force
           cd dummy
-          dotnet add package libclang.runtime.linux-x64        --version 21.1.8
-          dotnet add package libClangSharp.runtime.linux-x64   --version 21.1.8
+          dotnet add package libclang.runtime.linux-x64        --version 23.1.5
+          dotnet add package libClangSharp.runtime.linux-x64   --version 23.1.5
 
       - name: Verify generated bindings are up to date
         run: |
