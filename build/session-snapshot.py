@@ -41,11 +41,23 @@ OURS = {'dotnet', 'PipeWire.NET.Tests', 'gst-launch-1.0', 'pw-cat', 'pw-play', '
 FD_SLACK = int(os.environ.get('PWNET_FD_SLACK', '16'))
 
 
+def dump_session():
+    # A daemon restarted onto other modules answers wpctl before it has finished probing the cards,
+    # and pw-dump waits for that; a dump that has not returned is killed and taken again.
+    for attempt in range(1, 5):
+        proc = subprocess.Popen(['pw-dump'], stdout=subprocess.PIPE, text=True)
+        try:
+            out_text, _ = proc.communicate(timeout=30)
+            return proc.pid, json.loads(out_text)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            print(f'pw-dump did not return within 30 s (attempt {attempt} of 4)', file=sys.stderr)
+    sys.exit('pw-dump never returned; the session cannot be snapshotted')
+
+
 def snapshot(path, pids):
-    proc = subprocess.Popen(['pw-dump'], stdout=subprocess.PIPE, text=True)
-    dumper = proc.pid
-    out_text, _ = proc.communicate(timeout=30)
-    dump = json.loads(out_text)
+    dumper, dump = dump_session()
     counts = {}
     clients = {}
     for o in dump:
