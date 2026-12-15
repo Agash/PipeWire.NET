@@ -307,9 +307,15 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(ctx, name);
         await provider.ReadyAsync(cts.Token);
         provider.Set("held", "before the bind");
-        var bound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        provider.ClientBound += _ => bound.TrySetResult();
+        // On a live session other clients bind every new store too, so only a bind that raised the
+        // count past the one read here is waited for.
         int before = provider.BindCount;
+        var bound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.ClientBound += p =>
+        {
+            if (p.BindCount > before)
+                bound.TrySetResult();
+        };
 
         await using var reader = new PipeWireContext(
             "pwnet-provider-boundread",
