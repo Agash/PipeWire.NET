@@ -716,9 +716,7 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
         // leaves a failed connect behind a stream that reports itself already connected and can
         // never be retried.
         // Offer modifiers with DONT_FIXATE so a GL consumer's EGL selects an importable modifier (radeonsi only
-        // imports the tiled AMD modifiers, not LINEAR). Connect INACTIVE|ALLOC_BUFFERS (NOT a DRIVER - the
-        // consumer drives the graph clock; a DRIVER would have to pace itself via trigger_process, which is
-        // unsafe to call from another thread and crashes libpipewire). On a consumer link the daemon delivers
+        // imports the tiled AMD modifiers, not LINEAR). Connect INACTIVE|ALLOC_BUFFERS. On a consumer link the daemon delivers
         // SPA_PARAM_PeerCapability, where OnPeerConnected re-announces the EnumFormat and activates the stream,
         // kicking the (now-correct) modifier fixation; the consumer then drives FillDmaBuf.
         // What goes out at connect: the whole offer a peer without device negotiation gets, so a
@@ -775,12 +773,16 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
 
         try
         {
-            // Deliberately not PW_STREAM_FLAG_DRIVER. The consumer drives the graph clock, and
-            // claiming the driver role stops frames reaching the consumer entirely.
+            // Pushed frames run the graph's cycles themselves, one per frame, as pipewiresink does in
+            // its provide mode. A follower's frame waits for another node's cycle, which runs at the
+            // audio quantum, and a second frame within one cycle is lost. Frames that are pulled need
+            // those cycles to be asked for, so that stream follows.
             core.ConnectWithParams(
                 SpaDirection.Output,
                 NativeConstants.PW_ID_ANY,
-                PipeWireStreamFlags.Inactive | PipeWireStreamFlags.AllocBuffers,
+                PipeWireStreamFlags.Inactive
+                    | PipeWireStreamFlags.AllocBuffers
+                    | (PushFrames ? PipeWireStreamFlags.Driver : 0),
                 pods,
                 count,
                 cancellationToken
@@ -1124,6 +1126,11 @@ public sealed partial class PipeWireVideoOutput : IDisposable, IAsyncDisposable
     /// connecting. Cycles then publish what it queued, and neither <see cref="FillDmaBuf"/> nor
     /// <see cref="FillFrame"/> is raised, whether the consumer settled on shared buffers or on memory.
     /// </summary>
+    /// <remarks>
+    /// A stream of shared buffers that is pushed drives the graph: each published frame runs a cycle, so
+    /// frames reach the consumer at the producer's pace. A stream of memory does so when connected with
+    /// <see cref="StreamOutputOptions.Driver"/>.
+    /// </remarks>
     public bool PushFrames { get; set; }
 
     /// <summary>

@@ -23,8 +23,8 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
     private const int MapShared = 1;
 
     // Each pushed frame is numbered in its first pixel; the consumer sees the numbers in order, every
-    // one it gets newly rendered, and the pull handler is never asked for a frame. Pushed faster than
-    // the consumer takes them, frames are skipped rather than queued up behind each other.
+    // one it gets newly rendered, and the pull handler is never asked for a frame. Pushed faster than a
+    // consumer that needs 30 ms for each takes them, frames are skipped and never queue up behind each other.
     [TestMethod]
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
@@ -79,12 +79,20 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
             uint node = await output.WaitForNodeIdAsync(TestContext.CancellationToken);
 
             ConcurrentQueue<uint> seen = new();
-            await using PipeWireVideoCapture capture = new(context, "stx-pushed-frames-sink");
+            uint pushed = 0;
+            uint mostBehind = 0;
+            await using PipeWireContext consumer = new("slow", ConsoleTestLoggerFactory.Instance);
+            await consumer.StartAsync(TestContext.CancellationToken);
+            await using PipeWireVideoCapture capture = new(consumer, "stx-pushed-frames-sink");
+            using ManualResetEventSlim never = new();
             capture.FrameReady += (_, frame) =>
             {
                 if (frame.BufferType == PipeWireBufferType.DmaBuf)
                 {
-                    seen.Enqueue(FirstPixel(frame.Fd, buffers[0].Size));
+                    uint number = FirstPixel(frame.Fd, buffers[0].Size);
+                    mostBehind = Math.Max(mostBehind, Volatile.Read(ref pushed) - number);
+                    seen.Enqueue(number);
+                    never.Wait(30, CancellationToken.None);
                 }
             };
             capture.Connect(
@@ -92,7 +100,6 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
                 new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [modifier] }
             );
 
-            uint pushed = 0;
             int skipped = 0;
             using PeriodicTimer frames = new(TimeSpan.FromMilliseconds(5));
             using CancellationTokenSource expiry = new(TimeSpan.FromSeconds(20));
@@ -120,6 +127,7 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
                 skipped,
                 "frames pushed at 200 Hz to a 30 Hz consumer queued up"
             );
+            Assert.IsLessThanOrEqualTo(2u, mostBehind, "the consumer fell behind");
             for (int i = 1; i < numbers.Length; i++)
             {
                 Assert.IsGreaterThan(
@@ -127,6 +135,120 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
                     numbers[i],
                     $"frame {i} repeats or reorders: {string.Join(',', numbers)}"
                 );
+            }
+        }
+        finally
+        {
+            foreach (GbmAllocator.Buffer b in buffers)
+            {
+                b?.Dispose();
+            }
+        }
+    }
+
+    // Frames come in pairs 4 ms apart, as they do off a network. Each one runs its own cycle, so both of a
+    // pair arrive; a stream that follows another node's clock loses the second.
+    [TestMethod]
+    [TestCategory("Integration")]
+    [TestCategory("RequiresDaemon")]
+    [TestCategory("RequiresGpu")]
+    [Timeout(60_000)]
+    public async Task PushedFrames_UnevenlySpaced_AllReachTheConsumer()
+    {
+        const int Pairs = 40;
+        using GbmAllocator gbm = new("/dev/dri/renderD128");
+        GbmAllocator.Buffer[] buffers = new GbmAllocator.Buffer[PoolSize];
+        for (int i = 0; i < PoolSize; i++)
+        {
+            buffers[i] = gbm.CreateBgra(Width, Height);
+        }
+
+        try
+        {
+            await using PipeWireContext context = new("test", ConsoleTestLoggerFactory.Instance);
+            await context.StartAsync(TestContext.CancellationToken);
+            long modifier = (long)GbmAllocator.LinearModifier;
+            await using PipeWireVideoOutput output = new(
+                context,
+                "stx-pushed-uneven",
+                Width,
+                Height,
+                [PixelFormat.Bgra],
+                30
+            )
+            {
+                PushFrames = true,
+            };
+            output.AllocateDmaBuf += (_, index, _, _, _, _, planes) =>
+            {
+                if (index >= PoolSize)
+                {
+                    return 0;
+                }
+
+                GbmAllocator.Buffer b = buffers[index];
+                planes[0] = new VideoPlane(b.Fd, b.Offset, b.Stride, b.Size);
+                return 1;
+            };
+            output.ConnectDmaBufWithoutDevice(
+                [modifier],
+                cancellationToken: TestContext.CancellationToken
+            );
+            uint node = await output.WaitForNodeIdAsync(TestContext.CancellationToken);
+
+            ConcurrentQueue<uint> seen = new();
+            await using PipeWireVideoCapture capture = new(context, "stx-pushed-uneven-sink");
+            capture.FrameReady += (_, frame) => seen.Enqueue(FirstPixel(frame.Fd, buffers[0].Size));
+            capture.Connect(
+                PipeWireTarget.Id(node),
+                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [modifier] }
+            );
+
+            // The first frames settle the stream and may be skipped.
+            using CancellationTokenSource expiry = new(TimeSpan.FromSeconds(20));
+            using PeriodicTimer ticks = new(TimeSpan.FromMilliseconds(4));
+            while (seen.IsEmpty && await ticks.WaitForNextTickAsync(expiry.Token))
+            {
+                _ = Push(0);
+            }
+
+            for (int i = 0; i < 25; i++)
+            {
+                _ = await ticks.WaitForNextTickAsync(expiry.Token);
+            }
+
+            uint number = 0;
+            int skipped = 0;
+            for (int pair = 0; pair < Pairs; pair++)
+            {
+                for (int tick = 0; tick < 12; tick++)
+                {
+                    _ = await ticks.WaitForNextTickAsync(expiry.Token);
+                    if (tick < 2 && !Push(++number))
+                    {
+                        skipped++;
+                    }
+                }
+            }
+
+            uint[] numbers = [.. seen.Where(static n => n != 0)];
+            Assert.AreEqual(0, skipped, "frames were skipped");
+            Assert.HasCount(Pairs * 2, numbers, string.Join(',', numbers));
+
+            bool Push(uint value)
+            {
+                if (!output.TryBeginFrame(out PipeWireOutputFrame frame))
+                {
+                    return false;
+                }
+
+                using (frame)
+                {
+                    GbmAllocator.Buffer target = buffers[frame.BufferIndex];
+                    WriteFirstPixel(target.Fd, target.Size, value);
+                    frame.Publish();
+                    return true;
+                }
             }
         }
         finally
