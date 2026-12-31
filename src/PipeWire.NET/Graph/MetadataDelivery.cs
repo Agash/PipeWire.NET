@@ -15,19 +15,24 @@ namespace PipeWire.NET.Graph;
 /// <param name="context">The connection.</param>
 /// <param name="name">The store's name, for the log.</param>
 /// <param name="emit">Sends one change: its subject and its key, null for everything about the subject.</param>
+/// <param name="isEmpty">Whether the store holds nothing about a subject.</param>
 /// <param name="logger">Where the store logs.</param>
 [SupportedOSPlatform("linux")]
 internal sealed partial class MetadataDelivery(
     PipeWireContext context,
     string name,
     Action<uint, string?> emit,
+    Func<uint, bool> isEmpty,
     ILogger logger
 )
 {
     private readonly ILogger _logger = logger;
 
-    // Each change with its place in the order of sending, until it is known to have arrived.
-    private readonly Dictionary<(uint Subject, string? Key), long> _unconfirmed = [];
+    // Each changed key with its place in the order of sending, until the change is known to have arrived.
+    private readonly Dictionary<(uint Subject, string Key), long> _unconfirmed = [];
+
+    // The subjects cleared during a bind, which no client has been told of.
+    private readonly HashSet<uint> _heldClears = [];
     private long _sent;
     private long _binds;
     private int _bindsInProgress;
@@ -35,31 +40,36 @@ internal sealed partial class MetadataDelivery(
 
     /// <summary>Sends a change, now or once the bind in progress is over.</summary>
     /// <param name="subject">The object it is about.</param>
-    /// <param name="key">What changed, null when everything about the subject went.</param>
-    internal void Send(uint subject, string? key)
+    /// <param name="key">What changed.</param>
+    internal void Send(uint subject, string key)
     {
-        if (key is null)
+        _unconfirmed[(subject, key)] = ++_sent;
+        if (_bindsInProgress == 0)
         {
-            // Replaces what came before it. Sent again on their own, the removals would let a client see the subject half
-            // cleared.
-            foreach (
-                (uint, string?) earlier in _unconfirmed
-                    .Keys.Where(change => change.Subject == subject)
-                    .ToArray()
-            )
-            {
-                _unconfirmed.Remove(earlier);
-            }
+            emit(subject, key);
+            Confirm();
+        }
+    }
+
+    /// <summary>Sends that everything about a subject went, now or once the bind in progress is over.</summary>
+    /// <param name="subject">The subject.</param>
+    /// <param name="keys">The keys that went.</param>
+    internal void SendClear(uint subject, IEnumerable<string> keys)
+    {
+        foreach (string key in keys)
+        {
+            _unconfirmed[(subject, key)] = ++_sent;
         }
 
-        _unconfirmed[(subject, key)] = ++_sent;
         if (_bindsInProgress > 0)
         {
-            return;
+            _heldClears.Add(subject);
         }
-
-        emit(subject, key);
-        Confirm();
+        else
+        {
+            emit(subject, null);
+            Confirm();
+        }
     }
 
     /// <summary>A client is binding the store.</summary>
@@ -100,18 +110,34 @@ internal sealed partial class MetadataDelivery(
             return;
         }
 
-        (uint Subject, string? Key)[] changes =
+        IGrouping<uint, string>[] changes =
         [
             .. _unconfirmed
                 .OrderBy(static change => change.Value)
-                .Select(static change => change.Key),
+                .GroupBy(static change => change.Key.Subject, static change => change.Key.Key),
         ];
-        foreach ((uint Subject, string? Key) change in changes)
+        foreach (IGrouping<uint, string> subject in changes)
         {
-            emit(change.Subject, change.Key);
-            _unconfirmed[change] = ++_sent;
+            // An empty subject goes as one clear, so that no client sees it half cleared. A clear that was sent before and
+            // followed by new entries is not sent again: a client that has them would see them go and come back.
+            bool asClear = _heldClears.Contains(subject.Key) || isEmpty(subject.Key);
+            if (asClear)
+            {
+                emit(subject.Key, null);
+            }
+
+            foreach (string key in subject)
+            {
+                if (!asClear)
+                {
+                    emit(subject.Key, key);
+                }
+
+                _unconfirmed[(subject.Key, key)] = ++_sent;
+            }
         }
 
+        _heldClears.Clear();
         Confirm();
     }
 
@@ -143,7 +169,7 @@ internal sealed partial class MetadataDelivery(
             _confirming = false;
             if (_binds == binds)
             {
-                foreach (((uint, string?) change, long sent) in _unconfirmed.ToArray())
+                foreach (((uint, string) change, long sent) in _unconfirmed.ToArray())
                 {
                     if (sent <= upTo)
                     {

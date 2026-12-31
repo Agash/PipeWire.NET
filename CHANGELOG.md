@@ -92,5 +92,6 @@ A project that turns on C# 15's memory safety rules sees which members are `unsa
 - A context whose start failed loaded its modules a second time on the next attempt.
 - Plugins of an exported device or node are unloaded when it goes.
 - Removing a filter port cannot race a cycle that uses it, and a filter that runs on a trigger does.
+- A client that binds a metadata store while it is cleared no longer sees half of its entries.
 - An exported device or node answers a filtered request with the values the filter leaves, as PipeWire's own do.
 - Arrays without entries and formats with a single settled choice are read.

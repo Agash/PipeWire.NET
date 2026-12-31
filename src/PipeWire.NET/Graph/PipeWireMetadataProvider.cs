@@ -93,7 +93,15 @@ public sealed partial class PipeWireMetadataProvider : PipeWireProvider
     {
         _export = export;
         _logger = context.LoggerFactory.CreateLogger<PipeWireMetadataProvider>();
-        _delivery = export ? new MetadataDelivery(context, name, EmitCurrent, _logger) : null;
+        _delivery = export
+            ? new MetadataDelivery(
+                context,
+                name,
+                EmitCurrent,
+                subject => _entries.Values.All(entry => entry.Subject != subject),
+                _logger
+            )
+            : null;
     }
 
     /// <summary>Raised when anyone changes an entry, including this client.</summary>
@@ -530,7 +538,7 @@ public sealed partial class PipeWireMetadataProvider : PipeWireProvider
         if (cleared.Length > 0)
         {
             Remove(cleared);
-            Announce(subject, key: null);
+            AnnounceClear(subject, cleared);
         }
     }
 
@@ -538,9 +546,13 @@ public sealed partial class PipeWireMetadataProvider : PipeWireProvider
     {
         PipeWireMetadataEntry[] cleared = [.. _entries.Values];
         Remove(cleared);
-        foreach (uint subject in cleared.Select(static entry => entry.Subject).Distinct())
+        foreach (
+            IGrouping<uint, PipeWireMetadataEntry> subject in cleared.GroupBy(static entry =>
+                entry.Subject
+            )
+        )
         {
-            Announce(subject, key: null);
+            AnnounceClear(subject.Key, subject);
         }
     }
 
@@ -554,7 +566,7 @@ public sealed partial class PipeWireMetadataProvider : PipeWireProvider
         }
     }
 
-    private void Announce(uint subject, string? key)
+    private void Announce(uint subject, string key)
     {
         if (_delivery is not null && IsPublished)
         {
@@ -563,6 +575,18 @@ public sealed partial class PipeWireMetadataProvider : PipeWireProvider
         else
         {
             EmitCurrent(subject, key);
+        }
+    }
+
+    private void AnnounceClear(uint subject, IEnumerable<PipeWireMetadataEntry> cleared)
+    {
+        if (_delivery is not null && IsPublished)
+        {
+            _delivery.SendClear(subject, cleared.Select(static entry => entry.Key));
+        }
+        else
+        {
+            EmitCurrent(subject, key: null);
         }
     }
 
