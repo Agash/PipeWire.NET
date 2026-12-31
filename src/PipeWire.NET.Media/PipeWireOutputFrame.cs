@@ -3,89 +3,84 @@ using System.Runtime.Versioning;
 namespace PipeWire.NET.Media;
 
 /// <summary>
-/// A buffer taken to write the next frame into (<see cref="PipeWireVideoOutput.TryBeginFrame"/>): one of
-/// the application's shared DMA-BUFs, or the daemon's memory.
+/// The next frame of an output that pushes them (<see cref="PipeWireVideoOutput.TryBeginFrame"/>). Write it, publish it, and
+/// dispose it.
 /// </summary>
 [SupportedOSPlatform("linux")]
 public readonly ref struct PipeWireOutputFrame : IDisposable
 {
-    private readonly PipeWireVideoOutput? _output;
+    private readonly PushedFrames? _frames;
+    private readonly OpenFrame? _frame;
 
-    internal PipeWireOutputFrame(
-        PipeWireVideoOutput output,
-        int bufferIndex,
-        Span<byte> pixels,
-        int stride,
-        PixelFormat format,
-        int width,
-        int height,
-        PipeWireSyncPoint? acquire = null
-    )
+    internal PipeWireOutputFrame(PushedFrames frames, OpenFrame frame)
     {
-        _output = output;
-        BufferIndex = bufferIndex;
-        Pixels = pixels;
-        Stride = stride;
-        Format = format;
-        Width = width;
-        Height = height;
-        Acquire = acquire;
+        _frames = frames;
+        _frame = frame;
+        OutputPicture picture = frame.Picture;
+        Format = picture.Format.Format;
+        Width = picture.Format.Width;
+        Height = picture.Format.Height;
+        BufferIndex = picture.Shared?.Index;
+        Acquire = picture is { IsSynced: true, Shared.Acquire: { } timeline }
+            ? new PipeWireSyncPoint(timeline.Descriptor, picture.Points.Acquire)
+            : null;
+        Pixels = picture.Shared is null ? picture.Memory(picture.PagedLength) : default;
+        Stride = picture.Stride;
     }
 
-    /// <summary>
-    /// The pixel format the buffer holds, the one negotiated when it was taken. A consumer may settle on
-    /// another of the offered formats at any time; a frame in a different one is not written here.
-    /// </summary>
+    /// <summary>Gets the pixel format the frame has to have. The consumer can choose another one of those offered at any time.</summary>
     public PixelFormat Format { get; }
 
-    /// <summary>The width the buffer holds, in pixels.</summary>
+    /// <summary>Gets the width in pixels.</summary>
     public int Width { get; }
 
-    /// <summary>The height the buffer holds, in pixels.</summary>
+    /// <summary>Gets the height in pixels.</summary>
     public int Height { get; }
 
     /// <summary>
-    /// Under explicit sync, the point on the buffer's acquire timeline that marks this frame ready for the
-    /// consumer; null otherwise. GPU work rendering the frame can signal it itself, and the frame is then
-    /// published with <c>Publish(signalAcquire: false)</c>, so no thread waits for the GPU.
+    /// Gets the application's DMA-BUF to render into, by the index <see cref="IDmaBufAllocator.Allocate"/> was given; null when
+    /// the frame goes into <see cref="Pixels"/>.
     /// </summary>
-    public PipeWireSyncPoint? Acquire { get; }
+    public int? BufferIndex { get; }
 
     /// <summary>
-    /// For a shared buffer, the pool buffer to render into: the index
-    /// <see cref="PipeWireVideoOutput.AllocateDmaBuf"/> backed with the application's DMA-BUFs; -1 for a
-    /// memory buffer.
-    /// </summary>
-    public int BufferIndex { get; }
-
-    /// <summary>
-    /// For a memory buffer, the picture to write, its planes one after another at <see cref="Stride"/>
-    /// (the chroma planes of a planar format at the stride their width scales it to); empty for a shared
-    /// buffer. It runs to the end of the picture's last page, page-aligned, so a GPU can import it and
-    /// read a frame back straight into it; only the picture is published.
+    /// Gets the memory to write into, empty when the frame goes into a DMA-BUF. The planes of a planar format follow one another.
+    /// It starts and ends on page boundaries, so a GPU can import it; what comes after the picture is not published.
     /// </summary>
     public Span<byte> Pixels { get; }
 
-    /// <summary>For a memory buffer, the bytes per row of the first plane; 0 for a shared buffer.</summary>
+    /// <summary>Gets the bytes per row of the first plane in <see cref="Pixels"/>.</summary>
     public int Stride { get; }
 
     /// <summary>
-    /// Queues the buffer to the consumer as the next frame. Rendering has finished when this is called,
-    /// or, under explicit sync with timelines the application supplied, signals their acquire point.
+    /// Gets the point the consumer waits for before it reads the frame, under explicit sync. A GPU can signal it, so that no
+    /// thread waits for the rendering: publish with <c>signalAcquire: false</c> then.
     /// </summary>
-    public void Publish() => Publish(signalAcquire: true);
+    public PipeWireSyncPoint? Acquire { get; }
 
-    /// <summary>Queues the buffer to the consumer as the next frame.</summary>
+    /// <summary>Gives the frame to the consumer.</summary>
     /// <param name="signalAcquire">
-    /// Whether the library signals <see cref="Acquire"/> now, rendering having finished; false when the
-    /// application's GPU work signals it once the frame is rendered, and the consumer waits for that.
+    /// Whether the frame is finished. False when the application's GPU signals <see cref="Acquire"/> once it is.
     /// </param>
-    public void Publish(bool signalAcquire) =>
-        (_output ?? throw new InvalidOperationException("The frame was not opened.")).EndFrame(
-            publish: true,
-            signalAcquire
-        );
+    /// <exception cref="InvalidOperationException">This is not a frame from an output.</exception>
+    public void Publish(bool signalAcquire = true)
+    {
+        if (_frames is null || _frame is null)
+        {
+            throw new InvalidOperationException(
+                "There is no frame. TryBeginFrame did not return one."
+            );
+        }
 
-    /// <summary>Ends the frame; unless it was published, the buffer goes back unused.</summary>
-    public void Dispose() => _output?.EndFrame(publish: false);
+        _frames.End(_frame, publish: true, signalAcquire);
+    }
+
+    /// <summary>Gives the buffer back unused, unless the frame was published.</summary>
+    public void Dispose()
+    {
+        if (_frames is not null && _frame is not null)
+        {
+            _frames.End(_frame, publish: false, isWritten: false);
+        }
+    }
 }

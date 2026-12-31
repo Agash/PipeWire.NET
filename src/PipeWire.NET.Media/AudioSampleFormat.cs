@@ -3,20 +3,24 @@ namespace PipeWire.NET.Media;
 /// <summary>PCM sample formats supported by <see cref="PipeWireAudioCapture"/> / <see cref="PipeWireAudioOutput"/>.</summary>
 public enum AudioSampleFormat
 {
+    /// <summary>None this library knows.</summary>
+    /// <remarks>Told instead of guessing: samples read in the wrong format play, and sound like a broken device.</remarks>
+    Unknown = 0,
+
     /// <summary>32-bit IEEE float, interleaved.</summary>
-    F32Le,
+    F32Le = 1,
 
     /// <summary>16-bit signed integer, little-endian, interleaved.</summary>
-    S16Le,
+    S16Le = 2,
 
     /// <summary>24-bit signed integer (3-byte packed), little-endian, interleaved.</summary>
-    S24Le,
+    S24Le = 3,
 
     /// <summary>32-bit signed integer, little-endian, interleaved.</summary>
-    S32Le,
+    S32Le = 4,
 
     /// <summary>8-bit unsigned integer, interleaved.</summary>
-    U8,
+    U8 = 5,
 
     /// <summary>24-bit signed integer in a 32-bit container, little-endian, interleaved.</summary>
     /// <remarks>
@@ -24,18 +28,13 @@ public enum AudioSampleFormat
     /// commonly report this one, and reading it as three-byte packed shifts every sample after the
     /// first.
     /// </remarks>
-    S24_32Le,
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Naming",
+        "CA1707",
+        Justification = "Without it the two numbers would read as one."
+    )]
+    S24_32Le = 6,
 
     /// <summary>64-bit IEEE float, interleaved.</summary>
-    F64Le,
-
-    /// <summary>
-    /// A format this library does not model. The samples are whatever the producer negotiated and
-    /// cannot be interpreted without knowing which format that was.
-    /// </summary>
-    /// <remarks>
-    /// Reported rather than guessed. Falling back to <see cref="F32Le"/> would make a consumer read
-    /// four-byte floats out of, say, 24-in-32 integers: audio that plays, sounds wrong, and blames the device.
-    /// </remarks>
-    Unknown,
+    F64Le = 7,
 }

@@ -1,44 +1,57 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
-using PipeWire.NET;
-using PipeWire.NET.Interop;
 
 namespace PipeWire.NET.Media;
 
 /// <summary>Duplicating a borrowed dmabuf descriptor so it can outlive the handler that saw it.</summary>
 internal static class Descriptors
 {
-    /// <summary>Duplicates <paramref name="fd"/>, or returns -1 when it is not a descriptor.</summary>
+    // SAFETY: every pointer is to a local that outlives the call, and only descriptors this library owns are closed.
+
+    /// <summary>Duplicates <paramref name="fd"/>, or returns an invalid handle when it is not a descriptor.</summary>
     /// <exception cref="IOException">The kernel refused to duplicate it.</exception>
     /// <remarks>
     /// Close-on-exec, so a dmabuf a caller kept does not turn up in a process it spawns later.
     /// <c>dup</c> would not set it.
     /// </remarks>
-    internal static SafeDescriptorHandle Duplicate(long fd)
+    internal static SafeFileHandle Duplicate(long fd)
     {
         if (fd < 0)
-            return new SafeDescriptorHandle();
+        {
+            return new SafeFileHandle();
+        }
 
         // Range-checked before the narrowing cast. A descriptor is an int on Linux, so a value
         // outside that range did not come from the kernel and truncating it names a different file.
         if (fd > int.MaxValue)
+        {
             throw new IOException(
-                $"descriptor {fd} is not a file descriptor this process can hold."
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"descriptor {fd} is not a file descriptor this process can hold."
+                )
             );
+        }
 
         if (!OperatingSystem.IsLinux())
+        {
             throw new PlatformNotSupportedException("descriptors are a Linux concept here.");
+        }
 
         try
         {
-            using SafeFileHandle copy = FdInterop.DuplicateWithCloseOnExec((int)fd);
-            var owned = new SafeDescriptorHandle((int)copy.DangerousGetHandle());
-            copy.SetHandleAsInvalid();
-            return owned;
+            return FdInterop.DuplicateWithCloseOnExec((int)fd);
         }
         catch (PipeWireInteropException e)
         {
-            throw new IOException($"dup of descriptor {fd} failed with errno {-e.Result}.", e);
+            throw new IOException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"dup of descriptor {fd} failed with errno {-e.Result}."
+                ),
+                e
+            );
         }
     }
 
@@ -54,11 +67,21 @@ internal static class Descriptors
     /// <exception cref="IOException">The kernel refused.</exception>
     internal static int CreateEventfd()
     {
-        int fd = NativeLibc.eventfd(0, NativeLibc.O_CLOEXEC);
-        if (fd < 0)
-            throw new IOException($"eventfd failed with errno {Marshal.GetLastPInvokeError()}.");
+        unsafe
+        {
+            int fd = NativeLibc.eventfd(0, NativeLibc.O_CLOEXEC);
+            if (fd < 0)
+            {
+                throw new IOException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"eventfd failed with errno {Marshal.GetLastPInvokeError()}."
+                    )
+                );
+            }
 
-        return fd;
+            return fd;
+        }
     }
 
     /// <summary>Whether the kernel says <paramref name="fd"/> is an eventfd.</summary>
@@ -70,11 +93,15 @@ internal static class Descriptors
     internal static bool IsEventfd(int fd)
     {
         if (fd < 0)
+        {
             return false;
+        }
 
         try
         {
-            string? target = new FileInfo($"/proc/self/fd/{fd}").LinkTarget;
+            string? target = new FileInfo(
+                string.Create(CultureInfo.InvariantCulture, $"/proc/self/fd/{fd}")
+            ).LinkTarget;
             return string.Equals(target, "anon_inode:[eventfd]", StringComparison.Ordinal);
         }
         catch (IOException)
@@ -95,14 +122,19 @@ internal static class Descriptors
     /// <remarks>
     /// Retried on EINTR: a dropped signal is a peer left waiting until its timeout.
     /// </remarks>
-    internal static unsafe int SignalEventfd(int fd)
+    internal static int SignalEventfd(int fd)
     {
         ulong one = 1;
-        while (NativeLibc.write(fd, &one, 8) < 0)
+        unsafe
         {
-            int errno = Marshal.GetLastPInvokeError();
-            if (errno != NativeLibc.EINTR)
-                return errno;
+            while (NativeLibc.write(fd, &one, 8) < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno != NativeLibc.EINTR)
+                {
+                    return errno;
+                }
+            }
         }
 
         return 0;
@@ -114,46 +146,64 @@ internal static class Descriptors
     /// deadline and the same three outcomes as a syncobj wait. Upstream's example blocks without
     /// one; a peer that never signals would then hang the loop thread for good.
     /// </remarks>
-    internal static unsafe SyncWait WaitEventfd(int fd, TimeSpan timeout)
+    internal static SyncWait WaitEventfd(int fd, TimeSpan timeout)
     {
-        long deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        long startedAt = TimeProvider.System.GetTimestamp();
 
-        while (true)
+        unsafe
         {
-            var pfd = new PosixPollFd { fd = fd, events = (short)NativeLibc.POLLIN };
-            int remaining = (int)Math.Max(0, deadline - Environment.TickCount64);
-
-            int ready = NativeLibc.poll(&pfd, 1, remaining);
-            if (ready < 0)
+            while (true)
             {
+                var pfd = new PosixPollFd { fd = fd, events = NativeLibc.POLLIN };
+                TimeSpan left = timeout - TimeProvider.System.GetElapsedTime(startedAt);
+                int remaining = (int)Math.Max(0, Math.Ceiling(left.TotalMilliseconds));
+
+                int ready = NativeLibc.poll(&pfd, 1, remaining);
+                if (ready == 0)
+                {
+                    return new SyncWait(SyncWaitOutcome.TimedOut, NativeLibc.ETIME);
+                }
+
+                if (ready > 0 && FaultOf(pfd.revents) is { } fault)
+                {
+                    return new SyncWait(SyncWaitOutcome.Failed, fault);
+                }
+
+                ulong taken;
+                if (ready > 0 && NativeLibc.read(fd, &taken, 8) >= 0)
+                {
+                    return new SyncWait(SyncWaitOutcome.Reached, 0);
+                }
+
+                // Of the call that failed, whichever it was. A signal only interrupts it.
                 int errno = Marshal.GetLastPInvokeError();
-                if (errno == NativeLibc.EINTR)
-                    continue;
-                return new SyncWait(SyncWaitOutcome.Failed, errno);
+                if (errno != NativeLibc.EINTR)
+                {
+                    return new SyncWait(SyncWaitOutcome.Failed, errno);
+                }
             }
-
-            if (ready == 0)
-                return new SyncWait(SyncWaitOutcome.TimedOut, NativeLibc.ETIME);
-
-            if ((pfd.revents & NativeLibc.POLLNVAL) != 0)
-                return new SyncWait(SyncWaitOutcome.Failed, NativeLibc.EBADF);
-
-            if ((pfd.revents & (NativeLibc.POLLERR | NativeLibc.POLLHUP)) != 0)
-                return new SyncWait(SyncWaitOutcome.Failed, NativeLibc.EIO);
-
-            ulong taken;
-            if (NativeLibc.read(fd, &taken, 8) >= 0)
-                return new SyncWait(SyncWaitOutcome.Reached, 0);
-
-            int readErrno = Marshal.GetLastPInvokeError();
-            if (readErrno != NativeLibc.EINTR)
-                return new SyncWait(SyncWaitOutcome.Failed, readErrno);
         }
     }
 
     internal static void CloseDescriptor(int fd)
     {
-        if (fd >= 0)
-            _ = NativeLibc.close(fd);
+        unsafe
+        {
+            if (fd >= 0)
+            {
+                _ = NativeLibc.close(fd);
+            }
+        }
+    }
+
+    // What poll says is wrong with a descriptor, as an errno.
+    private static int? FaultOf(short events)
+    {
+        if ((events & NativeLibc.POLLNVAL) != 0)
+        {
+            return NativeLibc.EBADF;
+        }
+
+        return (events & (NativeLibc.POLLERR | NativeLibc.POLLHUP)) != 0 ? NativeLibc.EIO : null;
     }
 }

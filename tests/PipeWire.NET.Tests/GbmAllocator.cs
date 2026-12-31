@@ -1,5 +1,8 @@
+#pragma warning disable SA1300 // The C functions keep their own names.
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using Microsoft.Win32.SafeHandles;
 
 namespace PipeWire.NET.Tests;
 
@@ -18,29 +21,68 @@ namespace PipeWire.NET.Tests;
 internal sealed class GbmAllocator : IDisposable
 {
     public const ulong LinearModifier = 0; // DRM_FORMAT_MOD_LINEAR
+
+    /// <summary>The first render node, which the tests that need any GPU use.</summary>
+    public const string RenderNode = "/dev/dri/renderD128";
+
     private const uint GbmFormatArgb8888 = 0x34325241; // fourcc('A','R','2','4') == BGRA byte order (LE)
 
-    private readonly int _drmFd;
-    private readonly IntPtr _device;
+    private readonly SafeFileHandle _node;
+    private readonly GbmDevice _device;
     private readonly List<Buffer> _live = [];
     private readonly Lock _gate = new();
     private bool _disposed;
 
-    public GbmAllocator(string renderNode)
+    private GbmAllocator(string renderNode)
     {
-        _drmFd = open(
-            renderNode,
-            2 /* O_RDWR */
-        );
-        if (_drmFd < 0)
-            throw new InvalidOperationException(
-                $"open({renderNode}) failed errno={Marshal.GetLastPInvokeError()}"
-            );
-        _device = gbm_create_device(_drmFd);
-        if (_device == IntPtr.Zero)
+        unsafe
         {
-            close(_drmFd);
-            throw new InvalidOperationException("gbm_create_device failed");
+            _node = File.OpenHandle(
+                renderNode,
+                access: FileAccess.ReadWrite,
+                share: FileShare.ReadWrite
+            );
+            _device = new GbmDevice(gbm_create_device((int)_node.DangerousGetHandle()));
+            if (_device.IsInvalid)
+            {
+                _node.Dispose();
+                throw new InvalidOperationException("gbm_create_device failed");
+            }
+        }
+    }
+
+    /// <summary>Opens the machine's first render node, or skips the test where there is none.</summary>
+    /// <returns>The allocator.</returns>
+    /// <exception cref="AssertInconclusiveException">There is no GPU, or its buffers cannot be allocated.</exception>
+    public static GbmAllocator OpenOrSkip() => OpenOrSkip(RenderNode);
+
+    /// <summary>Opens a render node, or skips the test where it cannot be used.</summary>
+    /// <param name="renderNode">The device file.</param>
+    /// <returns>The allocator.</returns>
+    /// <exception cref="AssertInconclusiveException">There is no such node, or its buffers cannot be allocated.</exception>
+    public static GbmAllocator OpenOrSkip(string renderNode)
+    {
+        if (!File.Exists(renderNode))
+        {
+            throw new AssertInconclusiveException($"There is no render node {renderNode}.");
+        }
+
+        try
+        {
+            return new GbmAllocator(renderNode);
+        }
+        catch (Exception exception)
+            when (exception
+                    is InvalidOperationException
+                        or IOException
+                        or UnauthorizedAccessException
+                        or DllNotFoundException
+            )
+        {
+            throw new AssertInconclusiveException(
+                $"The GPU cannot allocate buffers here: {exception.Message}",
+                exception
+            );
         }
     }
 
@@ -51,24 +93,30 @@ internal sealed class GbmAllocator : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
 
             ulong mod = LinearModifier;
-            IntPtr bo = gbm_bo_create_with_modifiers(
-                _device,
-                (uint)width,
-                (uint)height,
-                GbmFormatArgb8888,
-                ref mod,
-                1
-            );
-            if (bo == IntPtr.Zero)
-                throw new InvalidOperationException(
-                    "gbm_bo_create_with_modifiers failed (LINEAR BGRA)"
+            unsafe
+            {
+                nint bo = gbm_bo_create_with_modifiers(
+                    _device.DangerousGetHandle(),
+                    (uint)width,
+                    (uint)height,
+                    GbmFormatArgb8888,
+                    ref mod,
+                    1
                 );
-            int fd = gbm_bo_get_fd(bo);
-            uint stride = gbm_bo_get_stride(bo);
-            uint offset = gbm_bo_get_offset(bo, 0);
-            var buffer = new Buffer(this, bo, fd, offset, (int)stride, stride * (uint)height);
-            _live.Add(buffer);
-            return buffer;
+                if (bo == nint.Zero)
+                {
+                    throw new InvalidOperationException(
+                        "gbm_bo_create_with_modifiers failed (LINEAR BGRA)"
+                    );
+                }
+
+                int fd = gbm_bo_get_fd(bo);
+                uint stride = gbm_bo_get_stride(bo);
+                uint offset = gbm_bo_get_offset(bo, 0);
+                var buffer = new Buffer(this, bo, fd, offset, (int)stride, stride * (uint)height);
+                _live.Add(buffer);
+                return buffer;
+            }
         }
     }
 
@@ -77,28 +125,63 @@ internal sealed class GbmAllocator : IDisposable
         lock (_gate)
         {
             if (_disposed)
+            {
                 return;
+            }
 
             // Buffers before the device they were allocated from.
             foreach (Buffer b in _live.ToArray())
+            {
                 b.Release();
+            }
+
             _live.Clear();
 
-            if (_device != IntPtr.Zero)
-                gbm_device_destroy(_device);
-            if (_drmFd >= 0)
-                close(_drmFd);
+            _device.Dispose();
+
+            _node.Dispose();
             _disposed = true;
         }
     }
 
+    [DllImport("libc")]
+    private static extern unsafe int close(int fd);
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe nint gbm_create_device(int fd);
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe void gbm_device_destroy(nint dev);
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe nint gbm_bo_create_with_modifiers(
+        nint dev,
+        uint w,
+        uint h,
+        uint format,
+        ref ulong modifiers,
+        uint count
+    );
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe int gbm_bo_get_fd(nint bo);
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe uint gbm_bo_get_stride(nint bo);
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe uint gbm_bo_get_offset(nint bo, int plane);
+
+    [DllImport("libgbm.so.1")]
+    private static extern unsafe void gbm_bo_destroy(nint bo);
+
     public sealed class Buffer : IDisposable
     {
         private readonly GbmAllocator _owner;
-        private IntPtr _bo;
+        private nint _bo;
         private int _fd;
 
-        internal Buffer(GbmAllocator owner, IntPtr bo, int fd, uint offset, int stride, uint size)
+        internal Buffer(GbmAllocator owner, nint bo, int fd, uint offset, int stride, uint size)
         {
             _owner = owner;
             _bo = bo;
@@ -119,8 +202,11 @@ internal sealed class GbmAllocator : IDisposable
             lock (_owner._gate)
             {
                 // Already released with its allocator, or disposed twice: nothing left to free.
-                if (_bo == IntPtr.Zero)
+                if (_bo == nint.Zero)
+                {
                     return;
+                }
+
                 Release();
                 _owner._live.Remove(this);
             }
@@ -129,46 +215,38 @@ internal sealed class GbmAllocator : IDisposable
         /// <summary>Frees the descriptor and the buffer object. Called with the allocator's gate held.</summary>
         internal void Release()
         {
-            if (_fd >= 0)
-                close(_fd);
-            if (_bo != IntPtr.Zero)
-                gbm_bo_destroy(_bo);
+            unsafe
+            {
+                if (_fd >= 0)
+                {
+                    _ = close(_fd);
+                }
+
+                if (_bo != nint.Zero)
+                {
+                    gbm_bo_destroy(_bo);
+                }
+            }
+
             _fd = -1;
-            _bo = IntPtr.Zero;
+            _bo = nint.Zero;
         }
     }
 
-    [DllImport("libc", SetLastError = true)]
-    private static extern int open(string path, int flags);
+    private sealed class GbmDevice : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        /// <param name="device">What <c>gbm_create_device</c> returned.</param>
+        internal GbmDevice(nint device)
+            : base(ownsHandle: true) => SetHandle(device);
 
-    [DllImport("libc")]
-    private static extern int close(int fd);
+        protected override bool ReleaseHandle()
+        {
+            unsafe
+            {
+                gbm_device_destroy(handle);
+            }
 
-    [DllImport("libgbm.so.1")]
-    private static extern IntPtr gbm_create_device(int fd);
-
-    [DllImport("libgbm.so.1")]
-    private static extern void gbm_device_destroy(IntPtr dev);
-
-    [DllImport("libgbm.so.1")]
-    private static extern IntPtr gbm_bo_create_with_modifiers(
-        IntPtr dev,
-        uint w,
-        uint h,
-        uint format,
-        ref ulong modifiers,
-        uint count
-    );
-
-    [DllImport("libgbm.so.1")]
-    private static extern int gbm_bo_get_fd(IntPtr bo);
-
-    [DllImport("libgbm.so.1")]
-    private static extern uint gbm_bo_get_stride(IntPtr bo);
-
-    [DllImport("libgbm.so.1")]
-    private static extern uint gbm_bo_get_offset(IntPtr bo, int plane);
-
-    [DllImport("libgbm.so.1")]
-    private static extern void gbm_bo_destroy(IntPtr bo);
+            return true;
+        }
+    }
 }

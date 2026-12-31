@@ -1,6 +1,4 @@
-using System.Collections.Immutable;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
@@ -11,11 +9,9 @@ namespace PipeWire.NET.Tests;
 /// </summary>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class SpaPodValueTests : PipeWireTestBase
 {
-    private static SpaObject Props(params SpaPodProperty[] properties) =>
-        new(SpaType.ObjectProps, SpaParamType.Props, [.. properties]);
-
     [TestMethod]
     public void EveryPrimitive_SurvivesAWriteAndAReadBack()
     {
@@ -25,8 +21,8 @@ public sealed class SpaPodValueTests : PipeWireTestBase
         SpaValue[] values =
         [
             SpaNone.Instance,
-            new SpaBool(true),
-            new SpaId(42),
+            new SpaBool(Value: true),
+            new SpaId(SpaIdValue.FromRaw(42)),
             new SpaInt(-7),
             new SpaLong(long.MinValue),
             new SpaFloat(0.75f),
@@ -53,29 +49,30 @@ public sealed class SpaPodValueTests : PipeWireTestBase
     public void AnObjectOfPropertiesRoundTrips_KeepingOrderAndFlags()
     {
         SpaObject original = Props(
-            new SpaPodProperty((uint)SpaProp.Volume, 0, new SpaFloat(0.5f)),
-            new SpaPodProperty((uint)SpaProp.Mute, SpaPodPropFlags.Mandatory, new SpaBool(true)),
+            new SpaPodProperty(SpaProp.Volume, SpaPodPropFlags.None, new SpaFloat(0.5f)),
+            new SpaPodProperty(SpaProp.Mute, SpaPodPropFlags.Mandatory, new SpaBool(Value: true)),
             new SpaPodProperty(
-                (uint)SpaProp.ChannelVolumes,
-                0,
+                SpaProp.ChannelVolumes,
+                SpaPodPropFlags.None,
                 new SpaArray(SpaType.Float, [new SpaFloat(0.25f), new SpaFloat(0.75f)])
             )
         );
 
         Assert.IsTrue(SpaPod.TryParse(SpaPod.ToBytes(original), out SpaValue? read));
-        var parsed = (SpaObject)read!;
+        SpaObject parsed = Assert.IsInstanceOfType<SpaObject>(read);
 
         Assert.AreEqual(SpaType.ObjectProps, parsed.ObjectType);
         Assert.AreEqual(SpaParamType.Props, parsed.ObjectId);
-        Assert.AreEqual(3, parsed.Properties.Length, "properties must not be reordered or lost");
-        Assert.AreEqual(SpaPodPropFlags.Mandatory, parsed.Find((uint)SpaProp.Mute)!.Flags);
-        Assert.AreEqual(new SpaFloat(0.5f), parsed[(uint)SpaProp.Volume]);
+        Assert.HasCount(3, parsed.Properties, "properties must not be reordered or lost");
+        // ! The object was built with this property.
+        Assert.AreEqual(SpaPodPropFlags.Mandatory, parsed.Find(SpaProp.Mute)!.Flags);
+        Assert.AreEqual(new SpaFloat(0.5f), parsed[SpaProp.Volume]);
 
-        var channels = (SpaArray)parsed[(uint)SpaProp.ChannelVolumes]!;
+        SpaArray channels = Assert.IsInstanceOfType<SpaArray>(parsed[SpaProp.ChannelVolumes]);
         Assert.AreEqual(SpaType.Float, channels.ChildType);
-        CollectionAssert.AreEqual(
-            new[] { 0.25f, 0.75f },
-            channels.Items.Cast<SpaFloat>().Select(f => f.Value).ToArray()
+        Assert.AreSequenceEqual(
+            [0.25f, 0.75f],
+            [.. channels.Items.Cast<SpaFloat>().Select(f => f.Value)]
         );
     }
 
@@ -89,7 +86,7 @@ public sealed class SpaPodValueTests : PipeWireTestBase
         );
 
         Assert.IsTrue(SpaPod.TryParse(SpaPod.ToBytes(choice), out SpaValue? read));
-        var parsed = (SpaChoice)read!;
+        SpaChoice parsed = Assert.IsInstanceOfType<SpaChoice>(read);
 
         Assert.AreEqual(SpaChoiceType.Range, parsed.Kind);
         Assert.AreEqual(
@@ -97,7 +94,7 @@ public sealed class SpaPodValueTests : PipeWireTestBase
             parsed.Default,
             "whatever the kind, the first alternative is the default or current value"
         );
-        Assert.AreEqual(3, parsed.Alternatives.Length);
+        Assert.HasCount(3, parsed.Alternatives);
     }
 
     [TestMethod]
@@ -109,21 +106,27 @@ public sealed class SpaPodValueTests : PipeWireTestBase
             SpaType.ObjectParamRoute,
             SpaParamType.Route,
             [
-                new SpaPodProperty((uint)SpaParamRoute.Index, 0, new SpaInt(3)),
-                new SpaPodProperty((uint)SpaParamRoute.Device, 0, new SpaInt(1)),
+                new SpaPodProperty(SpaParamRoute.Index, SpaPodPropFlags.None, new SpaInt(3)),
+                new SpaPodProperty(SpaParamRoute.Device, SpaPodPropFlags.None, new SpaInt(1)),
                 new SpaPodProperty(
-                    (uint)SpaParamRoute.Props,
-                    0,
-                    Props(new SpaPodProperty((uint)SpaProp.Mute, 0, new SpaBool(false)))
+                    SpaParamRoute.Props,
+                    SpaPodPropFlags.None,
+                    Props(
+                        new SpaPodProperty(
+                            SpaProp.Mute,
+                            SpaPodPropFlags.None,
+                            new SpaBool(Value: false)
+                        )
+                    )
                 ),
             ]
         );
 
         Assert.IsTrue(SpaPod.TryParse(SpaPod.ToBytes(route), out SpaValue? read));
-        var parsed = (SpaObject)read!;
-        var props = (SpaObject)parsed[(uint)SpaParamRoute.Props]!;
+        SpaObject parsed = Assert.IsInstanceOfType<SpaObject>(read);
+        SpaObject props = Assert.IsInstanceOfType<SpaObject>(parsed[SpaParamRoute.Props]);
 
-        Assert.AreEqual(new SpaBool(false), props[(uint)SpaProp.Mute]);
+        Assert.AreEqual(new SpaBool(Value: false), props[SpaProp.Mute]);
     }
 
     [TestMethod]
@@ -145,12 +148,11 @@ public sealed class SpaPodValueTests : PipeWireTestBase
         foreach (string text in (string[])["", "a", "ünïcödé", new string('x', 100)])
         {
             Assert.IsTrue(SpaPod.TryParse(SpaPod.ToBytes(new SpaString(text)), out SpaValue? read));
-            Assert.AreEqual(text, ((SpaString)read!).Value);
+            Assert.AreEqual(text, Assert.IsInstanceOfType<SpaString>(read).Value);
         }
     }
 
     // ------------------------------------------------------------------ hostile input
-
     [TestMethod]
     public void APodDeclaringMoreBodyThanTheBufferHolds_IsRefused()
     {
@@ -167,10 +169,12 @@ public sealed class SpaPodValueTests : PipeWireTestBase
     public void ATruncatedHeader_IsRefusedRatherThanRead()
     {
         foreach (int length in (int[])[0, 1, 7])
+        {
             Assert.IsFalse(
                 SpaPod.TryParse(new byte[length], out _),
                 $"{length} bytes is not a pod"
             );
+        }
     }
 
     [TestMethod]
@@ -193,7 +197,9 @@ public sealed class SpaPodValueTests : PipeWireTestBase
         // A stack overflow cannot be caught, so the limit is the only defence.
         SpaValue nested = new SpaInt(1);
         for (int i = 0; i < SpaPod.MaxDepth + 4; i++)
+        {
             nested = new SpaStruct([nested]);
+        }
 
         byte[] bytes = SpaPod.ToBytes(nested);
         Assert.IsFalse(SpaPod.TryParse(bytes, out _), "nesting past the limit must be refused");
@@ -210,36 +216,41 @@ public sealed class SpaPodValueTests : PipeWireTestBase
         BitConverter.TryWriteBytes(pod.AsSpan(8, 4), 0x1234u);
 
         Assert.IsTrue(SpaPod.TryParse(pod, out SpaValue? value));
-        var unknown = (SpaUnknown)value!;
+        SpaUnknown unknown = Assert.IsInstanceOfType<SpaUnknown>(value);
         Assert.AreEqual((SpaType)0xDEAD, unknown.UnknownType);
-        CollectionAssert.AreEqual(
+        Assert.AreSequenceEqual(
             new byte[] { 0x34, 0x12, 0, 0 },
-            unknown.Body.ToArray(),
+            [.. unknown.Body],
             "the bytes are kept so the value can be written back unchanged"
         );
 
-        CollectionAssert.AreEqual(pod, SpaPod.ToBytes(unknown));
+        Assert.AreSequenceEqual(pod, SpaPod.ToBytes(unknown));
     }
 
     [TestMethod]
     public void AnObjectWithARepeatedKey_ResolvesToTheFirstAsSpaDoes()
     {
         SpaObject duplicated = Props(
-            new SpaPodProperty((uint)SpaProp.Volume, 0, new SpaFloat(0.1f)),
-            new SpaPodProperty((uint)SpaProp.Volume, 0, new SpaFloat(0.9f))
+            new SpaPodProperty(SpaProp.Volume, SpaPodPropFlags.None, new SpaFloat(0.1f)),
+            new SpaPodProperty(SpaProp.Volume, SpaPodPropFlags.None, new SpaFloat(0.9f))
         );
 
         Assert.IsTrue(SpaPod.TryParse(SpaPod.ToBytes(duplicated), out SpaValue? read));
-        Assert.AreEqual(new SpaFloat(0.1f), ((SpaObject)read!)[(uint)SpaProp.Volume]);
+        Assert.AreEqual(
+            new SpaFloat(0.1f),
+            Assert.IsInstanceOfType<SpaObject>(read)[SpaProp.Volume]
+        );
     }
 
     [TestMethod]
     public void AskingForAKeyAnObjectDoesNotHave_IsNullRatherThanAnError()
     {
-        SpaObject props = Props(new SpaPodProperty((uint)SpaProp.Volume, 0, new SpaFloat(1f)));
+        SpaObject props = Props(
+            new SpaPodProperty(SpaProp.Volume, SpaPodPropFlags.None, new SpaFloat(1f))
+        );
 
-        Assert.IsNull(props[(uint)SpaProp.Mute]);
-        Assert.IsNull(props.Find((uint)SpaProp.Mute));
+        Assert.IsNull(props[SpaProp.Mute]);
+        Assert.IsNull(props.Find(SpaProp.Mute));
     }
 
     [TestMethod]
@@ -253,4 +264,24 @@ public sealed class SpaPodValueTests : PipeWireTestBase
         Assert.IsTrue(SpaPod.TryWrite(value, new byte[needed], out written));
         Assert.AreEqual(needed, written);
     }
+
+    /// <summary>Upstream's own macros count no values in it (SPA_POD_ARRAY_N_VALUES in pod.h).</summary>
+    [TestMethod]
+    public void AnEmptyArrayWithASizeForItsValues_IsAnEmptyArray()
+    {
+        SpaValue[] empty =
+        [
+            new SpaArray(SpaType.Int, []),
+            new SpaChoice(SpaChoiceType.Enum, SpaType.Id, []),
+        ];
+        foreach (SpaValue value in empty)
+        {
+            byte[] pod = SpaPod.ToBytes(value);
+            Assert.IsTrue(SpaPod.TryParse(pod, out SpaValue? parsed));
+            Assert.AreEqual(value, parsed);
+        }
+    }
+
+    private static SpaObject Props(params SpaPodProperty[] properties) =>
+        new(SpaType.ObjectProps, SpaParamType.Props, [.. properties]);
 }

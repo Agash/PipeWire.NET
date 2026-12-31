@@ -1,9 +1,8 @@
+#pragma warning disable MSTEST0051 // A ref struct cannot be captured, so it is made where it is used.
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
-using PipeWire.NET;
 using PipeWire.NET.Graph;
-using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
@@ -17,28 +16,13 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class SequenceAndPortConfigTests : PipeWireTestBase
 {
-    // ------------------------------------------------------------------ the sequence writer
-
-    private static SpaValue Parse(ReadOnlySpan<byte> pod)
-    {
-        Assert.IsTrue(
-            SpaPod.TryParse(pod, out SpaValue? value),
-            "the writer produced bytes the reader refuses"
-        );
-
-        return value!;
-    }
-
     [TestMethod]
     public void AnEmptySequence_RoundTrips()
     {
-        Span<byte> buffer = stackalloc byte[256];
-        var builder = new SpaPodBuilder(buffer);
-        builder.PushSequence(48000);
-
-        var value = (SpaSequence)Parse(builder.GetPod());
+        var value = (SpaSequence)Parse(SpaPod.ToBytes(new SpaSequence(48000, [])));
 
         Assert.AreEqual(48000u, value.Unit);
         Assert.IsEmpty(value.Controls);
@@ -52,23 +36,27 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
         byte[] noteOn = [0x90, 0x40, 0x7f];
         byte[] noteOff = [0x80, 0x40, 0x00];
 
-        Span<byte> buffer = stackalloc byte[256];
-        var builder = new SpaPodBuilder(buffer);
-        builder.PushSequence();
-        builder.AddControl(0, SpaControlType.Ump, noteOn);
-        builder.AddControl(480, SpaControlType.Ump, noteOff);
-
-        var value = (SpaSequence)Parse(builder.GetPod());
+        var value = (SpaSequence)Parse(
+            SpaPod.ToBytes(
+                new SpaSequence(
+                    0,
+                    [
+                        new(0, SpaControlType.Ump, new SpaBytes([.. noteOn])),
+                        new(480, SpaControlType.Ump, new SpaBytes([.. noteOff])),
+                    ]
+                )
+            )
+        );
 
         Assert.AreEqual(0u, value.Unit);
         Assert.HasCount(2, value.Controls);
 
         Assert.AreEqual(0u, value.Controls[0].Offset);
-        Assert.AreEqual((uint)SpaControlType.Ump, value.Controls[0].Type);
-        CollectionAssert.AreEqual(noteOn, ((SpaBytes)value.Controls[0].Value).Value.ToArray());
+        Assert.AreEqual(SpaControlType.Ump, value.Controls[0].Type);
+        Assert.AreSequenceEqual(noteOn, [.. ((SpaBytes)value.Controls[0].Value).Value]);
 
         Assert.AreEqual(480u, value.Controls[1].Offset);
-        CollectionAssert.AreEqual(noteOff, ((SpaBytes)value.Controls[1].Value).Value.ToArray());
+        Assert.AreSequenceEqual(noteOff, [.. ((SpaBytes)value.Controls[1].Value).Value]);
     }
 
     [TestMethod]
@@ -77,23 +65,28 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
         // Every pod is padded to eight bytes, and the padding belongs between pods rather than to
         // the pod. A writer that counted it into the size makes the reader compute a wrong number of
         // following controls, which shows up as a refusal here rather than as a wrong value.
-        Span<byte> buffer = stackalloc byte[256];
         foreach (int length in new[] { 1, 3, 7, 8, 9, 15, 16 })
         {
             byte[] payload = [.. Enumerable.Range(0, length).Select(static i => (byte)i)];
 
-            var builder = new SpaPodBuilder(buffer);
-            builder.PushSequence();
-            builder.AddControl(0, SpaControlType.Midi, payload);
-            builder.AddControl(1, SpaControlType.Midi, payload);
-
-            var value = (SpaSequence)Parse(builder.GetPod());
+            var bytes = new SpaBytes([.. payload]);
+            var value = (SpaSequence)Parse(
+                SpaPod.ToBytes(
+                    new SpaSequence(
+                        0,
+                        [new(0, SpaControlType.Midi, bytes), new(1, SpaControlType.Midi, bytes)]
+                    )
+                )
+            );
 
             Assert.HasCount(2, value.Controls, $"a {length} byte payload lost a control");
-            CollectionAssert.AreEqual(
+            Assert.AreSequenceEqual(
                 payload,
-                ((SpaBytes)value.Controls[1].Value).Value.ToArray(),
-                $"a {length} byte payload came back wrong"
+                [.. ((SpaBytes)value.Controls[1].Value).Value],
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"a {length} byte payload came back wrong"
+                )
             );
         }
     }
@@ -103,37 +96,34 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
     {
         // The other control shape: a Props object applied at an offset, which is how timed
         // automation rides the same sequence as MIDI.
-        Span<byte> buffer = stackalloc byte[256];
-        var builder = new SpaPodBuilder(buffer);
-        builder.PushSequence();
-        builder.AddControl(256, SpaControlType.Properties);
-        builder.PushObject(SpaType.ObjectProps, SpaParamType.Props);
-        builder.AddLong(SpaProp.LatencyOffsetNsec, 1234);
-        builder.Pop();
-
-        var value = (SpaSequence)Parse(builder.GetPod());
+        var value = (SpaSequence)Parse(
+            SpaPod.ToBytes(
+                new SpaSequence(
+                    0,
+                    [
+                        new(
+                            256,
+                            SpaControlType.Properties,
+                            new SpaObject(
+                                SpaType.ObjectProps,
+                                SpaParamType.Props,
+                                [new(SpaProp.LatencyOffsetNanoseconds, new SpaLong(1234))]
+                            )
+                        ),
+                    ]
+                )
+            )
+        );
 
         Assert.HasCount(1, value.Controls);
         Assert.AreEqual(256u, value.Controls[0].Offset);
 
         var props = (SpaObject)value.Controls[0].Value;
         Assert.AreEqual(SpaType.ObjectProps, props.ObjectType);
-        Assert.AreEqual(new SpaLong(1234), props[SpaProp.LatencyOffsetNsec]);
-    }
-
-    [TestMethod]
-    public void PoppingWithNothingOpen_IsRefused()
-    {
-        Assert.ThrowsExactly<InvalidOperationException>(static () =>
-        {
-            Span<byte> buffer = stackalloc byte[64];
-            var builder = new SpaPodBuilder(buffer);
-            builder.Pop();
-        });
+        Assert.AreEqual(new SpaLong(1234), props[SpaProp.LatencyOffsetNanoseconds]);
     }
 
     // ------------------------------------------------------------------ port configuration
-
     [TestMethod]
     public void APortConfig_SurvivesTheRoundTrip()
     {
@@ -144,7 +134,7 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
             Control: true
         );
 
-        PipeWirePortConfig? read = PipeWirePortConfig.From(written.ToParameter());
+        var read = PipeWirePortConfig.From(written.ToParameter());
 
         Assert.AreEqual(written, read);
     }
@@ -160,7 +150,7 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
         ).ToParameter();
 
         Assert.IsNull(
-            param[(uint)SpaParamPortConfig.Format],
+            param[SpaParamPortConfig.Format],
             "an absent format filter was written as an empty object"
         );
     }
@@ -171,7 +161,7 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
         var filter = new SpaObject(
             SpaType.ObjectFormat,
             SpaParamType.EnumFormat,
-            [new SpaPodProperty((uint)SpaFormat.AudioChannels, 0, new SpaInt(2))]
+            [new SpaPodProperty(SpaFormat.AudioChannels, SpaPodPropFlags.None, new SpaInt(2))]
         );
 
         var written = new PipeWirePortConfig(
@@ -180,10 +170,10 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
             Format: filter
         );
 
-        PipeWirePortConfig? read = PipeWirePortConfig.From(written.ToParameter());
+        var read = PipeWirePortConfig.From(written.ToParameter());
 
         Assert.IsNotNull(read?.Format);
-        Assert.AreEqual(new SpaInt(2), read!.Format![(uint)SpaFormat.AudioChannels]);
+        Assert.AreEqual(new SpaInt(2), read.Format[SpaFormat.AudioChannels]);
     }
 
     [TestMethod]
@@ -192,28 +182,11 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
         var props = new SpaObject(SpaType.ObjectProps, SpaParamType.Props, []);
 
         Assert.IsNull(PipeWirePortConfig.From(props));
-        Assert.IsNull(PipeWirePortConfig.From(null));
-    }
-
-    // ------------------------------------------------------------------ explicit sync
-
-    [TestMethod]
-    public void TheUnscheduledReleaseFlag_IsReadOffTheTimeline()
-    {
-        Assert.IsTrue(
-            new VideoSyncTimeline(
-                SpaMetaSyncTimelineFlags.UnscheduledRelease,
-                1,
-                2
-            ).ReleaseIsUnscheduled
-        );
-        Assert.IsFalse(new VideoSyncTimeline(0, 1, 2).ReleaseIsUnscheduled);
+        Assert.IsNull(PipeWirePortConfig.From(param: null));
     }
 
     // ------------------------------------------------------------------ live session
-
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
     public async Task APortConfigWrite_ReachesTheDaemon()
@@ -222,46 +195,62 @@ public sealed class SequenceAndPortConfigTests : PipeWireTestBase
         // one to write: whether the daemon accepts or refuses, the write path itself is what
         // is under test, and both outcomes complete the round trip. The node is throwaway
         // because a successful write destroys and recreates its ports.
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-portconfig-live",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
-        PipeWireNode node = await registry
-            .CreateVirtualSink("PortConfigLive")
-            .WithName($"pwnet_pconf_{Environment.ProcessId}_{Random.Shared.Next():x}")
-            .ExecuteAsync(cts.Token);
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "PortConfigLive",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_pconf_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+            },
+            cts.Token
+        );
 
         try
         {
-            await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-            await control.ReadyAsync(cts.Token);
+            await using PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
 
             ImmutableArray<PipeWirePortConfig> configs = await control.EnumeratePortConfigsAsync(
                 cts.Token
             );
-            Console.Error.WriteLine($"adapter reports {configs.Length} port configs");
+            TestContext.WriteLine($"adapter reports {configs.Length} port configs");
 
             var dsp = new PipeWirePortConfig(SpaDirection.Output, SpaParamPortConfigMode.Dsp);
 
             try
             {
                 await control.SetPortConfigAsync(dsp, cts.Token);
-                Console.Error.WriteLine("port config write accepted");
+                TestContext.WriteLine("port config write accepted");
             }
             catch (PipeWireException ex)
             {
-                Console.Error.WriteLine($"port config write refused: {ex.Message}");
+                TestContext.WriteLine($"port config write refused: {ex.Message}");
             }
         }
         finally
         {
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+            await registry.DestroyAsync(node.Id, cts.Token);
         }
+    }
+
+    // ------------------------------------------------------------------ the sequence writer
+    private static SpaValue Parse(ReadOnlySpan<byte> pod)
+    {
+        Assert.IsTrue(
+            SpaPod.TryParse(pod, out SpaValue? value),
+            "the writer produced bytes the reader refuses"
+        );
+
+        // ! Asserted above.
+        return value!;
     }
 }

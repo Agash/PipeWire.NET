@@ -1,12 +1,12 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Buffers;
-using System.Collections.Concurrent;
+using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -16,7 +16,7 @@ namespace PipeWire.NET.Graph;
 /// <remarks>
 /// <para>
 /// The counterpart to <see cref="PipeWireMetadataProxy"/>, which consumes somebody else's store.
-/// The session's <c>default</c> store is shared by everything on the machine, so an application
+/// The session's <c>"default"</c> store is shared by everything on the machine, so an application
 /// with state of its own wants a store of its own rather than a key prefix in the shared one.
 /// </para>
 /// <para>
@@ -39,89 +39,81 @@ namespace PipeWire.NET.Graph;
 /// daemon had it before any bind, and changes made while a bind is in progress are held until it is
 /// over. The cost is one core round trip for each burst of changes.
 /// </para>
-/// <para>
-/// <b>Dispose it; do not let it fall out of scope.</b> The callbacks the daemon holds refer back
-/// here through a weak handle, so an instance the application drops is collected and simply stops
-/// delivering, with no error and no final state change. That is the deliberate half of the trade:
-/// a strong handle would keep every one ever made alive for the life of the process. What it costs
-/// is that the garbage collector cannot be the thing that closes one, because by the time it runs
-/// there is nothing left to close it from.
-/// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDisposable
+[SuppressMessage(
+    "Design",
+    "CA1003",
+    Justification = "The event hands over one value, and EventHandler<T> takes any type: a class around it would only be unwrapped again."
+)]
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed partial class PipeWireMetadataProvider : PipeWireProvider
 {
+    // SAFETY: the methods are static functions with the signatures of pw_metadata_methods, the object is a handle
+    // that is freed after the store is withdrawn, and strings are pinned for the listeners.
     // Changes encoded on the stack up to this size; larger ones rent.
     private const int StackEncoding = 1024;
 
-    private readonly PipeWireContext _ctx;
     private readonly ILogger _logger;
     private readonly bool _export;
-    private readonly ConcurrentDictionary<
+    private readonly MetadataDelivery? _delivery;
+
+    // Replaced as a whole under the loop lock, so a reader on any thread sees a clear done or not done.
+    private volatile ImmutableDictionary<
         (uint Subject, string Key),
         PipeWireMetadataEntry
-    > _entries = new();
+    > _entries = [];
 
-    // The implementation, in unmanaged memory because the daemon's side keeps raw pointers into it:
-    // the interface the store is known by, its method table and its listeners.
-    private unsafe spa_interface* _interface;
-    private unsafe pw_metadata_methods* _methods;
-    private unsafe spa_hook_list* _hooks;
-    private GCHandle _self;
-
-    // An in-process store's global. Unused when exporting.
-    private PipeWireImplMetadataHandle? _impl;
-
-    // The proxy pw_core_export hands back. Owned here: destroying it is what withdraws the store
-    // from the daemon, and it has to go before the implementation it points at.
-    private PipeWireProxyHandle? _exported;
-
-    // Whether every listener added from here on is a client binding the store. The ones added while
-    // the store is published are its own: the export's, or the in-process global's.
-    private bool _published;
-
-    // The bind-window workaround, all under the loop lock. A change is unconfirmed from when it is
-    // sent until a round trip started after it comes back with no bind seen in between; while any
-    // bind is in progress changes are held. Each entry is the change's place in sending order.
-    private readonly Dictionary<(uint Subject, string? Key), long> _unconfirmed = [];
-    private long _sent;
-    private long _bindEpoch;
-    private int _bindsInProgress;
-    private bool _confirming;
+    [SuppressMessage(
+        "Usage",
+        "CA2213",
+        Justification = "The handle of the exported object owns it and disposes it."
+    )]
+    private NativeInterface? _served;
     private int _binds;
-    private volatile bool _disposed;
 
-    private PipeWireMetadataProvider(PipeWireContext ctx, string name, bool export, ILogger logger)
+    /// <summary>Initializes a new instance of the <see cref="PipeWireMetadataProvider"/> class, an empty store.</summary>
+    /// <param name="context">The context to publish on.</param>
+    /// <param name="name">Its <c>metadata.name</c>.</param>
+    /// <param name="export">
+    /// Whether other clients can use the store. <see langword="false"/> publishes it in this client's own context only.
+    /// </param>
+    /// <exception cref="ArgumentException"><paramref name="name"/> is empty.</exception>
+    /// <remarks>
+    /// Entries set before publishing are there when the first client looks. Keep one store for as long as it is needed:
+    /// taking stores out of the graph and putting them back while the session manager rebuilds a device can leave the daemon
+    /// with a client it never reads from again, and then it answers nobody until the session restarts.
+    /// </remarks>
+    public PipeWireMetadataProvider(PipeWireContext context, string name, bool export = true)
+        : base(context, name)
     {
-        _ctx = ctx;
-        Name = name;
         _export = export;
-        _logger = logger;
+        _logger = context.LoggerFactory.CreateLogger<PipeWireMetadataProvider>();
+        _delivery = export ? new MetadataDelivery(context, name, EmitCurrent, _logger) : null;
     }
-
-    /// <summary>The store's <c>metadata.name</c>, which is how other clients find it.</summary>
-    public string Name { get; }
 
     /// <summary>Raised when anyone changes an entry, including this client.</summary>
     /// <remarks>Handlers run on the PipeWire loop thread; one that throws is reported and does not stop the others.</remarks>
-    public event Action<PipeWireMetadataProvider, PipeWireMetadataEntry>? EntryChanged;
+    public event EventHandler<PipeWireMetadataEntry>? EntryChanged;
 
     /// <summary>
     /// Raised when a client binds the store, once it has been sent everything the store holds.
     /// </summary>
     /// <remarks>Handlers run on the PipeWire loop thread; one that throws is reported and does not stop the others.</remarks>
-    public event Action<PipeWireMetadataProvider>? ClientBound;
+    public event EventHandler? ClientBound;
 
-    /// <summary>How many times a client has bound the store.</summary>
+    /// <summary>Gets how many times a client has bound the store.</summary>
     public int BindCount => Volatile.Read(ref _binds);
 
-    /// <summary>Every entry the store currently holds.</summary>
-    /// <remarks>
-    /// Coherent as it stands: ConcurrentDictionary.Values takes every one of the dictionary's locks
-    /// and returns a collection built there, so this is a point-in-time snapshot rather than a walk
-    /// over something being written. It reads like a live enumeration and is not one.
-    /// </remarks>
+    /// <summary>Gets every entry the store currently holds.</summary>
     public IReadOnlyCollection<PipeWireMetadataEntry> Entries => [.. _entries.Values];
+
+    /// <summary>Gets the id of the global the daemon made for this store, once it has; otherwise null.</summary>
+    internal uint? ServedGlobalId => (Handle as PipeWireExportHandle)?.GlobalId;
 
     /// <summary>Reads one entry, or <see langword="null"/> if it is not set.</summary>
     public string? Get(string key, uint subject = PipeWireMetadataProxy.SubjectCore)
@@ -130,202 +122,6 @@ public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDispos
         return _entries.TryGetValue((subject, key), out PipeWireMetadataEntry? entry)
             ? entry.Value
             : null;
-    }
-
-    /// <summary>
-    /// Creates a store and publishes it.
-    /// </summary>
-    /// <param name="ctx">The context to host it in.</param>
-    /// <param name="name">Its <c>metadata.name</c>.</param>
-    /// <param name="export">
-    /// Publish the store to the daemon so every other client can bind it. On by default, which is
-    /// what serving a store normally means. Pass <see langword="false"/> for one that stays inside
-    /// this process.
-    /// </param>
-    /// <remarks>
-    /// <para>
-    /// Registering and exporting are alternatives, not steps, and this is the distinction the two
-    /// paths keep apart. Registering publishes a global in this client's own context, so the store
-    /// is real but only this process can see it. Exporting creates the object through the daemon's
-    /// metadata factory and wires this implementation to it in both directions: requests from other
-    /// clients arrive here, and changes made here are sent out to them.
-    /// </para>
-    /// <para>
-    /// Serve a store for as long as you need it rather than making and unmaking one repeatedly.
-    /// An exported store is cheap to hold and expensive to churn: withdrawing and recreating one
-    /// while the session manager is rebuilding a device - a card profile change, from this or any
-    /// other client - can leave the daemon holding a client it never reads from again, which
-    /// stops it answering every client on the machine until the session restarts. Holding one
-    /// store across the same work does not do this. The session managers that ship with PipeWire
-    /// export their stores once and keep them.
-    /// </para>
-    /// <para>
-    /// That wiring is also why creating a metadata object straight from the factory wedges the
-    /// daemon. The factory hands back an object whose server side the creating client is expected
-    /// to be, and a client that takes it without serving it leaves every request waiting on an
-    /// answer that never comes. Exporting is the supported way to take that role.
-    /// </para>
-    /// </remarks>
-    /// <exception cref="ArgumentException"><paramref name="name"/> is null or empty.</exception>
-    /// <exception cref="PipeWireException">The daemon refused to register it.</exception>
-    public static PipeWireMetadataProvider Create(
-        PipeWireContext ctx,
-        string name,
-        bool export = true
-    )
-    {
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentException.ThrowIfNullOrEmpty(name);
-
-        var provider = new PipeWireMetadataProvider(
-            ctx,
-            name,
-            export,
-            ctx.LoggerFactory.CreateLogger("PipeWire.NET.MetadataProvider")
-        );
-        try
-        {
-            provider.Start();
-            return provider;
-        }
-        catch
-        {
-            provider.Dispose();
-            throw;
-        }
-    }
-
-    private unsafe void Start()
-    {
-        // Everything the daemon's side may call into has to be reachable from a raw pointer and
-        // outlive this call, so the native structures live in unmanaged memory.
-        _self = GCHandle.Alloc(this, GCHandleType.Weak);
-        _methods = (pw_metadata_methods*)
-            NativeMemory.AllocZeroed((nuint)sizeof(pw_metadata_methods));
-        _methods->version = NativeConstants.PW_VERSION_METADATA_METHODS;
-        _methods->add_listener = &OnAddListener;
-        _methods->set_property = &OnSetProperty;
-        _methods->clear = &OnClear;
-        _hooks = (spa_hook_list*)NativeMemory.AllocZeroed((nuint)sizeof(spa_hook_list));
-        SpaHookList.Init(_hooks);
-
-        // The pointer outlives the fixed block deliberately: a u8 literal is a span over static data
-        // in the assembly image, which never moves.
-        _interface = (spa_interface*)NativeMemory.AllocZeroed((nuint)sizeof(spa_interface));
-        fixed (byte* type = NativeConstants.PW_TYPE_INTERFACE_Metadata)
-            _interface->type = (sbyte*)type;
-        _interface->version = NativeConstants.PW_VERSION_METADATA;
-        _interface->cb.funcs = _methods;
-        _interface->cb.data = (void*)GCHandle.ToIntPtr(_self);
-
-        // The name is carried twice on purpose. The first argument names the implementation; the
-        // properties become the global's, and metadata.name there is how other clients find it.
-        Span<byte> scratch = stackalloc byte[256];
-        Span<spa_dict_item> items = stackalloc spa_dict_item[2];
-        var props = new SpaDictBuilder(scratch, items);
-        props.Add(NativeConstants.PW_KEY_METADATA_NAME, Name);
-        spa_dict dict = props.Build();
-
-        using (_ctx.Lock())
-        {
-            if (_export)
-            {
-                // The export marshals the daemon's requests to this interface and adds the one
-                // listener its changes go out through.
-                pw_proxy* exported;
-                fixed (byte* t = NativeConstants.PW_TYPE_INTERFACE_Metadata)
-                    exported = Native.pw_core_export(
-                        _ctx.CoreHandle,
-                        (sbyte*)t,
-                        &dict,
-                        _interface,
-                        0
-                    );
-
-                // A context whose configuration turned libpipewire-module-metadata off has no export
-                // type for Metadata, and says so rather than pretending: the store still works locally.
-                if (exported is null)
-                {
-                    LogNotExported(Name);
-                }
-                else
-                {
-                    _exported = new PipeWireProxyHandle(exported, _ctx.LoopOwner, _ctx.CoreOwner!);
-                    _ctx.ServedStores.TryAdd(this, 0);
-                    LogExported(Name);
-                }
-            }
-            else
-            {
-                // A global in this client's own context, served by this implementation in place of
-                // libpipewire's own.
-                ReadOnlySpan<byte> nameUtf8 = Encoding.UTF8.GetBytes(Name + '\0');
-                pw_impl_metadata* impl;
-                fixed (byte* n = nameUtf8)
-                    impl = Native.pw_context_create_metadata(
-                        _ctx.ContextHandle,
-                        (sbyte*)n,
-                        Native.pw_properties_new_dict(&dict),
-                        0
-                    );
-
-                if (impl is null)
-                    throw new PipeWireInteropException(
-                        "pw_context_create_metadata",
-                        -NativeLibc.ENOMEM
-                    );
-
-                _impl = new PipeWireImplMetadataHandle(impl, _ctx.LoopOwner);
-                int rc = Native.pw_impl_metadata_set_implementation(impl, (pw_metadata*)_interface);
-                if (rc < 0)
-                    throw new PipeWireInteropException("pw_impl_metadata_set_implementation", rc);
-
-                rc = Native.pw_impl_metadata_register(impl, Native.pw_properties_new_dict(&dict));
-                if (rc < 0)
-                    throw new PipeWireInteropException("pw_impl_metadata_register", rc);
-            }
-
-            _published = true;
-        }
-
-        LogRegistered(Name);
-    }
-
-    /// <summary>The id of the global the daemon made for this store, once it has; otherwise null.</summary>
-    internal unsafe uint? ServedGlobalId
-    {
-        get
-        {
-            PipeWireProxyHandle? exported = _exported;
-            if (exported is null || exported.IsInvalid)
-                return null;
-            uint id = Native.pw_proxy_get_bound_id(exported.Proxy);
-            return id == NativeConstants.SPA_ID_INVALID ? null : id;
-        }
-    }
-
-    /// <summary>
-    /// Waits for the daemon to have processed the export, so other clients can see the store.
-    /// </summary>
-    /// <param name="cancellationToken">Abandons the wait.</param>
-    /// <remarks>
-    /// <see cref="Create"/> returns as soon as the export has been sent, not once the daemon has
-    /// dealt with it, so a store is not yet visible to anybody else when it comes back. Requests
-    /// are ordered, so a core round-trip cannot answer before the export ahead of it has been
-    /// processed. An unexported store has nothing to wait for and completes at once.
-    /// <para>
-    /// The session managers that ship with PipeWire wait for the equivalent - their exported
-    /// objects are not treated as usable until the daemon has bound them - and a caller that
-    /// serves a store for others to read should do the same before announcing it.
-    /// </para>
-    /// </remarks>
-    /// <exception cref="ObjectDisposedException">The store has been disposed.</exception>
-    public Task ReadyAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return _exported is not null
-            ? CoreSync.RoundTripAsync(_ctx, cancellationToken)
-            : Task.CompletedTask;
     }
 
     /// <summary>
@@ -355,12 +151,12 @@ public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDispos
         ThrowIfContainsNul(key, nameof(key));
         ThrowIfContainsNul(value, nameof(value));
         ThrowIfContainsNul(type, nameof(type));
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         // The store is this object, so the change is made here and announced before this returns.
-        using (_ctx.Lock())
+        using (Context.Lock())
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
             Change(subject, key, type, value);
         }
     }
@@ -373,18 +169,314 @@ public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDispos
     /// <exception cref="ObjectDisposedException">The store has been disposed.</exception>
     public void Clear()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        using (_ctx.Lock())
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        using (Context.Lock())
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
             ClearAll();
+        }
+    }
+
+    /// <inheritdoc/>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            Context.ServedStores.TryRemove(this, out _);
+        }
+
+        base.Dispose(disposing);
+    }
+
+    /// <inheritdoc/>
+    private protected override PipeWireObjectHandle CreateNative()
+    {
+        unsafe
+        {
+            var served = new NativeInterface(
+                NativeConstants.PW_TYPE_INTERFACE_Metadata,
+                NativeConstants.PW_VERSION_METADATA,
+                (nuint)sizeof(pw_metadata_methods),
+                this
+            );
+            var methods = (pw_metadata_methods*)served.Methods;
+            methods->version = NativeConstants.PW_VERSION_METADATA_METHODS;
+            methods->add_listener = &OnAddListener;
+            methods->set_property = &OnSetProperty;
+            methods->clear = &OnClear;
+            try
+            {
+                _served = served;
+
+                // The properties become the global's, and metadata.name there is how other clients find it.
+                KeyValuePair<string, string>[] properties = [new(PipeWireKeys.MetadataName, Name)];
+                return _export
+                    ? PipeWireExportHandle.Export(
+                        Context,
+                        NativeConstants.PW_TYPE_INTERFACE_Metadata,
+                        served.Pointer,
+                        properties,
+                        served
+                    )
+                    : Register(served, properties);
+            }
+            catch
+            {
+                _served = null;
+                served.Dispose();
+                throw;
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    private protected override void OnPublished()
+    {
+        if (_export)
+        {
+            Context.ServedStores.TryAdd(this, 0);
         }
     }
 
     private static void ThrowIfContainsNul(string? text, string paramName)
     {
-        if (text is not null && text.Contains('\0'))
+        if (text?.Contains('\0', StringComparison.Ordinal) is true)
+        {
             throw new ArgumentException("metadata fields cannot contain NUL bytes.", paramName);
+        }
+    }
+
+    private static int Utf8Length(string? text) =>
+        text is null ? 0 : Encoding.UTF8.GetByteCount(text) + 1;
+
+    private static void Encode(string? text, Span<byte> into)
+    {
+        if (text is null)
+        {
+            return;
+        }
+
+        int written = Encoding.UTF8.GetBytes(text, into);
+        into[written] = 0;
+    }
+
+    // The methods of the interface. Called on the loop thread, with the loop's lock held.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnAddListener(
+        void* obj,
+        spa_hook* hook,
+        pw_metadata_events* events,
+        void* data
+    )
+    {
+        unsafe
+        {
+            PipeWireMetadataProvider? self = NativeInterface.Owner<PipeWireMetadataProvider>(obj);
+            if (self is null || self.IsDisposed || hook is null || events is null)
+            {
+                return -NativeLibc.EINVAL;
+            }
+
+            try
+            {
+                if (self._served is not { } served)
+                {
+                    return -NativeLibc.EINVAL;
+                }
+
+                // As libpipewire's own store does (impl_add_listener), the new listener alone is sent everything there is.
+                served.AddListener(hook, events, data, () =>
+                {
+                    foreach (PipeWireMetadataEntry entry in self._entries.Values)
+                    {
+                        self.Emit(entry.Subject, entry.Key, entry.Type, entry.Value);
+                    }
+                });
+
+                // The listeners the store adds itself while it is published come first; any after are a
+                // client binding it.
+                if (self.IsPublished)
+                {
+                    Interlocked.Increment(ref self._binds);
+                    self._delivery?.OnBinding();
+                    SafeCallback.Raise(self.ClientBound, self, ex =>
+                        self.LogHandlerFaulted(self.Name, ex)
+                    );
+                }
+
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                // A native callback frame: an escaping exception aborts the process.
+                self.LogDispatchFailed(ex);
+                return -NativeLibc.EIO;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnSetProperty(
+        void* obj,
+        uint subject,
+        sbyte* key,
+        sbyte* type,
+        sbyte* value
+    )
+    {
+        unsafe
+        {
+            PipeWireMetadataProvider? self = NativeInterface.Owner<PipeWireMetadataProvider>(obj);
+            if (self is null || self.IsDisposed)
+            {
+                return 0;
+            }
+
+            try
+            {
+                self.Change(
+                    subject,
+                    DaemonText.String(key),
+                    DaemonText.String(type),
+                    DaemonText.String(value)
+                );
+            }
+            catch (Exception ex)
+            {
+                self.LogDispatchFailed(ex);
+            }
+        }
+
+        return 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnClear(void* obj)
+    {
+        unsafe
+        {
+            PipeWireMetadataProvider? self = NativeInterface.Owner<PipeWireMetadataProvider>(obj);
+            if (self is null || self.IsDisposed)
+            {
+                return 0;
+            }
+
+            try
+            {
+                self.ClearAll();
+            }
+            catch (Exception ex)
+            {
+                self.LogDispatchFailed(ex);
+            }
+        }
+
+        return 0;
+    }
+
+    // pw_metadata_emit_property: to every listener on the list, safe against one removing itself. The
+    // strings are encoded once, on the stack when they fit.
+    private void Emit(uint subject, string? key, string? type, string? value)
+    {
+        if (_served is not { } served)
+        {
+            return;
+        }
+
+        int keyBytes = Utf8Length(key);
+        int typeBytes = Utf8Length(type);
+        int valueBytes = Utf8Length(value);
+        int total = keyBytes + typeBytes + valueBytes;
+        byte[]? rented = total <= StackEncoding ? null : ArrayPool<byte>.Shared.Rent(total);
+        Span<byte> buffer = rented is null ? stackalloc byte[StackEncoding] : rented;
+        try
+        {
+            Encode(key, buffer);
+            Encode(type, buffer[keyBytes..]);
+            Encode(value, buffer[(keyBytes + typeBytes)..]);
+            unsafe
+            {
+                fixed (byte* text = buffer)
+                {
+                    sbyte* k = key is null ? null : (sbyte*)text;
+                    sbyte* t = type is null ? null : (sbyte*)(text + keyBytes);
+                    sbyte* v = value is null ? null : (sbyte*)(text + keyBytes + typeBytes);
+                    foreach (spa_hook* hook in SpaHookList.Walk(served.Listeners))
+                    {
+                        var events = (pw_metadata_events*)hook->cb.funcs;
+                        if (events is not null && events->property is not null)
+                        {
+                            events->property(hook->cb.data, subject, k, t, v);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    // A global in this client's own context, with this store behind it in place of libpipewire's.
+    private PipeWireImplMetadataHandle Register(
+        NativeInterface served,
+        KeyValuePair<string, string>[] properties
+    )
+    {
+        ReadOnlySpan<byte> name = Encoding.UTF8.GetBytes(Name + '\0');
+        unsafe
+        {
+            pw_impl_metadata* metadata;
+            fixed (byte* pinned = name)
+            {
+                metadata = Native.pw_context_create_metadata(
+                    Context.ContextHandle,
+                    (sbyte*)pinned,
+                    NativeDictionary.CopyToProperties(properties),
+                    user_data_size: 0
+                );
+            }
+
+            if (metadata is null)
+            {
+                throw new PipeWireInteropException(
+                    "pw_context_create_metadata",
+                    -NativeLibc.ENOMEM
+                );
+            }
+
+            try
+            {
+                int result = Native.pw_impl_metadata_set_implementation(
+                    metadata,
+                    (pw_metadata*)served.Pointer
+                );
+                if (result < 0)
+                {
+                    throw new PipeWireInteropException(
+                        "pw_impl_metadata_set_implementation",
+                        result
+                    );
+                }
+
+                result = Native.pw_impl_metadata_register(
+                    metadata,
+                    NativeDictionary.CopyToProperties(properties)
+                );
+                return result < 0
+                    ? throw new PipeWireInteropException("pw_impl_metadata_register", result)
+                    : new PipeWireImplMetadataHandle(metadata, Context.LoopOwner, served);
+            }
+            catch
+            {
+                Native.pw_impl_metadata_destroy(metadata);
+                throw;
+            }
+        }
     }
 
     // - The store, under the loop lock -
@@ -392,7 +484,6 @@ public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDispos
     // The semantics are libpipewire's own implementation's (impl-metadata.c): a change is announced
     // only when it changes something, a removal carries no type, a key-less change clears a subject
     // and is announced once for it, and a clear does that for every subject.
-
     private void Change(uint subject, string? key, string? type, string? value)
     {
         if (key is null)
@@ -406,470 +497,98 @@ public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDispos
         if (value is null)
         {
             if (!exists)
+            {
                 return;
-            _entries.TryRemove((subject, key), out _);
-            entry = new PipeWireMetadataEntry(subject, key, null, null);
+            }
+
+            _entries = _entries.Remove((subject, key));
+            entry = new PipeWireMetadataEntry(subject, key, Type: null, Value: null);
         }
         else
         {
             type ??= current?.Type;
+            // ! Set when the entry exists.
             if (exists && current!.Type == type && current.Value == value)
+            {
                 return;
+            }
+
             entry = new PipeWireMetadataEntry(subject, key, type, value);
-            _entries[(subject, key)] = entry;
+            _entries = _entries.SetItem((subject, key), entry);
         }
 
         Raise(entry);
-        Announce(subject, key, entry.Type, entry.Value);
+        Announce(subject, key);
     }
 
     private void ClearSubject(uint subject)
     {
-        bool removed = false;
-        foreach ((uint Subject, string Key) existing in _entries.Keys)
+        PipeWireMetadataEntry[] cleared =
+        [
+            .. _entries.Values.Where(entry => entry.Subject == subject),
+        ];
+        if (cleared.Length > 0)
         {
-            if (
-                existing.Subject == subject
-                && _entries.TryRemove(existing, out PipeWireMetadataEntry? gone)
-            )
-            {
-                removed = true;
-                Raise(new PipeWireMetadataEntry(gone.Subject, gone.Key, gone.Type, null));
-            }
+            Remove(cleared);
+            Announce(subject, key: null);
         }
-
-        if (removed)
-            Announce(subject, null, null, null);
     }
 
     private void ClearAll()
     {
-        foreach (uint subject in _entries.Keys.Select(static e => e.Subject).Distinct().ToArray())
-            ClearSubject(subject);
-    }
-
-    // A change on its way to the listeners: through the daemon to every bound client when exported,
-    // held while a bind is in progress, and kept as unconfirmed until a round trip proves the daemon
-    // had it before any bind.
-    private unsafe void Announce(uint subject, string? key, string? type, string? value)
-    {
-        if (_exported is null)
+        PipeWireMetadataEntry[] cleared = [.. _entries.Values];
+        Remove(cleared);
+        foreach (uint subject in cleared.Select(static entry => entry.Subject).Distinct())
         {
-            Emit(_hooks, subject, key, type, value);
-            return;
-        }
-
-        _unconfirmed[(subject, key)] = ++_sent;
-        if (_bindsInProgress > 0)
-            return;
-
-        Emit(_hooks, subject, key, type, value);
-        Confirm();
-    }
-
-    // One round trip covers everything sent before it: if it comes back with no bind seen since it
-    // started, the daemon handled all of it before any bind opened its window, and it reached every
-    // client bound at the time.
-    private void Confirm()
-    {
-        if (_confirming || _disposed)
-            return;
-
-        _confirming = true;
-        long upTo = _sent;
-        long epoch = _bindEpoch;
-        _ = ConfirmAsync(upTo, epoch);
-    }
-
-    private async Task ConfirmAsync(long upTo, long epoch)
-    {
-        try
-        {
-            await CoreSync.RoundTripAsync(_ctx, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is PipeWireException or ObjectDisposedException)
-        {
-            // The connection or the context went away: nothing is waiting on confirmation any more.
-            LogRoundTripFailed(Name, ex);
-            return;
-        }
-
-        Confirmed(upTo, epoch);
-    }
-
-    private void Confirmed(long upTo, long epoch)
-    {
-        if (!_ctx.TryLock(out PipeWireContext.LoopLock scope))
-            return;
-
-        using (scope)
-        {
-            _confirming = false;
-            if (_disposed)
-                return;
-
-            // A bind since the round trip started may have swallowed any of it; that bind resends.
-            if (_bindEpoch == epoch)
-            {
-                foreach (KeyValuePair<(uint, string?), long> sent in _unconfirmed.ToArray())
-                {
-                    if (sent.Value <= upTo)
-                        _unconfirmed.Remove(sent.Key);
-                }
-            }
-
-            if (_bindsInProgress == 0 && _unconfirmed.Count > 0 && _sent > upTo)
-                Confirm();
+            Announce(subject, key: null);
         }
     }
 
-    // A client bound the store. The daemon pings this store straight after asking for the replay, and
-    // answers a round trip started now only after that ping, so when it comes back the pong has gone
-    // out ahead of anything sent from then on.
-    private void BeginBind()
+    // All of them go before the first is reported: a handler must not find a state the store never had.
+    private void Remove(PipeWireMetadataEntry[] cleared)
     {
-        _bindEpoch++;
-        _bindsInProgress++;
-        _ = EndBindAsync();
-    }
-
-    private async Task EndBindAsync()
-    {
-        try
+        _entries = _entries.RemoveRange(cleared.Select(static entry => (entry.Subject, entry.Key)));
+        foreach (PipeWireMetadataEntry entry in cleared)
         {
-            await CoreSync.RoundTripAsync(_ctx, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is PipeWireException or ObjectDisposedException)
-        {
-            LogRoundTripFailed(Name, ex);
-            return;
-        }
-
-        BindEnded();
-    }
-
-    private void BindEnded()
-    {
-        if (!_ctx.TryLock(out PipeWireContext.LoopLock scope))
-            return;
-
-        using (scope)
-        {
-            if (_disposed || --_bindsInProgress > 0)
-                return;
-
-            Resend();
+            Raise(entry with { Value = null });
         }
     }
 
-    // Everything not proven delivered before a bind, and everything held during one, goes out again as
-    // the store holds it now: a cleared subject as its clear and then whatever it holds since, an entry
-    // as its value or its removal.
-    private unsafe void Resend()
+    private void Announce(uint subject, string? key)
     {
-        if (_unconfirmed.Count == 0)
-            return;
-
-        (uint Subject, string? Key)[] touched =
-        [
-            .. _unconfirmed.OrderBy(static p => p.Value).Select(static p => p.Key),
-        ];
-        foreach ((uint subject, string? key) in touched)
+        if (_delivery is not null && IsPublished)
         {
-            if (key is null)
-            {
-                Emit(_hooks, subject, null, null, null);
-                foreach (PipeWireMetadataEntry entry in _entries.Values)
-                {
-                    if (entry.Subject == subject)
-                        Emit(_hooks, subject, entry.Key, entry.Type, entry.Value);
-                }
-            }
-            else if (_entries.TryGetValue((subject, key), out PipeWireMetadataEntry? entry))
-            {
-                Emit(_hooks, subject, key, entry.Type, entry.Value);
-            }
-            else
-            {
-                Emit(_hooks, subject, key, null, null);
-            }
-
-            _unconfirmed[(subject, key)] = ++_sent;
-        }
-
-        Confirm();
-    }
-
-    // pw_metadata_emit_property: to every listener on the list, safe against one removing itself. The
-    // strings are encoded once, on the stack when they fit.
-    private static unsafe void Emit(
-        spa_hook_list* hooks,
-        uint subject,
-        string? key,
-        string? type,
-        string? value
-    )
-    {
-        if (hooks is null)
-            return;
-
-        int keyBytes = Utf8Length(key);
-        int typeBytes = Utf8Length(type);
-        int valueBytes = Utf8Length(value);
-        int total = keyBytes + typeBytes + valueBytes;
-        byte[]? rented = null;
-        Span<byte> buffer =
-            total <= StackEncoding
-                ? stackalloc byte[StackEncoding]
-                : (rented = ArrayPool<byte>.Shared.Rent(total));
-        try
-        {
-            Encode(key, buffer);
-            Encode(type, buffer[keyBytes..]);
-            Encode(value, buffer[(keyBytes + typeBytes)..]);
-            fixed (byte* text = buffer)
-            {
-                sbyte* k = key is null ? null : (sbyte*)text;
-                sbyte* t = type is null ? null : (sbyte*)(text + keyBytes);
-                sbyte* v = value is null ? null : (sbyte*)(text + keyBytes + typeBytes);
-                for (spa_list* l = hooks->list.next, next; l != &hooks->list; l = next)
-                {
-                    next = l->next;
-                    var hook = (spa_hook*)l;
-                    var events = (pw_metadata_events*)hook->cb.funcs;
-                    if (events is not null && events->property is not null)
-                        events->property(hook->cb.data, subject, k, t, v);
-                }
-            }
-        }
-        finally
-        {
-            if (rented is not null)
-                ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
-    private static int Utf8Length(string? text) =>
-        text is null ? 0 : Encoding.UTF8.GetByteCount(text) + 1;
-
-    private static void Encode(string? text, Span<byte> into)
-    {
-        if (text is null)
-            return;
-        int written = Encoding.UTF8.GetBytes(text, into);
-        into[written] = 0;
-    }
-
-    private void Raise(PipeWireMetadataEntry entry) =>
-        SafeCallback.Raise(EntryChanged, h => h(this, entry), ex => LogHandlerFaulted(Name, ex));
-
-    // - The method table -
-    //
-    // Static, because a function pointer into managed code cannot close over an instance; the
-    // instance arrives as the object argument, the cb.data the interface was made with. Called on
-    // the loop thread, with the loop lock held.
-
-    private static unsafe PipeWireMetadataProvider? From(void* data)
-    {
-        if (data is null)
-            return null;
-        try
-        {
-            return GCHandle.FromIntPtr((nint)data).Target as PipeWireMetadataProvider;
-        }
-        catch (InvalidOperationException)
-        {
-            // Deliberately not logged: a freed handle means the provider, and its logger, are gone.
-            return null;
-        }
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe int OnAddListener(
-        void* obj,
-        spa_hook* hook,
-        pw_metadata_events* events,
-        void* data
-    )
-    {
-        PipeWireMetadataProvider? self = From(obj);
-        if (self is null || self._disposed || hook is null || events is null)
-            return -NativeLibc.EINVAL;
-
-        try
-        {
-            // impl_add_listener: the new listener alone is sent everything the store holds, then the
-            // others are joined back.
-            spa_hook_list save;
-            SpaHookList.Isolate(self._hooks, &save, hook, events, data);
-            try
-            {
-                foreach (PipeWireMetadataEntry entry in self._entries.Values)
-                    Emit(self._hooks, entry.Subject, entry.Key, entry.Type, entry.Value);
-            }
-            finally
-            {
-                SpaHookList.Join(self._hooks, &save);
-            }
-
-            // The listeners the store adds itself while it is published come first; any after are a
-            // client binding it.
-            if (self._published)
-            {
-                Interlocked.Increment(ref self._binds);
-                if (self._exported is not null)
-                    self.BeginBind();
-                SafeCallback.Raise(
-                    self.ClientBound,
-                    h => h(self),
-                    ex => self.LogHandlerFaulted(self.Name, ex)
-                );
-            }
-
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            // A native callback frame: an escaping exception aborts the process.
-            self.LogDispatchFailed(ex);
-            return -NativeLibc.EIO;
-        }
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe int OnSetProperty(
-        void* obj,
-        uint subject,
-        sbyte* key,
-        sbyte* type,
-        sbyte* value
-    )
-    {
-        PipeWireMetadataProvider? self = From(obj);
-        if (self is null || self._disposed)
-            return 0;
-
-        try
-        {
-            self.Change(
-                subject,
-                DaemonText.String(key),
-                DaemonText.String(type),
-                DaemonText.String(value)
-            );
-        }
-        catch (Exception ex)
-        {
-            self.LogDispatchFailed(ex);
-        }
-
-        return 0;
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe int OnClear(void* obj)
-    {
-        PipeWireMetadataProvider? self = From(obj);
-        if (self is null || self._disposed)
-            return 0;
-
-        try
-        {
-            self.ClearAll();
-        }
-        catch (Exception ex)
-        {
-            self.LogDispatchFailed(ex);
-        }
-
-        return 0;
-    }
-
-    /// <inheritdoc/>
-    public void Dispose() => DisposeCore();
-
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
-    {
-        DisposeCore();
-        return ValueTask.CompletedTask;
-    }
-
-    private void DisposeCore()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        // The listeners first: withdrawing the export and destroying the in-process global each
-        // unlink the hook they hold on this implementation, which has to exist while they do.
-        _ctx.ServedStores.TryRemove(this, out _);
-        _exported?.Dispose();
-        _exported = null;
-        _impl?.Dispose();
-        _impl = null;
-
-        // Under the loop lock, so no callback is running into the memory as it goes. A context
-        // already gone has no loop left to call in from.
-        if (_ctx.TryLock(out PipeWireContext.LoopLock scope))
-        {
-            using (scope)
-                FreeNative();
+            _delivery.Send(subject, key);
         }
         else
         {
-            FreeNative();
+            EmitCurrent(subject, key);
         }
-
-        _entries.Clear();
     }
 
-    private unsafe void FreeNative()
+    // A change as the store holds it now: an entry as its value or its removal, a cleared subject as the clear and then
+    // whatever it has been given since.
+    private void EmitCurrent(uint subject, string? key)
     {
-        if (_interface is not null)
+        if (key is not null)
         {
-            NativeMemory.Free(_interface);
-            _interface = null;
+            PipeWireMetadataEntry? entry = _entries.GetValueOrDefault((subject, key));
+            Emit(subject, key, entry?.Type, entry?.Value);
+            return;
         }
 
-        if (_hooks is not null)
+        Emit(subject, key: null, type: null, value: null);
+        foreach (PipeWireMetadataEntry entry in _entries.Values)
         {
-            NativeMemory.Free(_hooks);
-            _hooks = null;
+            if (entry.Subject == subject)
+            {
+                Emit(subject, entry.Key, entry.Type, entry.Value);
+            }
         }
-
-        if (_methods is not null)
-        {
-            NativeMemory.Free(_methods);
-            _methods = null;
-        }
-
-        if (_self.IsAllocated)
-            _self.Free();
     }
 
-    [LoggerMessage(
-        EventId = 1440,
-        Level = LogLevel.Information,
-        Message = "exported metadata store {Name}; other clients can bind it"
-    )]
-    private partial void LogExported(string name);
-
-    [LoggerMessage(
-        EventId = 1441,
-        Level = LogLevel.Warning,
-        Message = "metadata store {Name} could not be exported, so only this client can see it. "
-            + "The context has no export type for Metadata, which libpipewire-module-metadata "
-            + "registers and client.conf loads unless module.metadata is turned off."
-    )]
-    private partial void LogNotExported(string name);
-
-    [LoggerMessage(
-        EventId = 1442,
-        Level = LogLevel.Information,
-        Message = "serving metadata store {Name}"
-    )]
-    private partial void LogRegistered(string name);
+    private void Raise(PipeWireMetadataEntry entry) =>
+        SafeCallback.Raise(EntryChanged, this, entry, ex => LogHandlerFaulted(Name, ex));
 
     [LoggerMessage(
         EventId = 1443,
@@ -884,11 +603,4 @@ public sealed partial class PipeWireMetadataProvider : IDisposable, IAsyncDispos
         Message = "a handler for metadata store {Name} threw"
     )]
     private partial void LogHandlerFaulted(string name, Exception ex);
-
-    [LoggerMessage(
-        EventId = 1445,
-        Level = LogLevel.Debug,
-        Message = "metadata store {Name} could not confirm its changes reached the daemon; the connection is gone"
-    )]
-    private partial void LogRoundTripFailed(string name, Exception ex);
 }

@@ -2,33 +2,36 @@
 
 ## Against your own session
 
-`dotnet test` works against a desktop session. Know what that costs: the daemon-facing tests create
+`dotnet test --solution PipeWire.NET.slnx` works against a desktop session. Know what that costs: the daemon-facing tests create
 nodes, write metadata, and in two cases change a sound card's profile and a route's mixer volume.
 Each restores what it changed, but an interrupted run may not get that far.
 
 ## Against a private session
 
-Preferred. Removes the risk and makes runs reproducible, because WirePlumber's saved defaults,
-routes and profiles no longer carry over between runs.
+Preferred. It changes nothing of yours and starts from the same state every time:
 
 ```bash
-export XDG_RUNTIME_DIR="$(mktemp -d)"
-export XDG_CONFIG_HOME="$(mktemp -d)"
-export XDG_STATE_HOME="$(mktemp -d)"
-export XDG_DATA_HOME="$(mktemp -d)"
-
-pipewire &      PW=$!
-wireplumber &   WP=$!
-until pw-cli info 0 >/dev/null 2>&1; do sleep 0.1; done
-
-dotnet test PipeWire.NET.slnx
-
-kill $WP $PW
+dotnet build PipeWire.NET.slnx
+dotnet run eng/Session.cs -- --without-hardware --null-audio -- \
+  dotnet test --solution PipeWire.NET.slnx --no-build
 ```
 
-`XDG_RUNTIME_DIR` alone is not enough. It isolates the socket, but WirePlumber keeps state under
-`XDG_STATE_HOME`, so a test that sets a default sink still writes into the desktop's saved state and
-the next run starts from whatever the last one left.
+`eng/Session.cs` runs any command in a PipeWire and WirePlumber of their own, with folders of their own for
+the socket, configuration, state and data. WirePlumber keeps defaults, routes and profiles in its state
+folder, so a separate socket alone would still write into the desktop's. `--without-hardware` leaves the
+sound cards to the desktop session, and `--null-audio` adds null devices in their place.
+
+## Everything
+
+```bash
+dotnet run eng/PatchPipeWire.cs
+dotnet run eng/Verify.cs
+```
+
+`eng/Verify.cs` runs the whole suite on a machine with a desktop session: in private sessions, and in your
+own session with its real devices. It fails on a failure, a skip, a test that ran nowhere, an object or
+descriptor left behind, and a daemon error no test explains. During the desktop part your session runs the
+patched PipeWire that `eng/PatchPipeWire.cs` built; `--stock-desktop` leaves it as it is.
 
 ## Categories
 
@@ -51,15 +54,13 @@ Two categories are excluded from every ordinary leg and have to be asked for by 
 metadata written in a loop - so anything sharing that session fails on this traffic rather than on
 anything of its own. Give it a session to itself.
 
-**`KillsTheDaemon`** is the permission tests, and on a stock PipeWire (1.6.9 and earlier) they can do
-what the name says: withdrawing a client's read access makes `pw_global_update_permissions` destroy its
-resources while walking the global's resource list, and `pw_impl_client_update_permissions` calls it
-while walking the context's global list. A destroy runs hooks that can take other resources with it,
-and the global itself when it is an object the client exported, so the walks continue into destroyed
-or freed memory: `assert(!resource->destroyed)`, or a segfault. Everything after it in the same
-session fails to connect. `repro/permissions-crash.sh` reproduces it (confining a session manager's
-client). `repro/libpipewire-permissions.patch` fixes it; `build/verify-linux.sh` runs this
-category against a private daemon of its own that loads the patched library, and checks that it did.
+**`KillsTheDaemon`** is the permission tests. On PipeWire 1.6.12 and earlier they can do what the name
+says: withdrawing a client's read access makes `pw_global_update_permissions` destroy its resources while
+walking the global's resource list, and `pw_impl_client_update_permissions` calls it while walking the
+context's global list. A destroy can take other resources with it, and the global itself when the client
+exported it, so the walks continue into freed memory. Everything after that in the same session fails to
+connect. `eng/patches/libpipewire-permissions.patch` fixes it, and `eng/Verify.cs` runs the category against
+a daemon that loads the patched library.
 
 ## External tools
 
@@ -84,4 +85,4 @@ pw-link -l -I
 pw-metadata -n default
 ```
 
-CI runs these on any integration failure.
+`eng/Session.cs` prints these when its command fails.

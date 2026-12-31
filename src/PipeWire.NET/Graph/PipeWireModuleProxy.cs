@@ -1,128 +1,98 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
+using Microsoft.Extensions.Logging;
 
 namespace PipeWire.NET.Graph;
 
-/// <summary>
-/// Binds a module for long enough to read the properties its registry global does not carry.
-/// </summary>
+/// <summary>A module, bound for as long as it takes to read what the registry does not say about it.</summary>
 /// <remarks>
-/// A module's global announces <c>module.name</c> and little else; its description, author, version,
-/// filename and arguments only arrive on the <c>info</c> event of a bound proxy. This exists so the
-/// registry can fetch those on request rather than binding every module of every session for data
-/// most callers never read.
+/// The registry announces the name of a module and little else. Its description, author, version, file name and arguments
+/// only arrive here, so the registry binds a module when somebody asks for them.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-internal sealed class PipeWireModuleProxy : IDisposable
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+internal sealed class PipeWireModuleProxy : PipeWireProxy
 {
-    private readonly TaskCompletionSource<PipeWireProperties> _info = new(
-        TaskCreationOptions.RunContinuationsAsynchronously
-    );
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
+    internal PipeWireModuleProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger) { }
 
-    private BoundProxy? _bound;
+    /// <summary>The file the module was loaded from, null until the daemon has described it.</summary>
+    internal string? FileName { get; private set; }
 
-    /// <summary>Completes with the module's full properties when the daemon sends them.</summary>
-    internal Task<PipeWireProperties> Properties => _info.Task;
+    /// <summary>The arguments the module was loaded with, null when there are none.</summary>
+    internal string? Arguments { get; private set; }
 
-    internal static unsafe PipeWireModuleProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version
-    )
+    private protected override string InterfaceType => PipeWireInterfaces.Module;
+
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_MODULE;
+
+    private protected override int EventsSize
     {
-        var reader = new PipeWireModuleProxy();
-        reader._bound = BoundProxy.Bind(
-            ctx,
-            registry,
-            id,
-            PipeWireKeys.PW_TYPE_INTERFACE_Module,
-            version,
-            NativeConstants.PW_VERSION_MODULE,
-            sizeof(pw_module_events),
-            events =>
+        get
+        {
+            unsafe
             {
-                var table = (pw_module_events*)events;
-                table->version = NativeConstants.PW_VERSION_MODULE_EVENTS;
-                table->info = &OnInfoCallback;
-            },
-            static (proxy, hook, events, data) =>
-                Native.pw_module_add_listener(
-                    (pw_module*)proxy,
-                    (spa_hook*)hook,
-                    (pw_module_events*)events,
-                    (void*)data
-                ),
-            reader
-        );
-
-        reader._bound.Removed = reader.RaiseRemoved;
-
-        return reader;
+                return sizeof(pw_module_events);
+            }
+        }
     }
 
-    /// <summary>Raised on the loop thread when the daemon destroys the object behind this proxy.</summary>
-    /// <remarks>
-    /// A bound object can go at any time. The proxy survives as a zombie and every call through it
-    /// fails from here on, so this is the signal to stop using it. A caller watching the whole graph
-    /// sees the same thing through the registry; one holding only this proxy has nothing else.
-    /// </remarks>
-    public event Action? Removed;
-
-    /// <summary>Whether the daemon has destroyed the object behind this proxy.</summary>
-    public bool IsRemoved => _bound?.IsRemoved ?? false;
-
-    private void RaiseRemoved()
+    private protected override unsafe void FillEvents(void* events)
     {
-        Action? handler = Removed;
-        if (handler is null)
-            return;
-
-        // A native callback frame, so nothing may escape it.
-        try
+        unsafe
         {
-            handler();
+            var table = (pw_module_events*)events;
+            table->version = NativeConstants.PW_VERSION_MODULE_EVENTS;
+            table->info = &OnInfoCallback;
         }
-        catch (Exception)
-        { /* a subscriber that throws must not reach the daemon */
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
+    )
+    {
+        unsafe
+        {
+            return Native.pw_module_add_listener(
+                (pw_module*)proxy,
+                hook,
+                (pw_module_events*)events,
+                data
+            );
         }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnInfoCallback(void* data, pw_module_info* info)
     {
-        // A native callback frame: an escaping exception aborts the process.
-        try
+        unsafe
         {
-            if (data is null || info is null)
-                return;
-            if (GCHandle.FromIntPtr((nint)data).Target is not PipeWireModuleProxy self)
+            if (info is null || FromUserData<PipeWireModuleProxy>(data) is not { } self)
                 return;
 
-            // filename and args are not properties, but they are the two facts a reader of a module
-            // most often wants and they arrive nowhere else, so they travel as properties here.
-            var extra = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (info->filename is not null)
-                extra[PipeWireKeys.MODULE_FILENAME] = DaemonText.String(info->filename)!;
-            if (info->args is not null)
-                extra[PipeWireKeys.MODULE_ARGS] = DaemonText.String(info->args)!;
-
-            self._info.TrySetResult(
-                PipeWireProperties.From(info->props).MergedWith(PipeWireProperties.FromItems(extra))
-            );
+            try
+            {
+                self.FileName = DaemonText.String(info->filename);
+                self.Arguments = DaemonText.String(info->args);
+                self.ObserveProperties(info->props);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
-        catch (Exception)
-        {
-            // Deliberately not logged: this frame has no logger, and the caller's wait times out.
-        }
-    }
-
-    /// <inheritdoc/>
-    public void Dispose()
-    {
-        _bound?.Dispose();
-        _bound = null;
     }
 }

@@ -7,8 +7,9 @@ thread. Worth ten minutes up front.
 ## There is one loop thread
 
 A `PipeWireContext` owns one event loop on its own thread. Everything the daemon says arrives there,
-and **every callback this library raises runs on it**: `FrameReady`, `FillSamples`, `FillFrame`,
-`ProcessCallback`, `StateChanged`, the registry's change notifications.
+and the callbacks run on it: `FrameReady`, `FillSamples`, `FillFrame`, `StateChanged`, the registry's
+change notifications. Only the `ProcessCallback` of a filter or of an exported node runs elsewhere, on
+the graph's realtime thread.
 
 Consequences, in the order people hit them:
 
@@ -23,10 +24,11 @@ The realtime callbacks are stricter still.
 
 ## The realtime contract
 
-`FillSamples`, `FillFrame` and a filter's `ProcessCallback` run on the data loop, in the middle of a
-graph cycle. The whole driver group is waiting for you.
+The `ProcessCallback` of a filter or of an exported node runs on the data loop, in the middle of a graph
+cycle. The whole driver group is waiting for you. `FillSamples` and `FillFrame` are asked for the next
+buffer on the loop thread; one that comes late leaves a gap in its own stream.
 
-In there, do not: allocate, lock, log, take a `lock`, touch a `Task`, or call anything that might.
+In a `ProcessCallback`, do not: allocate, lock, log, take a `lock`, touch a `Task`, or call anything that might.
 A late return is an xrun, and an xrun is audible for every node in the group, not just yours.
 
 The pattern that works is a pre-allocated buffer written by your own thread and read in the callback,
@@ -35,11 +37,11 @@ with nothing between them that can block.
 ```csharp
 await using var output = new PipeWireAudioOutput(ctx, "pwdemo_source");
 
-output.FillSamples += (_, samples, sampleRate, channels, format) =>
+output.FillSamples = buffer =>
 {
     // Copy from something already in memory; no allocation, no locks, no logging.
-    samples.Clear();
-    return samples.Length;
+    buffer.Samples.Clear();
+    return buffer.Samples.Length;
 };
 
 output.Connect();
@@ -80,9 +82,9 @@ capture.FrameReady += (_, frame) =>
     // Fine: read it here.
     int first = frame.Pixels.Length > 0 ? frame.Pixels[0] : 0;
 
-    // Keep it: copy out. Clone gives you an owned frame you can queue.
-    OwnedVideoFrame owned = frame.Clone();
-    Console.WriteLine($"{owned.Width}x{owned.Height} {first}");
+    // Keep it: Hold keeps the buffer, Copy copies it. Dispose the result when it has been read.
+    using OwnedVideoFrame owned = frame.Hold();
+    Console.WriteLine($"{owned.Frame.Width}x{owned.Frame.Height} {first}");
 };
 ```
 
@@ -101,7 +103,7 @@ await using var ctx = new PipeWireContext("pwdemo");
 await ctx.StartAsync();
 
 await using var registry = new PipeWireRegistry(ctx);
-await using PipeWireNodeProxy node = registry.BindNode(nodeId);
+await using PipeWireNodeProxy node = await registry.BindAsync(speaker, cancellationToken);
 ```
 
 Two things to know about what disposal is for:
@@ -115,18 +117,20 @@ Two things to know about what disposal is for:
 
 ## Objects that outlive you, on purpose
 
-By default the daemon destroys what you created when your connection goes away. `WithLinger` opts
+By default the daemon destroys what you created when your connection goes away. `Lingers = true` opts
 out, which is right for a routing setup meant to survive a restart of your app and wrong for
 anything else:
 
 ```csharp
-PipeWireNode node = await registry.CreateVirtualSink("Monitor mix")
-                                  .WithLinger()
-                                  .ExecuteAsync(cancellationToken);
+PipeWireNode node = await registry.CreateVirtualSinkAsync(
+    "Monitor mix",
+    new() { Lingers = true },
+    cancellationToken
+);
 ```
 
 A lingering object cannot be removed by disconnecting - not by disposing the registry or the context
-either. Destroy it explicitly with `registry.DestroyGlobalAsync`. `registry.LingeringIds` lists what
+either. Destroy it explicitly with `registry.DestroyAsync`. `registry.LingeringIds` lists what
 you left behind, so nothing has to be remembered by hand.
 
 ## When the object you are holding goes away
@@ -135,9 +139,9 @@ A graph moves underneath you: the node you bound a moment ago can be removed by 
 session manager, or because the device it belonged to was unplugged. Every bound proxy tells you:
 
 ```csharp
-await using PipeWireNodeProxy node = registry.BindNode(nodeId);
+await using PipeWireNodeProxy node = await registry.BindAsync(speaker, cancellationToken);
 
-node.Removed += () => Console.WriteLine("the daemon destroyed the object behind this proxy");
+node.Removed += (_, _) => Console.WriteLine("the daemon destroyed the object behind this proxy");
 
 if (node.IsRemoved)
 {

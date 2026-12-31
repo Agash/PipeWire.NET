@@ -1,6 +1,8 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text;
 
@@ -30,6 +32,7 @@ namespace PipeWire.NET.Graph;
 [SupportedOSPlatform("linux")]
 public sealed class PipeWireProperties : IReadOnlyDictionary<string, string>
 {
+    // SAFETY: the dictionary is valid for the callback it came with, and has as many items as it says.
     private readonly FrozenDictionary<string, string> _items;
 
     private PipeWireProperties(FrozenDictionary<string, string> items) => _items = items;
@@ -63,14 +66,21 @@ public sealed class PipeWireProperties : IReadOnlyDictionary<string, string>
     internal string? Text(string key) => _items.GetValueOrDefault(key);
 
     /// <summary>Reads a property that names another object, or null when it is absent or unusable.</summary>
+    /// <remarks>Spaces and a sign around the number are accepted.</remarks>
     internal uint? Id(string key) =>
-        _items.TryGetValue(key, out string? raw) && uint.TryParse(raw, out uint value)
-            ? value
-            : null;
+        uint.TryParse(Text(key), CultureInfo.InvariantCulture, out uint value) ? value : null;
+
+    /// <summary>Reads a property that names another object, for an object that cannot exist without it.</summary>
+    /// <exception cref="FormatException">The property is missing or no id.</exception>
+    internal uint RequiredId(string key) =>
+        Id(key)
+        ?? throw new FormatException(
+            Text(key) is { } value ? $"{key} is '{value}', which is no id" : $"{key} is missing"
+        );
 
     /// <inheritdoc cref="Id"/>
     internal int? Int(string key) =>
-        _items.TryGetValue(key, out string? raw) && int.TryParse(raw, out int value) ? value : null;
+        int.TryParse(Text(key), CultureInfo.InvariantCulture, out int value) ? value : null;
 
     /// <summary>Reads a boolean property, matching <c>spa_atob</c>: only "true" and "1" are true.</summary>
     internal bool Flag(string key) =>
@@ -78,8 +88,11 @@ public sealed class PipeWireProperties : IReadOnlyDictionary<string, string>
 
     /// <summary>Reads <c>object.serial</c>, which every object carries.</summary>
     internal ulong? Serial =>
-        _items.TryGetValue(PipeWireKeys.PW_KEY_OBJECT_SERIAL, out string? raw)
-        && ulong.TryParse(raw, out ulong serial)
+        ulong.TryParse(
+            Text(PipeWireKeys.ObjectSerial),
+            CultureInfo.InvariantCulture,
+            out ulong serial
+        )
             ? serial
             : null;
 
@@ -95,38 +108,36 @@ public sealed class PipeWireProperties : IReadOnlyDictionary<string, string>
     /// A repeated key keeps its first value, which is what <c>spa_dict_lookup</c> would have
     /// returned; taking the last would make this disagree with every other read of the same dict.
     /// </remarks>
+    /// <safety>The dictionary is null, or can be read for the length of the call.</safety>
     internal static unsafe PipeWireProperties From(spa_dict* dict)
     {
         if (dict is null)
             return Empty;
 
-        int count = (int)dict->n_items;
-        if (count <= 0 || dict->items is null)
-            return Empty;
-
-        var items = new Dictionary<string, string>(count, StringComparer.Ordinal);
-        for (int i = 0; i < count; i++)
+        unsafe
         {
-            spa_dict_item* item = dict->items + i;
-            if (item->key is null || item->value is null)
-                continue;
+            int count = (int)dict->n_items;
+            if (count <= 0 || dict->items is null)
+                return Empty;
 
-            string key = Encoding.UTF8.GetString(DaemonText.Bytes(item->key));
-            if (items.ContainsKey(key))
-                continue;
-            items[key] = Encoding.UTF8.GetString(DaemonText.Bytes(item->value));
+            var items = new Dictionary<string, string>(count, StringComparer.Ordinal);
+            for (int i = 0; i < count; i++)
+            {
+                spa_dict_item* item = dict->items + i;
+                if (item->key is null || item->value is null)
+                    continue;
+
+                string key = Encoding.UTF8.GetString(DaemonText.Bytes(item->key));
+                if (items.ContainsKey(key))
+                    continue;
+                items[key] = Encoding.UTF8.GetString(DaemonText.Bytes(item->value));
+            }
+
+            return items.Count == 0
+                ? Empty
+                : new PipeWireProperties(items.ToFrozenDictionary(StringComparer.Ordinal));
         }
-
-        return items.Count == 0
-            ? Empty
-            : new PipeWireProperties(items.ToFrozenDictionary(StringComparer.Ordinal));
     }
-
-    /// <summary>Wraps properties this library assembled rather than read off the wire.</summary>
-    internal static PipeWireProperties FromItems(IReadOnlyDictionary<string, string> items) =>
-        items.Count == 0
-            ? Empty
-            : new PipeWireProperties(items.ToFrozenDictionary(StringComparer.Ordinal));
 
     /// <summary>
     /// Combines these properties with the ones an <c>info</c> event delivered.
@@ -135,16 +146,23 @@ public sealed class PipeWireProperties : IReadOnlyDictionary<string, string>
     /// The bound object's own view wins on a conflict: the registry global is a filtered copy taken
     /// when the object was announced, and the info event is the object answering for itself.
     /// </remarks>
+    /// <returns>This instance when the other properties add and change nothing.</returns>
     internal PipeWireProperties MergedWith(PipeWireProperties other)
     {
-        if (other.Count == 0)
-            return this;
         if (Count == 0)
             return other;
 
-        var items = new Dictionary<string, string>(_items, StringComparer.Ordinal);
-        foreach (KeyValuePair<string, string> pair in other._items)
-            items[pair.Key] = pair.Value;
-        return new PipeWireProperties(items.ToFrozenDictionary(StringComparer.Ordinal));
+        Dictionary<string, string>? merged = null;
+        foreach ((string key, string value) in other._items)
+        {
+            if (_items.TryGetValue(key, out string? held) && held == value)
+                continue;
+            merged ??= new Dictionary<string, string>(_items, StringComparer.Ordinal);
+            merged[key] = value;
+        }
+
+        return merged is null
+            ? this
+            : new PipeWireProperties(merged.ToFrozenDictionary(StringComparer.Ordinal));
     }
 }

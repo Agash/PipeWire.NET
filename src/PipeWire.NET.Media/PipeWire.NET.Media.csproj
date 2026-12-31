@@ -1,52 +1,43 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
     <!-- IsAotCompatible only runs the analyzers on this project; this also checks that everything
          it references is annotated compatible. -->
     <VerifyReferenceAotCompatibility>true</VerifyReferenceAotCompatibility>
-    <AssemblyName>PipeWire.NET.Media</AssemblyName>
-    <RootNamespace>PipeWire.NET.Media</RootNamespace>
+    <IsPackable>true</IsPackable>
     <PackageId>PipeWire.NET.Media</PackageId>
+    <Title>PipeWire.NET.Media</Title>
     <Description>Audio and video streaming for PipeWire.NET. Capture and publish raw frames over the PipeWire stream API, with SPA format negotiation, DMA-BUF zero-copy buffers and DRM format-modifier support. Built on the PipeWire.NET graph library.</Description>
     <PackageTags>pipewire;linux;video;audio;capture;stream;dmabuf;v4l2;wayland;screencast;native;interop;dotnet;spa</PackageTags>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <!-- No baseline: this package has never shipped, so there is nothing to compare against.
-         Set PackageValidationBaselineVersion once the first version is published. -->
-    <EnablePackageValidation>true</EnablePackageValidation>
-    <!-- The public overloads differ in their leading parameters, so optional trailing parameters never bind ambiguously. -->
-    <MinVerTagPrefix>v</MinVerTagPrefix>
-    <IsPackable>true</IsPackable>
-    <EmbedUntrackedSources>true</EmbedUntrackedSources>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="DotNet.ReproducibleBuilds" PrivateAssets="all" />
-    <PackageReference Include="MinVer" PrivateAssets="all" />
-    <!-- Every change to the public surface shows in PublicAPI.Unshipped.txt, so it is reviewed. -->
-    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
-    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
-    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="MinVer" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\PipeWire.NET\PipeWire.NET.csproj" />
+    <ProjectReference Include="../PipeWire.NET/PipeWire.NET.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\..\LICENSE" Pack="true" PackagePath="" />
-    <None Include="..\..\README.md" Pack="true" PackagePath="" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="" />
+    <None Include="../../README.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
-  <!-- Its own layers, same reasoning as the core library. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="PipeWire.NET.Tests" />
+  </ItemGroup>
+
+  <!-- Its own layers, whose namespaces follow the folders. -->
   <ItemGroup>
     <Using Include="PipeWire.NET" />
-    <Using Include="PipeWire.NET.Interop" />
-    <Using Include="PipeWire.NET.Spa" />
     <Using Include="PipeWire.NET.Graph" />
+    <Using Include="PipeWire.NET.Interop" />
     <Using Include="PipeWire.NET.Media" />
+    <Using Include="PipeWire.NET.Spa" />
   </ItemGroup>
 </Project>

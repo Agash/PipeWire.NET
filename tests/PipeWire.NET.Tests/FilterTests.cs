@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -16,70 +15,33 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class FilterTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(25);
-
-    /// <summary>
-    /// Puts a filter into the graph and links its output to a sink, so the graph has a reason to
-    /// drive it. Autoconnect is deliberately not used: linking explicitly is what a filter host
-    /// actually does, and it does not depend on session-manager policy being present.
-    /// </summary>
-    private static async Task<(PipeWireNode Sink, uint FilterNodeId)> LinkToSinkAsync(
-        PipeWireRegistry registry,
-        PipeWireFilter filter,
-        string sinkName,
-        CancellationToken cancellationToken
-    )
-    {
-        PipeWireNode sink = await registry
-            .CreateVirtualSink("FilterSink")
-            .WithName(sinkName)
-            .ExecuteAsync(cancellationToken);
-
-        await filter.ConnectAsync(cancellationToken: cancellationToken);
-        uint filterNodeId = await filter.WaitForNodeIdAsync(cancellationToken);
-
-        // Both ends' ports reach the registry a moment after their nodes do, so both are waited
-        // for - the sink's are no more immediate than the filter's.
-        PipeWirePort source = await registry.WaitForAsync(
-            g => g.GetPortsForNode(filterNodeId).FirstOrDefault(p => p.IsDataOutput),
-            cancellationToken
-        );
-        PipeWirePort target = await registry.WaitForAsync(
-            g => g.GetPortsForNode(sink.NodeId).FirstOrDefault(p => p.IsDataInput),
-            cancellationToken
-        );
-
-        await registry.CreateLink(source, target).ExecuteAsync(cancellationToken);
-        return (sink, filterNodeId);
-    }
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(25);
 
     [TestMethod]
     public async Task AConnectedFilter_AppearsInTheGraphWithItsPorts()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-filter",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter");
 
         // Stereo is two ports, not one interleaved port - that is what makes a filter routable per
         // channel, and it is the thing most likely to be got wrong by analogy with streams.
-        filter.AddAudioPort(PipeWirePortDirection.In, "input_FL");
-        filter.AddAudioPort(PipeWirePortDirection.In, "input_FR");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FR");
+        filter.AddAudioPort(SpaDirection.Input, "input_FL");
+        filter.AddAudioPort(SpaDirection.Input, "input_FR");
+        filter.AddAudioPort(SpaDirection.Output, "output_FL");
+        filter.AddAudioPort(SpaDirection.Output, "output_FR");
 
-        Assert.AreEqual(4, filter.Ports.Count);
+        Assert.HasCount(4, filter.Ports);
         Assert.IsNull(filter.NodeId, "a filter is not in the graph until it is connected");
 
-        await filter.ConnectAsync(cancellationToken: cts.Token);
-        uint nodeId = await filter.WaitForNodeIdAsync(cts.Token);
+        uint nodeId = await filter.ConnectAsync(cancellationToken: cts.Token);
 
         // The node id the daemon assigned, read back through the loop lock. Null before this
         // point is "not yet", not an error.
@@ -99,30 +61,29 @@ public sealed class FilterTests : PipeWireTestBase
     [TestMethod]
     public async Task AFilterLinkedIntoTheGraph_IsDrivenAndSeesItsBuffers()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-filter-run",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_run");
-        PipeWireFilterPort output = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_run");
+        PipeWireAudioPort output = filter.AddAudioPort(SpaDirection.Output, "output_FL");
 
         var ran = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         long cycles = 0;
         long buffered = 0;
 
-        filter.ProcessCallback = (_, sampleCount, in _) =>
+        filter.ProcessCallback = (_, cycle) =>
         {
             // The realtime thread. Nothing here allocates: the buffer is written in place, and the
             // only signals out are counters and a completion source that already exists.
             Interlocked.Increment(ref cycles);
 
-            Span<float> samples = output.GetSamples(sampleCount);
+            Span<float> samples = output.GetSamples(cycle);
             if (!samples.IsEmpty)
             {
                 samples.Clear();
@@ -138,37 +99,42 @@ public sealed class FilterTests : PipeWireTestBase
             cts.Token
         );
 
-        await ran.Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+        await ran.Task.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token);
 
-        Assert.IsTrue(Interlocked.Read(ref cycles) > 0, "the filter never processed a cycle");
-        Assert.IsTrue(
-            Interlocked.Read(ref buffered) > 0,
+        Assert.IsGreaterThan(0, Interlocked.Read(ref cycles), "the filter never processed a cycle");
+        Assert.IsGreaterThan(
+            0,
+            Interlocked.Read(ref buffered),
             "the filter never received a buffer to write"
         );
 
-        await registry.DestroyGlobalAsync(sink.NodeId, cts.Token);
+        await registry.DestroyAsync(sink.Id, cts.Token);
     }
 
     [TestMethod]
     public async Task AProcessCallbackThatThrows_DoesNotTakeTheProcessDown()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-filter-throw",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_throw");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_throw");
+        filter.AddAudioPort(SpaDirection.Output, "output_FL");
 
         var threw = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        filter.ProcessCallback = (_, _, in _) =>
+        int cycles = 0;
+        filter.ProcessCallback = (_, cycle) =>
         {
-            threw.TrySetResult();
+            // The second cycle: by then the filter has recorded what the first one threw.
+            if (++cycles == 2)
+            {
+                threw.TrySetResult();
+            }
 
             // An exception crossing a reverse P/Invoke aborts the process. That the test survives at
             // all is the assertion; the ones after it prove the graph kept running too.
@@ -182,7 +148,7 @@ public sealed class FilterTests : PipeWireTestBase
             cts.Token
         );
 
-        await threw.Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+        await threw.Task.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token);
 
         // And the throw is visible afterwards. Without this the filter is silent about a handler
         // that fails every cycle, which is indistinguishable from one that processed nothing.
@@ -191,41 +157,76 @@ public sealed class FilterTests : PipeWireTestBase
             "the filter did not record the exception its process callback threw"
         );
 
-        Assert.IsTrue(
-            filter.ProcessErrorCount > 0,
+        Assert.IsGreaterThan(
+            0,
+            filter.ProcessErrorCount,
             "the filter recorded an error but counted no failures"
         );
 
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
-        await registry.DestroyGlobalAsync(sink.NodeId, cts.Token);
+        await registry.ReadyAsync(cts.Token);
+        await registry.DestroyAsync(sink.Id, cts.Token);
     }
 
     [TestMethod]
-    public async Task AddingAPortAfterConnecting_IsRefused()
+    public async Task PortsThatComeAndGoWhileTheFilterRuns_LeaveItsCyclesAlone()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-filter-late",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_late");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        await filter.ConnectAsync(cancellationToken: cts.Token);
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_late");
+        filter.AddAudioPort(SpaDirection.Output, "output_FL");
+        var cycles = new Tally();
+        filter.ProcessCallback = (f, cycle) =>
+        {
+            foreach (PipeWireFilterPort port in f.Ports)
+            {
+                ((PipeWireAudioPort)port).GetSamples(cycle).Clear();
+            }
 
-        // Ports are part of what the filter negotiated when it connected, so adding one afterwards
-        // would describe a node the graph has already agreed the shape of.
-        Assert.ThrowsExactly<InvalidOperationException>(() =>
-            filter.AddAudioPort(PipeWirePortDirection.Out, "output_FR")
+            cycles.Increment();
+        };
+        (PipeWireNode sink, uint node) = await LinkToSinkAsync(
+            registry,
+            filter,
+            "pwnet_filter_late_sink",
+            cts.Token
         );
+        await filter.WaitForStreamingAsync(cts.Token);
+
+        // Every change happens between two cycles, however many run meanwhile.
+        for (int i = 0; i < 200; i++)
+        {
+            PipeWireAudioPort passing = filter.AddAudioPort(SpaDirection.Output, "passing");
+            Assert.IsTrue(filter.RemovePort(passing));
+        }
+
+        PipeWireAudioPort late = filter.AddAudioPort(SpaDirection.Output, "output_FR");
+        _ = await registry
+            .WaitForAsync(
+                g => g.GetPortsForNode(node).FirstOrDefault(p => p.Name == late.Name),
+                cts.Token
+            )
+            .OrFail("a port added to a running filter never reached the graph");
+
+        int before = cycles.Value;
+        _ = await cycles.AtLeast(before + 5).Within(TimeSpan.FromSeconds(5), cts.Token);
+        Assert.IsGreaterThanOrEqualTo(before + 5, cycles.Value, "the filter stopped running");
+        Assert.IsNull(filter.LastProcessError);
+        Assert.HasCount(2, filter.Ports);
+
+        await registry.DestroyAsync(sink.Id, cts.Token);
     }
 
     [TestMethod]
-    public async Task AFilterPortWithNoBuffer_ReportsAnEmptySpanRatherThanCrashing()
+    public async Task APortWithoutABuffer_HandsOutNothing()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-nobuf",
@@ -233,39 +234,62 @@ public sealed class FilterTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_nobuf");
-        PipeWireFilterPort port = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
+        // Never connected, so no port has a buffer.
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_nobuf");
+        PipeWireAudioPort audio = filter.AddAudioPort(SpaDirection.Output, "output_FL");
+        PipeWireVideoPort video = filter.AddVideoPort(SpaDirection.Output, "frames");
+        PipeWireEventPort input = filter.AddEventPort(
+            SpaDirection.Input,
+            "events_in",
+            PipeWireEventFormat.Midi
+        );
+        PipeWireEventPort output = filter.AddEventPort(
+            SpaDirection.Output,
+            "events_out",
+            PipeWireEventFormat.Midi
+        );
 
-        // Never connected, so the port has no buffer at all. A filter that assumed one would read a
-        // null pointer; the contract is an empty span.
-        Assert.IsTrue(port.GetSamples(1024).IsEmpty);
-        Assert.IsTrue(port.GetSamples(0).IsEmpty, "a zero-sample cycle must not produce a buffer");
+        var cycle = new PipeWireFilterCycle(
+            filter,
+            new PipeWireGraphClock { Duration = 1024 },
+            new PipeWireVideoGeometry(16, 16, 25, 1)
+        );
+        Assert.IsTrue(audio.GetSamples(cycle).IsEmpty);
+        Assert.IsTrue(video.GetPixels(cycle).IsEmpty);
+        Assert.IsFalse(input.ReadEvents(cycle).MoveNext());
+        using PipeWireEventWriter events = output.WriteEvents(cycle);
+        Assert.IsFalse(events.TryAdd(0, SpaControlType.Midi, [0x90, 0x3C, 0x64]));
+
+        filter.RemovePort(audio);
+        Assert.IsTrue(audio.GetSamples(cycle).IsEmpty, "a removed port handed out a buffer");
     }
 
     [TestMethod]
-    public async Task AFilterPortOfADisposedFilter_RefusesReadsRatherThanReadingFreedMemory()
+    public async Task APort_RefusesTheCycleOfAnotherFilter()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
-            "pwnet-filter-disposed",
+            "pwnet-filter-foreign",
             ConsoleTestLoggerFactory.Instance
         );
         await ctx.StartAsync(cts.Token);
 
-        PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_disposed");
-        PipeWireFilterPort port = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        await filter.DisposeAsync();
+        await using var one = new PipeWireFilter(ctx, "pwnet_filter_one");
+        await using var two = new PipeWireFilter(ctx, "pwnet_filter_two");
+        PipeWireAudioPort port = one.AddAudioPort(SpaDirection.Output, "output_FL");
 
-        // The port data belongs to the filter and dies with it. Reading it afterwards would be a
-        // use-after-free; the contract is ObjectDisposedException before any native call.
-        Assert.ThrowsExactly<ObjectDisposedException>(() => port.GetSamples(64));
+        // The other filter runs at other times, when the buffers of this one are the graph's.
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            port.GetSamples(new PipeWireFilterCycle(two, default, video: null))
+        );
+        Assert.ThrowsExactly<ArgumentException>(() => port.GetSamples(default));
     }
 
     [TestMethod]
-    public async Task AMidiPort_RefusesAudioReadsRatherThanAliasingSequences()
+    public async Task AnEventPort_GoesOneWay()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-midi",
@@ -273,31 +297,42 @@ public sealed class FilterTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_midi");
-        PipeWireFilterPort midi = filter.AddMidiPort(PipeWirePortDirection.In, "midi-in");
-        PipeWireFilterPort control = filter.AddControlPort(
-            PipeWirePortDirection.Out,
-            "control-out"
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_midi");
+        PipeWireEventPort input = filter.AddEventPort(
+            SpaDirection.Input,
+            "midi-in",
+            PipeWireEventFormat.Midi
+        );
+        PipeWireEventPort output = filter.AddEventPort(
+            SpaDirection.Output,
+            "control-out",
+            PipeWireEventFormat.Control
         );
 
-        // A sequence buffer reinterpreted as floats is garbage with a valid-looking type. Refusal
-        // is the contract until sequences get a typed accessor of their own.
-        Assert.AreEqual(PipeWireDspFormat.Midi, midi.Format);
-        Assert.AreEqual(PipeWireDspFormat.Control, control.Format);
-        Assert.ThrowsExactly<InvalidOperationException>(() => midi.GetSamples(64));
-        Assert.ThrowsExactly<InvalidOperationException>(() => control.GetSamples(64));
+        Assert.AreEqual(PipeWireEventFormat.Midi, input.Format);
+        Assert.AreEqual(PipeWireEventFormat.Control, output.Format);
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+        {
+            using PipeWireEventWriter _ = input.WriteEvents(
+                new PipeWireFilterCycle(filter, default, video: null)
+            );
+        });
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+        {
+            _ = output.ReadEvents(new PipeWireFilterCycle(filter, default, video: null));
+        });
     }
 
     [TestMethod]
     public async Task DisposingTheContextBeforeTheFilter_IsSafe()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         var ctx = new PipeWireContext("pwnet-filter-order", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
 
-        PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_order");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
+        var filter = new PipeWireFilter(ctx, "pwnet_filter_order");
+        filter.AddAudioPort(SpaDirection.Output, "output_FL");
         await filter.ConnectAsync(cancellationToken: cts.Token);
 
         // The wrong order on purpose: the filter handle holds the core, which holds the context,
@@ -315,51 +350,56 @@ public sealed class FilterTests : PipeWireTestBase
         // 1.0.5 reports a fresh unlinked filter as driving where 1.6.8 does not,
         // so this expectation only holds where the daemon behaves the newer way.
         SessionGates.RequireDaemonAtLeast(1, 6, 8);
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-filter-ports",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_ports");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        PipeWireFilterPort midi = filter.AddMidiPort(PipeWirePortDirection.In, "midi_in");
-        PipeWireFilterPort control = filter.AddControlPort(PipeWirePortDirection.In, "control_in");
-        PipeWireFilterPort extra = filter.AddPort(
-            PipeWirePortDirection.Out,
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_ports");
+        filter.AddAudioPort(SpaDirection.Output, "output_FL");
+        PipeWireEventPort midi = filter.AddEventPort(
+            SpaDirection.Input,
+            "midi_in",
+            PipeWireEventFormat.Midi
+        );
+        PipeWireEventPort control = filter.AddEventPort(
+            SpaDirection.Input,
+            "control_in",
+            PipeWireEventFormat.Control
+        );
+        PipeWireEventPort extra = filter.AddEventPort(
+            SpaDirection.Output,
             "midi_out",
-            PipeWireDspFormat.Midi,
+            PipeWireEventFormat.Midi,
             new Dictionary<string, string> { ["port.alias"] = "pwnet_midi_out" }
         );
 
-        Assert.AreEqual(4, filter.Ports.Count);
+        Assert.HasCount(4, filter.Ports);
         Assert.AreEqual("midi_in", midi.Name);
         Assert.AreEqual("control_in", control.Name);
         Assert.AreEqual("midi_out", extra.Name);
 
         // Neither an input nor an output, and no such DSP format: both are caller mistakes the
         // daemon must never see.
-        Assert.ThrowsExactly<ArgumentException>(() =>
-            filter.AddPort((PipeWirePortDirection)999, "bad", PipeWireDspFormat.Midi)
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            filter.AddAudioPort((SpaDirection)999, "bad")
         );
-        Assert.ThrowsExactly<ArgumentException>(() =>
-            filter.AddPort(PipeWirePortDirection.In, "bad", (PipeWireDspFormat)999)
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            filter.AddEventPort(SpaDirection.Input, "bad", (PipeWireEventFormat)999)
         );
 
         await filter.ConnectAsync(cancellationToken: cts.Token);
-        await filter.WaitForNodeIdAsync(cts.Token);
 
         // On a live filter these reach the daemon instead of the guards above. Not driving
         // anything (nothing is linked), so triggering is a no-op cycle request and deactivating
         // is restored before leaving.
         Assert.IsFalse(filter.IsDriving);
-        filter.TriggerProcess();
-        filter.SetActive(false);
-        filter.SetActive(true);
+        filter.TriggerCycle();
+        filter.SetActive(active: false);
+        filter.SetActive(active: true);
     }
 
     [TestMethod]
@@ -367,7 +407,7 @@ public sealed class FilterTests : PipeWireTestBase
     {
         // Every guard on the filter answers from local state: nothing here reaches the daemon,
         // so a filter that was never connected must still refuse work rather than crashing in it.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-state",
@@ -375,30 +415,28 @@ public sealed class FilterTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_state");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_state");
 
         Assert.IsNull(filter.NodeId, "a filter that never connected has no node");
         Assert.AreEqual(PipeWireFilterState.Unconnected, filter.State);
         Assert.IsFalse(filter.IsDriving, "a filter that never connected drives nothing");
 
-        Assert.ThrowsExactly<InvalidOperationException>(() => filter.TriggerProcess());
-        Assert.ThrowsExactly<InvalidOperationException>(() => filter.SetActive(true));
+        Assert.ThrowsExactly<InvalidOperationException>(() => filter.SetActive(active: true));
 
         await filter.DisposeAsync();
 
-        // State answers from local handles and degrades to unconnected; the rest refuse a
-        // disposed object outright.
+        // What only reads answers, and orders are refused.
         Assert.AreEqual(PipeWireFilterState.Unconnected, filter.State);
-        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = filter.IsDriving);
-        Assert.ThrowsExactly<ObjectDisposedException>(() => filter.TriggerProcess());
-        Assert.ThrowsExactly<ObjectDisposedException>(() => filter.SetActive(true));
+        Assert.IsFalse(filter.IsDriving);
+        filter.TriggerCycle();
+        Assert.ThrowsExactly<ObjectDisposedException>(() => filter.SetActive(active: true));
     }
 
     [TestMethod]
     public async Task CreatingAFilterOnAnUnstartedContext_IsRefused()
     {
         // Connecting is what fails, not creating: without a core there is nothing to build on.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-cold",
@@ -406,22 +444,19 @@ public sealed class FilterTests : PipeWireTestBase
         );
 
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            PipeWireFilter.Create(ctx, "pwnet_filter_cold")
+            new PipeWireFilter(ctx, "pwnet_filter_cold")
         );
     }
 
     /// <summary>A port can be taken out of a running filter without rebuilding it.</summary>
     /// <remarks>
-    /// The counterpart to <c>AddPort</c>. Before this existed the only way to drop one port was to
-    /// destroy the filter, which takes every other port's links with it - so the assertion is that
-    /// the filter keeps working and its other port survives.
+    /// Destroying the filter would take the links of every other port with it, so what counts is that the
+    /// filter keeps working and its other port survives.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task APortRemovedFromALiveFilter_LeavesTheRestOfItWorking()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-removeport",
@@ -429,24 +464,24 @@ public sealed class FilterTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_removeport");
-        PipeWireFilterPort keep = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        PipeWireFilterPort drop = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FR");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_removeport");
+        PipeWireAudioPort keep = filter.AddAudioPort(SpaDirection.Output, "output_FL");
+        PipeWireAudioPort drop = filter.AddAudioPort(SpaDirection.Output, "output_FR");
 
-        await filter.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
-        Assert.AreEqual(2, filter.Ports.Count);
+        await filter.ConnectAsync(cancellationToken: cts.Token);
+        Assert.HasCount(2, filter.Ports);
 
         filter.RemovePort(drop);
 
-        Assert.AreEqual(1, filter.Ports.Count, "the removed port is still listed");
+        Assert.HasCount(1, filter.Ports, "the removed port is still listed");
         Assert.AreSame(keep, filter.Ports[0], "the wrong port was removed");
 
         // Removing one port must not have taken the filter with it.
         Assert.AreNotEqual(PipeWireFilterState.Error, filter.State);
 
-        Assert.ThrowsExactly<ArgumentException>(
-            () => filter.RemovePort(drop),
-            "removing a port twice should be refused, not repeated"
+        Assert.IsFalse(filter.RemovePort(drop), "a port was removed twice");
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            drop.UpdateProperties(new Dictionary<string, string>())
         );
     }
 
@@ -458,11 +493,9 @@ public sealed class FilterTests : PipeWireTestBase
     /// this call's contract.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task AConnectedFilter_CanBeRetagged()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-retag",
@@ -470,17 +503,18 @@ public sealed class FilterTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_retag");
-        PipeWireFilterPort port = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        await filter.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_retag");
+        PipeWireAudioPort port = filter.AddAudioPort(SpaDirection.Output, "output_FL");
+        await filter.ConnectAsync(cancellationToken: cts.Token);
 
         var properties = new Dictionary<string, string>
         {
-            [PipeWireKeys.PW_KEY_NODE_DESCRIPTION] = "retagged by a test",
+            [PipeWireKeys.NodeDescription] = "retagged by a test",
         };
 
-        Assert.IsTrue(
-            filter.UpdateProperties(properties) > 0,
+        Assert.IsGreaterThan(
+            0,
+            filter.UpdateProperties(properties),
             "the new description changed nothing, so it was never stored"
         );
 
@@ -490,12 +524,12 @@ public sealed class FilterTests : PipeWireTestBase
             "setting the same value twice reported a change, so the first one did not stick"
         );
 
-        // And per port, which is the granularity the native call offers and the streams do not.
-        Assert.IsTrue(
-            filter.UpdateProperties(
-                new Dictionary<string, string> { [PipeWireKeys.PW_KEY_PORT_NAME] = "renamed" },
-                port
-            ) > 0,
+        // And a port by itself.
+        Assert.IsGreaterThan(
+            0,
+            port.UpdateProperties(
+                new Dictionary<string, string> { [PipeWireKeys.PortName] = "renamed" }
+            ),
             "a per-port retag changed nothing"
         );
 
@@ -508,18 +542,12 @@ public sealed class FilterTests : PipeWireTestBase
 
     /// <summary>A filter can be subscribed to the commands its node is sent.</summary>
     /// <remarks>
-    /// All four stream types have exposed `CommandReceived` since they were written; the filter
-    /// never wired the event at all, so a driving filter could not be asked to run a cycle
-    /// (`RequestProcess`). Which commands arrive is the daemon's business and depends on the rest
-    /// of the graph, so what is pinned here is that subscribing works and nothing about it disturbs
-    /// a running filter.
+    /// Which commands arrive is the daemon's business, so what is tested is that listening disturbs nothing.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task AFilter_CanSubscribeToItsNodesCommands()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-filter-command",
@@ -527,16 +555,16 @@ public sealed class FilterTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_filter_command");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_filter_command");
+        filter.AddAudioPort(SpaDirection.Output, "output_FL");
 
-        var commands = 0;
-        void OnCommand(PipeWireFilter _, SpaNodeCommand __) => Interlocked.Increment(ref commands);
+        int commands = 0;
+        void OnCommand(object? sender, SpaNodeCommand command) =>
+            Interlocked.Increment(ref commands);
 
         filter.CommandReceived += OnCommand;
 
-        await filter.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
-        _ = await filter.WaitForNodeIdAsync(cts.Token);
+        await filter.ConnectAsync(cancellationToken: cts.Token);
 
         Assert.AreNotEqual(
             PipeWireFilterState.Error,
@@ -547,5 +575,40 @@ public sealed class FilterTests : PipeWireTestBase
         Assert.IsNull(filter.LastProcessError, "the command handler faulted");
 
         filter.CommandReceived -= OnCommand;
+    }
+
+    /// <summary>
+    /// Puts a filter into the graph and links its output to a sink, so the graph has a reason to
+    /// drive it. Autoconnect is deliberately not used: linking explicitly is what a filter host
+    /// actually does, and it does not depend on session-manager policy being present.
+    /// </summary>
+    private static async Task<(PipeWireNode Sink, uint FilterNodeId)> LinkToSinkAsync(
+        PipeWireRegistry registry,
+        PipeWireFilter filter,
+        string sinkName,
+        CancellationToken cancellationToken
+    )
+    {
+        PipeWireNode sink = await registry.CreateVirtualSinkAsync(
+            "FilterSink",
+            new() { Name = sinkName },
+            cancellationToken
+        );
+
+        uint filterNodeId = await filter.ConnectAsync(cancellationToken: cancellationToken);
+
+        // Both ends' ports reach the registry a moment after their nodes do, so both are waited
+        // for - the sink's are no more immediate than the filter's.
+        PipeWirePort source = await registry.WaitForAsync(
+            g => g.GetPortsForNode(filterNodeId).FirstOrDefault(p => p.IsDataOutput),
+            cancellationToken
+        );
+        PipeWirePort target = await registry.WaitForAsync(
+            g => g.GetPortsForNode(sink.Id).FirstOrDefault(p => p.IsDataInput),
+            cancellationToken
+        );
+
+        await registry.CreateLinkAsync(source, target, cancellationToken: cancellationToken);
+        return (sink, filterNodeId);
     }
 }

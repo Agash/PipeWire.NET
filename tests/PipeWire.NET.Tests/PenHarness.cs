@@ -1,5 +1,6 @@
+#pragma warning disable CA1031 // Whatever is thrown is what the test reports.
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -35,9 +36,9 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class PenHarness : PipeWireTestBase
 {
-    private static readonly object Gate = new();
+    private static readonly Lock _gate = new();
 
-    /// <summary>Where the counters go, one line per scenario.</summary>
+    /// <summary>Gets where the counters go, one line per scenario.</summary>
     /// <remarks>
     /// The path is resolved rather than hardcoded so the file lands wherever the host puts temporary
     /// files, and the run is stamped so a reader can tell one append from the last.
@@ -46,35 +47,11 @@ public sealed class PenHarness : PipeWireTestBase
         Path.Combine(Path.GetTempPath(), "pwnet-pen-report.txt");
 
     /// <summary>
-    /// Reports to a file rather than the console: a test host captures stdout and only shows it for
-    /// a failing test, and these scenarios report by counter rather than by failing.
-    /// </summary>
-    private static void Report(string line)
-    {
-        // UTC. A soak spanning a daylight-saving change otherwise writes an hour that goes
-        // backwards, and the file is read by whoever is diagnosing the run rather than by a person
-        // in the runner's timezone.
-        lock (Gate)
-        {
-            File.AppendAllText(
-                ReportPath,
-                $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}Z pid={Environment.ProcessId} {line}"
-                    + Environment.NewLine
-            );
-        }
-    }
-
-    /// <summary>
-    /// How long each scenario runs. Short by default so an ordinary suite run still exercises these
+    /// Gets how long each scenario runs. Short by default so an ordinary suite run still exercises these
     /// paths without paying for a soak; set PWNET_PEN_SECONDS to soak deliberately.
     /// </summary>
     private static int Seconds =>
         int.TryParse(Environment.GetEnvironmentVariable("PWNET_PEN_SECONDS"), out int s) ? s : 5;
-
-    private static CancellationTokenSource Budget()
-    {
-        return new CancellationTokenSource(TimeSpan.FromSeconds(Seconds));
-    }
 
     [TestMethod]
     public async Task Churn()
@@ -91,8 +68,12 @@ public sealed class PenHarness : PipeWireTestBase
         // Asserted here rather than inside the scenario: a budget expiring mid-iteration
         // otherwise skips the report and the check together, and the run passes having
         // tested nothing.
-        Assert.IsTrue(binds > 0, "the churn scenario bound nothing; it never reached the graph");
-        Assert.IsTrue(reads > 0, "the churn scenario read no parameters from any node");
+        Assert.IsGreaterThan(
+            0,
+            binds,
+            "the churn scenario bound nothing; it never reached the graph"
+        );
+        Assert.IsGreaterThan(0, reads, "the churn scenario read no parameters from any node");
     }
 
     [TestMethod]
@@ -107,8 +88,8 @@ public sealed class PenHarness : PipeWireTestBase
         }
         catch (OperationCanceledException) { }
 
-        Assert.IsTrue(held > 0, "nothing in the graph could be bound");
-        Assert.IsTrue(ok > 0, "every read against every held binding failed");
+        Assert.IsGreaterThan(0, held, "nothing in the graph could be bound");
+        Assert.IsGreaterThan(0, ok, "every read against every held binding failed");
     }
 
     [TestMethod]
@@ -122,8 +103,9 @@ public sealed class PenHarness : PipeWireTestBase
         }
         catch (OperationCanceledException) { }
 
-        Assert.IsTrue(
-            writes > 0,
+        Assert.IsGreaterThan(
+            0,
+            writes,
             "the metadata scenario wrote nothing; it never reached the store"
         );
     }
@@ -139,7 +121,33 @@ public sealed class PenHarness : PipeWireTestBase
         }
         catch (OperationCanceledException) { }
 
-        Assert.IsTrue(made > 0, "no context completed a full open-and-close cycle");
+        Assert.IsGreaterThan(0, made, "no context completed a full open-and-close cycle");
+    }
+
+    /// <summary>
+    /// Reports to a file rather than the console: a test host captures stdout and only shows it for
+    /// a failing test, and these scenarios report by counter rather than by failing.
+    /// </summary>
+    private static void Report(string line)
+    {
+        // UTC. A soak spanning a daylight-saving change otherwise writes an hour that goes
+        // backwards, and the file is read by whoever is diagnosing the run rather than by a person
+        // in the runner's timezone.
+        lock (_gate)
+        {
+            File.AppendAllText(
+                ReportPath,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{TimeProvider.System.GetUtcNow():yyyy-MM-dd HH:mm:ss}Z pid={Environment.ProcessId} {line}"
+                ) + Environment.NewLine
+            );
+        }
+    }
+
+    private static CancellationTokenSource Budget()
+    {
+        return new CancellationTokenSource(TimeSpan.FromSeconds(Seconds), TimeProvider.System);
     }
 
     private static async Task<(long Binds, long Reads)> ChurnAsync(CancellationToken ct)
@@ -147,7 +155,7 @@ public sealed class PenHarness : PipeWireTestBase
         await using var ctx = new PipeWireContext("pen-churn");
         await ctx.StartAsync(ct);
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(ct);
+        await reg.ReadyAsync(ct);
 
         long reads = 0,
             errors = 0,
@@ -159,11 +167,14 @@ public sealed class PenHarness : PipeWireTestBase
                 foreach (PipeWireNode node in reg.Current.Nodes)
                 {
                     if (ct.IsCancellationRequested)
+                    {
                         break;
+                    }
+
                     PipeWireNodeProxy? control = null;
                     try
                     {
-                        control = reg.BindNode(node.NodeId);
+                        control = await reg.BindAsync(node, ct);
                         binds++;
                         await control.EnumerateParametersAsync(
                             SpaParamType.Props,
@@ -179,12 +190,16 @@ public sealed class PenHarness : PipeWireTestBase
                     {
                         errors++;
                         if (errors < 6)
+                        {
                             Report($"PEN churn: {ex.GetType().Name}: {ex.Message}");
+                        }
                     }
                     finally
                     {
                         if (control is not null)
+                        {
                             await control.DisposeAsync();
+                        }
                     }
                 }
             }
@@ -197,8 +212,14 @@ public sealed class PenHarness : PipeWireTestBase
         }
         finally
         {
-            Report($"PEN churn: binds={binds} reads={reads} errors={errors}");
+            Report(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"PEN churn: binds={binds} reads={reads} errors={errors}"
+                )
+            );
         }
+
         return (binds, reads);
     }
 
@@ -207,17 +228,18 @@ public sealed class PenHarness : PipeWireTestBase
         await using var ctx = new PipeWireContext("pen-bindall");
         await ctx.StartAsync(ct);
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(ct);
+        await reg.ReadyAsync(ct);
 
         var held = new List<PipeWireNodeProxy>();
         foreach (PipeWireNode node in reg.Current.Nodes)
         {
             try
             {
-                held.Add(reg.BindNode(node.NodeId));
+                held.Add(await reg.BindAsync(node, ct));
             }
             catch (Exception) { }
         }
+
         Report($"PEN bindall: holding {held.Count} bindings");
 
         long ok = 0,
@@ -229,7 +251,10 @@ public sealed class PenHarness : PipeWireTestBase
                 foreach (PipeWireNodeProxy c in held)
                 {
                     if (ct.IsCancellationRequested)
+                    {
                         break;
+                    }
+
                     try
                     {
                         await c.GetVolumeAsync(ct);
@@ -253,9 +278,18 @@ public sealed class PenHarness : PipeWireTestBase
         finally
         {
             foreach (PipeWireNodeProxy c in held)
+            {
                 await c.DisposeAsync();
-            Report($"PEN bindall: reads={ok} failed={gone}");
+            }
+
+            Report(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"PEN bindall: reads={ok} failed={gone}"
+                )
+            );
         }
+
         return (held.Count, ok);
     }
 
@@ -265,9 +299,9 @@ public sealed class PenHarness : PipeWireTestBase
         await using var ctx = new PipeWireContext("pen-meta");
         await ctx.StartAsync(ct);
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(ct);
+        await reg.ReadyAsync(ct);
 
-        PipeWireMetadataProxy? store = reg.BindMetadata("default");
+        PipeWireMetadataProxy? store = await reg.BindMetadataAsync("default", ct);
         if (store is null)
         {
             Report("PEN meta: no default store");
@@ -276,21 +310,38 @@ public sealed class PenHarness : PipeWireTestBase
 
         await using (store)
         {
-            await store.ReadyAsync(ct);
             long writes = 0,
                 events = 0;
             store.EntryChanged += (_, _) => Interlocked.Increment(ref events);
 
-            string key = $"pen.meta.{Environment.ProcessId}";
+            string key = string.Create(
+                CultureInfo.InvariantCulture,
+                $"pen.meta.{Environment.ProcessId}"
+            );
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
                     try
                     {
-                        await store.SetAsync(key, $"v{writes}", cancellationToken: ct);
-                        if (store.Get(key) != $"v{writes}")
-                            Report($"PEN meta: READ-AFTER-WRITE MISMATCH at {writes}");
+                        await store.SetAsync(
+                            key,
+                            string.Create(CultureInfo.InvariantCulture, $"v{writes}"),
+                            cancellationToken: ct
+                        );
+                        if (
+                            store.Get(key)
+                            != string.Create(CultureInfo.InvariantCulture, $"v{writes}")
+                        )
+                        {
+                            Report(
+                                string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"PEN meta: READ-AFTER-WRITE MISMATCH at {writes}"
+                                )
+                            );
+                        }
+
                         writes++;
                     }
                     catch (OperationCanceledException)
@@ -312,11 +363,22 @@ public sealed class PenHarness : PipeWireTestBase
             {
                 try
                 {
-                    await store.SetAsync(key, null, cancellationToken: CancellationToken.None);
+                    await store.SetAsync(
+                        key,
+                        value: null,
+                        cancellationToken: CancellationToken.None
+                    );
                 }
                 catch { }
-                Report($"PEN meta: writes={writes} events={Interlocked.Read(ref events)}");
+
+                Report(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"PEN meta: writes={writes} events={Interlocked.Read(ref events)}"
+                    )
+                );
             }
+
             return writes;
         }
     }
@@ -337,12 +399,14 @@ public sealed class PenHarness : PipeWireTestBase
                             Task.Run(
                                 async () =>
                                 {
-                                    var c = new PipeWireContext($"pen-ctx-{i}");
+                                    var c = new PipeWireContext(
+                                        string.Create(CultureInfo.InvariantCulture, $"pen-ctx-{i}")
+                                    );
                                     try
                                     {
                                         await c.StartAsync(ct);
                                         var r = new PipeWireRegistry(c);
-                                        await r.WaitForInitialEnumerationAsync(ct);
+                                        await r.ReadyAsync(ct);
                                         await r.DisposeAsync();
                                         // Only a full cycle counts. Incrementing in a finally would count
                                         // attempts that never reached the graph as successes.
@@ -371,8 +435,14 @@ public sealed class PenHarness : PipeWireTestBase
         }
         finally
         {
-            Report($"PEN contexts: opened/closed {Interlocked.Read(ref made)}");
+            Report(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"PEN contexts: opened/closed {Interlocked.Read(ref made)}"
+                )
+            );
         }
+
         return Interlocked.Read(ref made);
     }
 }

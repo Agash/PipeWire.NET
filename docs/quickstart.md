@@ -38,17 +38,17 @@ await using var ctx = new PipeWireContext("pwdemo");
 await ctx.StartAsync();
 
 await using var registry = new PipeWireRegistry(ctx);
-await registry.WaitForInitialEnumerationAsync();
+await registry.ReadyAsync();
 
 foreach (PipeWireNode node in registry.Nodes)
-    Console.WriteLine($"[{node.NodeId}] {node.MediaClass,-24} {node.Description}");
+    Console.WriteLine($"[{node.Id}] {node.MediaClass,-24} {node.Description}");
 ```
 
 Three things just happened, and they are the whole model in miniature:
 
 - **`PipeWireContext` is your connection**, plus the event loop thread everything arrives on. One
   per application is normal.
-- **`PipeWireRegistry` mirrors the daemon's graph.** `WaitForInitialEnumerationAsync` waits for the
+- **`PipeWireRegistry` mirrors the daemon's graph.** `ReadyAsync` waits for the
   first full listing; after that it keeps itself current.
 - **A node is a thing that makes or takes media** - a microphone, your speakers, Firefox. What kind
   it is, is `MediaClass`: `Audio/Sink` is something to play into, `Audio/Source` something to record
@@ -66,13 +66,12 @@ await using var ctx = new PipeWireContext("pwdemo");
 await ctx.StartAsync();
 
 await using var registry = new PipeWireRegistry(ctx);
-await registry.WaitForInitialEnumerationAsync();
+await registry.ReadyAsync();
 
 PipeWireNode? sink = registry.Current.Nodes.FirstOrDefault(n => n.MediaClass == "Audio/Sink");
 if (sink is null) return;
 
-await using PipeWireNodeProxy proxy = registry.BindNode(sink.NodeId);
-await proxy.ReadyAsync();
+await using PipeWireNodeProxy proxy = await registry.BindAsync(sink);
 
 Console.WriteLine($"{sink.Description}: volume {await proxy.GetVolumeAsync()}");
 await proxy.SetVolumeAsync(0.4f);
@@ -81,9 +80,6 @@ await proxy.SetVolumeAsync(0.4f);
 The distinction matters more than it looks: `PipeWireNode` is *data the registry has about somebody
 else's node*, and `PipeWireNodeProxy` is *a live connection to it* that can call methods. Every kind
 works this way, and [choosing-a-type.md](choosing-a-type.md) is the table.
-
-`ReadyAsync` is not ceremony. Binding is a request to the daemon; until it answers, the proxy has no
-parameters to give you.
 
 ## 5. Capture some audio
 
@@ -114,7 +110,7 @@ That is PipeWire's division of labour - the daemon owns the graph, a session man
 policy, and your program mostly declares what it is.
 
 `FrameReady` runs on the loop thread, and the frame's memory is the daemon's buffer, valid only for
-the duration of your handler. Copy out (`Clone`) anything you keep. Do not block in there: the graph
+the duration of your handler. Copy (`frame.Copy()`) what you keep. Do not block in there: the graph
 is waiting, and a late return is an audible glitch for everything in that driver group.
 
 ## 6. Publish something
@@ -130,10 +126,10 @@ await using var ctx = new PipeWireContext("pwdemo-source");
 await ctx.StartAsync();
 
 await using var output = new PipeWireAudioOutput(ctx, "pwdemo_source");
-output.FillSamples += (_, samples, sampleRate, channels, format) =>
+output.FillSamples = buffer =>
 {
-    samples.Clear();
-    return samples.Length;
+    buffer.Samples.Clear();
+    return buffer.Samples.Length;
 };
 
 output.Connect();
@@ -160,9 +156,9 @@ await ctx.StartAsync();
 await using var screen = new PipeWireVideoOutput(ctx, "pwdemo_screen", 1280, 720, [PixelFormat.Bgra], 30);
 
 byte tick = 0;
-screen.FillFrame += (_, pixels, stride, width, height, format) =>
+screen.FillFrame = buffer =>
 {
-    pixels.Fill(tick++);   // a solid colour that changes every frame
+    buffer.Pixels.Fill(tick++);   // a solid colour that changes every frame
     return true;
 };
 

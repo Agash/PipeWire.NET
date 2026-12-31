@@ -7,7 +7,7 @@ namespace PipeWire.NET.Graph;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is the store, not its contents. The <c>default</c> store is where the system default sink
+/// This is the store, not its contents. The <c>"default"</c> store is where the system default sink
 /// and source live, and <c>settings</c> holds the graph clock settings.
 /// </para>
 /// <para>
@@ -16,57 +16,25 @@ namespace PipeWire.NET.Graph;
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed record PipeWireMetadata : IPipeWireObject
+public sealed record PipeWireMetadata : PipeWireObject
 {
     internal PipeWireMetadata(
-        uint Id,
-        PipeWirePermissions Permissions,
-        uint InterfaceVersion,
-        string? MetadataName,
-        uint? ClientId = null,
-        uint? FactoryId = null,
-        uint? ModuleId = null,
-        PipeWireProperties? Properties = null
+        uint id,
+        PipeWirePermissions permissions,
+        uint interfaceVersion,
+        PipeWireProperties properties
     )
-    {
-        this.Properties = Properties ?? PipeWireProperties.Empty;
-        this.ObjectSerial = this.Properties.Serial;
-        this.ClientId = ClientId;
-        this.FactoryId = FactoryId;
-        this.ModuleId = ModuleId;
-        this.Id = Id;
-        this.Permissions = Permissions;
-        this.InterfaceVersion = InterfaceVersion;
-        this.MetadataName = MetadataName;
-    }
-
-    /// <inheritdoc/>
-    public uint Id { get; }
-
-    /// <inheritdoc/>
-    public PipeWireObjectKind Kind => PipeWireObjectKind.Metadata;
-
-    /// <inheritdoc/>
-    public PipeWirePermissions Permissions { get; }
-
-    /// <inheritdoc/>
-    public uint InterfaceVersion { get; }
-
-    /// <inheritdoc/>
-    public PipeWireProperties Properties { get; }
-
-    /// <inheritdoc/>
-    public ulong? ObjectSerial { get; }
+        : base(id, permissions, interfaceVersion, properties) { }
 
     /// <summary>The client that owns this store.</summary>
-    public uint? ClientId { get; }
+    public uint? ClientId => Properties.Id(PipeWireKeys.ClientId);
 
     /// <summary>The factory that made this store.</summary>
-    public uint? FactoryId { get; }
+    public uint? FactoryId => Properties.Id(PipeWireKeys.FactoryId);
 
     /// <summary>The module that provides this store.</summary>
-    public uint? ModuleId { get; }
+    public uint? ModuleId => Properties.Id(PipeWireKeys.ModuleId);
 
-    /// <summary>Which store this is, such as <c>default</c> or <c>settings</c>.</summary>
-    public string? MetadataName { get; }
+    /// <summary>Which store this is, such as <c>"default"</c> or <c>settings</c>.</summary>
+    public string? Name => Properties.Text(PipeWireKeys.MetadataName);
 }

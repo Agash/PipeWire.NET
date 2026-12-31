@@ -1,7 +1,6 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+using System.Text;
 using PipeWire.NET.Graph;
-using PipeWire.NET.Interop;
 
 namespace PipeWire.NET.Tests;
 
@@ -11,11 +10,12 @@ namespace PipeWire.NET.Tests;
 /// </summary>
 [TestClass]
 [SupportedOSPlatform("linux")]
-public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
+[OSCondition(OperatingSystems.Linux)]
+public sealed class RegistryObjectKindTests : PipeWireTestBase
 {
     // Property sets taken from a live session (pw-cli ls), not invented: a Device global really does
     // carry device.name and media.class, and a Module global really does carry only module.name.
-    private static readonly (string Key, string? Value)[] DeviceProps =
+    private static readonly (string Key, string? Value)[] _deviceProps =
     [
         ("object.serial", "50"),
         ("factory.id", "15"),
@@ -28,7 +28,7 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
         ("object.path", "alsa:acp:Generic"),
     ];
 
-    private static readonly (string Key, string? Value)[] ClientProps =
+    private static readonly (string Key, string? Value)[] _clientProps =
     [
         ("object.serial", "32"),
         ("module.id", "2"),
@@ -43,12 +43,10 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
     [TestMethod]
     public void ADeviceGlobal_KeepsEveryPropertyAUiNeedsToNameIt()
     {
-        using var dict = new NativeDict(DeviceProps);
-        PipeWireDevice device = ParseDevice(dict, id: 50);
+        PipeWireDevice device = Announced.Device(50, _deviceProps);
 
         Assert.AreEqual(50u, device.Id);
-        Assert.AreEqual(PipeWireObjectKind.Device, device.Kind);
-        Assert.AreEqual("alsa_card.pci-0000_e4_00.1", device.DeviceName);
+        Assert.AreEqual("alsa_card.pci-0000_e4_00.1", device.Name);
         Assert.AreEqual("Radeon High Definition Audio Controller", device.Description);
         Assert.AreEqual("HD-Audio Generic", device.Nick);
         Assert.AreEqual("alsa", device.Api);
@@ -61,8 +59,7 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
     [TestMethod]
     public void AClientGlobal_SeparatesWhatTheDaemonMeasuredFromWhatTheAppClaimed()
     {
-        using var dict = new NativeDict(ClientProps);
-        PipeWireClient client = ParseClient(dict, id: 32);
+        PipeWireClient client = Announced.Client(32, _clientProps);
 
         // Self-reported.
         Assert.AreEqual("xdg-desktop-portal", client.ApplicationName);
@@ -80,12 +77,11 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
     {
         // Metadata and the daemon singletons routinely arrive with an empty dictionary, and a
         // registry that dropped them would report a graph missing its default sink store.
-        using var empty = new NativeDict();
-        PipeWireDevice device = ParseDevice(empty, id: 1);
-        PipeWireClient client = ParseClient(empty, id: 2);
+        PipeWireDevice device = Announced.Device(1);
+        PipeWireClient client = Announced.Client(2);
 
         Assert.AreEqual(1u, device.Id);
-        Assert.IsNull(device.DeviceName);
+        Assert.IsNull(device.Name);
         Assert.IsNull(device.FactoryId);
         Assert.AreEqual(2u, client.Id);
         Assert.IsNull(client.ProcessId);
@@ -95,15 +91,14 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
     public void ANumericPropertyThatIsNotANumber_CostsThatFieldAndNothingElse()
     {
         // The daemon is not trusted. A junk factory.id must not take the device with it.
-        using var dict = new NativeDict(
+        PipeWireDevice device = Announced.Device(
+            7,
             ("device.name", "alsa_card.junk"),
             ("factory.id", "not-a-number"),
             ("client.id", "-1")
         );
 
-        PipeWireDevice device = ParseDevice(dict, id: 7);
-
-        Assert.AreEqual("alsa_card.junk", device.DeviceName, "the readable fields must survive");
+        Assert.AreEqual("alsa_card.junk", device.Name, "the readable fields must survive");
         Assert.IsNull(device.FactoryId);
         Assert.IsNull(device.ClientId, "a negative id is not a uint and must not wrap around");
     }
@@ -111,62 +106,28 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
     [TestMethod]
     public void TheSnapshotSortsObjectsByKind_AndFindsAStoreByName()
     {
-        var device = new PipeWireDevice(
-            10,
-            PipeWirePermissions.None,
-            3,
-            "card",
-            null,
-            null,
-            "alsa",
-            "Audio/Device",
-            null,
-            null,
-            null
-        );
-        var client = new PipeWireClient(
-            11,
-            PipeWirePermissions.None,
-            3,
-            "firefox",
-            99,
-            null,
-            null,
-            null,
-            null,
-            null
-        );
-        var settings = new PipeWireMetadata(12, PipeWirePermissions.None, 3, "settings");
-        var defaults = new PipeWireMetadata(13, PipeWirePermissions.None, 3, "default");
-        var core = new PipeWireCore(
-            0,
-            PipeWirePermissions.None,
-            4,
-            "pipewire-0",
-            "1.6.8",
-            null,
-            null
-        );
+        PipeWireDevice device = Announced.Device(10, ("device.name", "card"));
+        PipeWireClient client = Announced.Client(11, ("application.name", "firefox"));
+        PipeWireMetadata settings = Store(12, "settings");
+        PipeWireMetadata defaults = Store(13, "default");
+        var core = new PipeWireCore(0, PipeWirePermissions.None, 4, PipeWireProperties.Empty);
 
-        var graph = new PipeWireGraphSnapshot(
-            1,
-            [],
-            [],
-            [],
-            [device, client, settings, defaults, core]
-        );
+        var graph = new PipeWireGraphSnapshot(1, [device, client, settings, defaults, core]);
 
-        CollectionAssert.AreEquivalent(
+        Assert.AreSequenceEqual(
             new uint[] { 10 },
-            graph.Devices.Select(d => d.Id).ToArray()
+            [.. graph.Devices.Select(d => d.Id)],
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder
         );
-        CollectionAssert.AreEquivalent(
+        Assert.AreSequenceEqual(
             new uint[] { 11 },
-            graph.Clients.Select(c => c.Id).ToArray()
+            [.. graph.Clients.Select(c => c.Id)],
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder
         );
-        CollectionAssert.AreEquivalent(
+        Assert.AreSequenceEqual(
             new uint[] { 12, 13 },
-            graph.Metadata.Select(m => m.Id).ToArray()
+            [.. graph.Metadata.Select(m => m.Id)],
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder
         );
         Assert.AreSame(core, graph.Core);
         Assert.IsNull(graph.Profiler, "the daemon in this graph has no profiler");
@@ -176,28 +137,15 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
 
         Assert.AreSame(device, graph.GetDevice(10));
         Assert.IsNull(graph.GetDevice(11), "a client id must not resolve as a device");
-        Assert.IsTrue(graph.TryGetObject(11, out IPipeWireObject? found));
-        Assert.AreSame(client, found);
+        Assert.AreSame(client, graph.GetObject(11));
     }
 
     [TestMethod]
     public void TheseObjectsDoNotDisplaceNodesPortsOrLinks_InLookups()
     {
         // Ids are unique across all kinds, so one index must not shadow another.
-        var device = new PipeWireDevice(
-            1,
-            PipeWirePermissions.None,
-            3,
-            "card",
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null
-        );
-        var graph = new PipeWireGraphSnapshot(1, [new(2, "node", null, null)], [], [], [device]);
+        PipeWireDevice device = Announced.Device(1);
+        var graph = new PipeWireGraphSnapshot(1, [Announced.Node(2), device]);
 
         Assert.IsNull(graph.GetNode(1), "id 1 is a device, not a node");
         Assert.IsNotNull(graph.GetDevice(1));
@@ -205,25 +153,51 @@ public sealed unsafe class RegistryObjectKindTests : PipeWireTestBase
         Assert.IsNull(graph.GetDevice(2));
     }
 
-    private static PipeWireDevice ParseDevice(NativeDict dict, uint id)
+    [TestMethod]
+    public void Create_ReadsEveryInterfaceAsItsOwnType()
     {
-        fixed (spa_dict* d = &dict.Dict)
-            return PipeWireGlobalParser.ParseDevice(
-                id,
+        (string Interface, Type Type)[] known =
+        [
+            ("Node", typeof(PipeWireNode)),
+            ("Port", typeof(PipeWirePort)),
+            ("Link", typeof(PipeWireLink)),
+            ("Device", typeof(PipeWireDevice)),
+            ("Client", typeof(PipeWireClient)),
+            ("Factory", typeof(PipeWireFactory)),
+            ("Module", typeof(PipeWireModule)),
+            ("Metadata", typeof(PipeWireMetadata)),
+            ("Core", typeof(PipeWireCore)),
+            ("Profiler", typeof(PipeWireProfiler)),
+            ("SecurityContext", typeof(PipeWireSecurityContext)),
+        ];
+        PipeWireProperties properties = Announced.Properties(
+            ("node.id", "1"),
+            ("port.direction", "in"),
+            ("link.output.node", "1"),
+            ("link.output.port", "2"),
+            ("link.input.node", "3"),
+            ("link.input.port", "4")
+        );
+
+        foreach ((string name, Type type) in known)
+        {
+            object? created = Create(name);
+            Assert.IsNotNull(created, name);
+            Assert.AreEqual(type, created.GetType(), name);
+        }
+
+        Assert.IsNull(Create("Teapot"));
+
+        PipeWireObject? Create(string name) =>
+            PipeWireObject.Create(
+                Encoding.UTF8.GetBytes($"PipeWire:Interface:{name}"),
+                7,
                 PipeWirePermissions.None,
                 3,
-                PipeWireProperties.From(d)
+                properties
             );
     }
 
-    private static PipeWireClient ParseClient(NativeDict dict, uint id)
-    {
-        fixed (spa_dict* d = &dict.Dict)
-            return PipeWireGlobalParser.ParseClient(
-                id,
-                PipeWirePermissions.None,
-                3,
-                PipeWireProperties.From(d)
-            );
-    }
+    private static PipeWireMetadata Store(uint id, string name) =>
+        new(id, PipeWirePermissions.None, 3, Announced.Properties(("metadata.name", name)));
 }

@@ -10,37 +10,13 @@ namespace PipeWire.NET.Graph;
 /// it streams, which is how xruns and driver timing are measured.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed record PipeWireProfiler : IPipeWireObject
+public sealed record PipeWireProfiler : PipeWireObject
 {
     internal PipeWireProfiler(
-        uint Id,
-        PipeWirePermissions Permissions,
-        uint InterfaceVersion,
-        PipeWireProperties? Properties = null
+        uint id,
+        PipeWirePermissions permissions,
+        uint interfaceVersion,
+        PipeWireProperties properties
     )
-    {
-        this.Properties = Properties ?? PipeWireProperties.Empty;
-        this.ObjectSerial = this.Properties.Serial;
-        this.Id = Id;
-        this.Permissions = Permissions;
-        this.InterfaceVersion = InterfaceVersion;
-    }
-
-    /// <inheritdoc/>
-    public uint Id { get; }
-
-    /// <inheritdoc/>
-    public PipeWireObjectKind Kind => PipeWireObjectKind.Profiler;
-
-    /// <inheritdoc/>
-    public PipeWirePermissions Permissions { get; }
-
-    /// <inheritdoc/>
-    public uint InterfaceVersion { get; }
-
-    /// <inheritdoc/>
-    public PipeWireProperties Properties { get; }
-
-    /// <inheritdoc/>
-    public ulong? ObjectSerial { get; }
+        : base(id, permissions, interfaceVersion, properties) { }
 }

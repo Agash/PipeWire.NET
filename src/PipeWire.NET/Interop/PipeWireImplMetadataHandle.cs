@@ -1,103 +1,36 @@
-using System.Runtime.InteropServices;
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Runtime.Versioning;
 
 namespace PipeWire.NET.Interop;
 
-/// <summary>
-/// Owns a <c>pw_impl_metadata</c>: a metadata store this client serves.
-/// </summary>
-/// <remarks>
-/// Unlike a proxy, this is a local object rather than a handle to something the daemon owns, so it
-/// needs no core reference. It still needs the loop, because destroying it unregisters a global and
-/// touches loop-owned state.
-/// </remarks>
+/// <summary>Owns a <c>pw_impl_metadata</c>, a metadata store of this process, and the interface behind it.</summary>
 [SupportedOSPlatform("linux")]
-internal sealed unsafe class PipeWireImplMetadataHandle : SafeHandle
+internal sealed class PipeWireImplMetadataHandle : PipeWireObjectHandle
 {
-    private readonly PipeWireLoopHandle _loop;
-    private bool _loopReferenced;
+    // SAFETY: the handle keeps the native object, and its memory for listeners, until it is destroyed under the
+    // loop's lock.
+    private readonly NativeInterface _served;
 
-    internal PipeWireImplMetadataHandle(pw_impl_metadata* metadata, PipeWireLoopHandle loop)
-        : base((IntPtr)metadata, ownsHandle: true)
+    /// <param name="metadata">The store. It stays the caller's when this throws, as the interface does.</param>
+    /// <param name="loop">The loop it lives on.</param>
+    /// <param name="served">What implements it.</param>
+    /// <safety>The object exists, and nothing else destroys it.</safety>
+    internal unsafe PipeWireImplMetadataHandle(
+        pw_impl_metadata* metadata,
+        PipeWireLoopHandle loop,
+        NativeInterface served
+    )
+        : base((nint)metadata, loop, parent: null) => _served = served;
+
+    /// <inheritdoc/>
+    private protected override void Destroy()
     {
-        ArgumentNullException.ThrowIfNull(loop);
-
-        _loop = loop;
-        loop.DangerousAddRef(ref _loopReferenced);
+        unsafe
+        {
+            Native.pw_impl_metadata_destroy((pw_impl_metadata*)handle);
+        }
     }
 
     /// <inheritdoc/>
-    public override bool IsInvalid => handle == IntPtr.Zero;
-
-    internal pw_impl_metadata* Metadata => (pw_impl_metadata*)handle;
-
-    // Set by deterministic disposal before the base runs. The finalizer must never block on the
-    // loop mutex, so only a deterministic release destroys inline; an abandoned handle goes to
-    // the reaper, which owns every reference from there and waits whatever the loop needs.
-    private bool _deterministic;
-    private bool _enqueued;
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-            _deterministic = true;
-        base.Dispose(disposing);
-    }
-
-    /// <inheritdoc/>
-    protected override bool ReleaseHandle()
-    {
-        if (!_deterministic && !_enqueued && NeedsLoop(out nint loop))
-        {
-            _enqueued = true;
-            NativeReaper.Enqueue(this, loop, ReleaseHandle);
-            return true;
-        }
-
-        return ReleaseCore();
-    }
-
-    private bool NeedsLoop(out nint loop)
-    {
-        loop = 0;
-        if (handle == IntPtr.Zero || !_loopReferenced || _loop.IsInvalid)
-            return false;
-        loop = (nint)_loop.Loop;
-        return loop != 0;
-    }
-
-    private bool ReleaseCore()
-    {
-        var metadata = (pw_impl_metadata*)handle;
-        handle = IntPtr.Zero;
-
-        try
-        {
-            // Under the loop lock: destroying unregisters the global, which the loop thread is
-            // otherwise free to be dispatching against.
-            if (metadata is not null && _loopReferenced && !_loop.IsInvalid)
-            {
-                pw_thread_loop* loop = _loop.Loop;
-                Native.pw_thread_loop_lock(loop);
-                try
-                {
-                    Native.pw_impl_metadata_destroy(metadata);
-                }
-                finally
-                {
-                    _loop.Unlock(loop);
-                }
-            }
-        }
-        finally
-        {
-            if (_loopReferenced)
-            {
-                _loop.DangerousRelease();
-                _loopReferenced = false;
-            }
-        }
-
-        return true;
-    }
+    private protected override void Free() => _served.Dispose();
 }

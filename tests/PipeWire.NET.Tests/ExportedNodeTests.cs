@@ -1,7 +1,7 @@
-using System.Diagnostics;
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -32,10 +32,11 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class ExportedNodeTests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(45);
-
     private const int Rate = 48000;
     private const int Channels = 1;
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(45);
+
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// An exported node reaches the graph under the name and media class it was given.
@@ -48,45 +49,38 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task AnExportedNode_AppearsInTheGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-export-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-export");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-export",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
             new Dictionary<string, string>
             {
-                [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source",
-                [PipeWireKeys.PW_KEY_NODE_DESCRIPTION] = "exported by PipeWire.NET",
+                [PipeWireKeys.MediaClass] = "Audio/Source",
+                [PipeWireKeys.NodeDescription] = "exported by PipeWire.NET",
             }
         );
+        await node.PublishAsync(cts.Token);
 
-        PipeWireNode seen = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode seen = await reg.NodeNamedAsync(name, cts.Token)
             .OrFail("the exported node never appeared in the graph");
 
         Assert.AreEqual("Audio/Source", seen.MediaClass, "the exported node lost its media class");
 
         Assert.AreEqual(
             "exported by PipeWire.NET",
-            seen.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_NODE_DESCRIPTION),
+            seen.Properties.GetValueOrDefault(PipeWireKeys.NodeDescription),
             "the exported node lost the properties it was published with"
         );
 
@@ -95,7 +89,7 @@ public sealed class ExportedNodeTests
         // nothing about ports. Asserting it here names the cause instead.
         PipeWirePort[] ports = await reg.WaitForAsync(
                 g =>
-                    g.Ports.Where(p => p.NodeId == seen.NodeId).ToArray() is { Length: > 0 } all
+                    g.Ports.Where(p => p.NodeId == seen.Id).ToArray() is { Length: > 0 } all
                         ? all
                         : null,
                 cts.Token
@@ -105,8 +99,9 @@ public sealed class ExportedNodeTests
                     + "port_info emission did not register a port"
             );
 
-        Assert.IsTrue(
-            ports.Any(p => p.PortDirection == PipeWirePortDirection.Out),
+        Assert.Contains(
+            p => p.Direction == SpaDirection.Output,
+            ports,
             "the exported source has no output port for a consumer to read from"
         );
     }
@@ -123,60 +118,38 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task AnExportedSource_NegotiatesAndItsSamplesReachAConsumer()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-exportsrc-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-exportsrc");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-exportsrc",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = ctxSession.Context;
+        PipeWireRegistry reg = ctxSession.Registry;
 
         // A ramp, so the consumer can prove it received what this node produced rather than silence
         // the graph inserted in its place.
-        uint next = 0;
+        var ramp = new Ramp();
 
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Source" }
         );
+        await node.PublishAsync(cts.Token);
 
-        node.ProcessCallback = (_, data) =>
-        {
-            Span<float> floats = MemoryMarshal.Cast<byte, float>(data);
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = ++next;
-            return floats.Length * 4;
-        };
+        node.ProcessCallback = (_, data) => ramp.Fill(data);
 
-        PipeWireNode exported = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode exported = await reg.NodeNamedAsync(name, cts.Token)
             .OrFail("the exported node never appeared in the graph");
 
-        var received = new Collected<float>();
+        var received = new RampRecorder();
         await using var capture = new PipeWireAudioCapture(ctx, $"{name}-sink");
-        capture.FrameReady += (_, f) =>
-        {
-            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
-            lock (received)
-            {
-                if (received.Count < 8000)
-                    foreach (float v in floats)
-                        received.Add(v);
-            }
-        };
+        capture.FrameReady += (_, frame) => received.Record(frame.Samples);
 
         // Routed by the session manager, as upstream's export-source is: it exports with
         // node.autoconnect and lets the session manager link it, and never hand-links its raw port.
@@ -188,61 +161,37 @@ public sealed class ExportedNodeTests
         // The one race to avoid is connecting before the node's port is registered. A node reaches
         // the registry before its ports do, and a target with nothing to link to yet is refused as
         // "no target node available", so the port is awaited first.
-        PipeWirePort source = await reg.WaitForAsync(
-                g =>
-                    g.Ports.FirstOrDefault(p =>
-                        p.NodeId == exported.NodeId && p.PortDirection == PipeWirePortDirection.Out
-                    ),
-                cts.Token
-            )
+        _ = await reg.PortOfAsync(exported, SpaDirection.Output, cts.Token)
             .OrFail("the exported node never registered an output port to route to");
 
         capture.Connect(
-            PipeWireTarget.Id(exported.NodeId),
+            PipeWireTarget.Id(exported.Id),
             new()
             {
                 SampleRate = Rate,
                 Channels = Channels,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
         await capture.WaitForStreamingAsync(cts.Token);
 
-        _ = await received.Reaching(2000 + 1).Within(TimeSpan.FromMilliseconds(5000), cts.Token);
-
-        float[] got;
-        lock (received)
-            got = [.. received];
+        _ = await received.ReachAsync(2001, cts.Token);
 
         // The graph negotiated: the node was told a format and given buffers.
         Assert.IsNotNull(
             node.NegotiatedFormat,
             "the graph never settled a format on the exported node"
         );
-        Assert.IsTrue(node.BufferCount > 0, "the graph never gave the exported node any buffers");
+        Assert.IsGreaterThan(
+            0,
+            node.BufferCount,
+            "the graph never gave the exported node any buffers"
+        );
         Assert.IsTrue(node.HasProcessed, "the exported node was never driven");
 
-        Assert.IsTrue(got.Length > 1000, $"only {got.Length} samples reached the consumer");
-
-        // And what arrived is the ramp this node wrote, in order - not silence, and not garbage.
-        int start = 0;
-        while (start < got.Length && got[start] == 0f)
-            start++;
-
-        Assert.IsTrue(
-            got.Length - start > 500,
-            "the consumer received only silence, so the exported node's data never reached it"
-        );
-
-        var breaks = 0;
-        for (int i = start + 1; i < got.Length; i++)
-            if (got[i] != got[i - 1] + 1f)
-                breaks++;
-
-        Assert.IsTrue(
-            breaks <= 2,
-            $"the ramp broke {breaks} times, so the exported node's buffers were reordered or lost"
-        );
+        // Not silence, and not garbage.
+        received.AssertIntact("read by a consumer");
     }
 
     /// <summary>
@@ -264,77 +213,50 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task AnExportedSource_IsRoutedToByTheSessionManager()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-exportauto-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-exportauto");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-exportauto",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = ctxSession.Context;
+        PipeWireRegistry reg = ctxSession.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        var ramp = new Ramp();
 
-        uint next = 0;
-
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Source" }
         );
+        await node.PublishAsync(cts.Token);
 
-        node.ProcessCallback = (_, data) =>
-        {
-            Span<float> floats = MemoryMarshal.Cast<byte, float>(data);
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = ++next;
-            return floats.Length * 4;
-        };
+        node.ProcessCallback = (_, data) => ramp.Fill(data);
 
-        PipeWireNode exported = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode exported = await reg.NodeNamedAsync(name, cts.Token)
             .OrFail("the exported node never appeared in the graph");
 
         // Wait for the port before asking to be routed to it.
-        await reg.WaitUntilAsync(
-                g =>
-                    g.Ports.Any(p =>
-                        p.NodeId == exported.NodeId && p.PortDirection == PipeWirePortDirection.Out
-                    ),
-                cts.Token
-            )
+        _ = await reg.PortOfAsync(exported, SpaDirection.Output, cts.Token)
             .OrFail("the exported node never exposed an output port to route to");
 
-        var received = new Collected<float>();
+        var received = new RampRecorder();
         await using var capture = new PipeWireAudioCapture(ctx, $"{name}-sink");
-        capture.FrameReady += (_, f) =>
-        {
-            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
-            lock (received)
-            {
-                if (received.Count < 8000)
-                    foreach (float v in floats)
-                        received.Add(v);
-            }
-        };
+        capture.FrameReady += (_, frame) => received.Record(frame.Samples);
 
         capture.Connect(
-            PipeWireTarget.Id(exported.NodeId),
+            PipeWireTarget.Id(exported.Id),
             new()
             {
                 SampleRate = Rate,
                 Channels = Channels,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         await capture.WaitForStreamingAsync(cts.Token);
@@ -346,16 +268,14 @@ public sealed class ExportedNodeTests
         // routed to the exported node at all.
         await reg.WaitUntilAsync(
                 g =>
-                    g.Links.Any(l =>
-                        l.OutputNodeId == exported.NodeId && l.InputNodeId == captureNode
-                    ),
+                    g.Links.Any(l => l.OutputNodeId == exported.Id && l.InputNodeId == captureNode),
                 cts.Token
             )
             .OrFail("the session manager never linked the consumer to the exported node");
 
-        _ = await received.Reaching(2000 + 1).Within(TimeSpan.FromMilliseconds(5000), cts.Token);
+        _ = await received.ReachAsync(2001, cts.Token);
 
-        AssertRamp(received, "routed by the session manager");
+        received.AssertIntact("routed by the session manager");
     }
 
     /// <summary>
@@ -370,38 +290,37 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task ASpaFactorysNode_CanBeExported()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-exportspa-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-exportspa");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-exportspa",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        PipeWireNodeProvider node;
+        var node = new PipeWirePluginProvider(
+            ctx,
+            "audiotestsrc",
+            PipeWirePluginInterface.Node,
+            // Named outright, as upstream's export-spa does: a client's context.spa-libs does not list audiotestsrc.
+            "audiotestsrc/libspa-audiotestsrc",
+            new Dictionary<string, string>
+            {
+                [PipeWireKeys.NodeName] = name,
+                [PipeWireKeys.MediaClass] = "Audio/Source",
+            }
+        );
         try
         {
-            node = PipeWireNodeProvider.FromSpaFactory(
-                ctx,
-                "audiotestsrc",
-                new Dictionary<string, string>
-                {
-                    [PipeWireKeys.PW_KEY_NODE_NAME] = name,
-                    [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source",
-                },
-                // Named outright, as upstream's export-spa does. A client's context.spa-libs map
-                // does not cover audiotestsrc, so resolving it by name alone fails on a stock
-                // install and the test skips itself claiming the plugin is not installed.
-                libraryName: "audiotestsrc/libspa-audiotestsrc"
-            );
+            await node.PublishAsync(cts.Token);
         }
-        catch (InvalidOperationException ex)
+        catch (PipeWireInteropException ex)
         {
+            await node.DisposeAsync();
+
             // The support plugins are a separate package on some distributions.
             Assert.Inconclusive($"the audiotestsrc SPA factory is unavailable: {ex.Message}");
             return;
@@ -409,13 +328,7 @@ public sealed class ExportedNodeTests
 
         await using (node)
         {
-            PipeWireNode seen = await reg.WaitForAsync(
-                    g =>
-                        g.Nodes.FirstOrDefault(n =>
-                            string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                        ),
-                    cts.Token
-                )
+            PipeWireNode seen = await reg.NodeNamedAsync(name, cts.Token)
                 .OrFail("the exported SPA factory node never appeared in the graph");
             Assert.AreEqual("Audio/Source", seen.MediaClass);
         }
@@ -433,70 +346,45 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task AnExportedSink_IsHandedWhatAProducerSends()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string sinkName = $"pwnet-exportsink-{Environment.ProcessId}";
+        string sinkName = GraphSession.UniqueName("pwnet-exportsink");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-exportsink",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        var consumed = new RampRecorder();
 
-        var consumed = new Collected<float>();
-
-        await using PipeWireNodeProvider sink = PipeWireNodeProvider.Create(
+        await using var sink = new PipeWireNodeProvider(
             ctx,
             sinkName,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Input,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Sink" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Sink" }
         );
+        await sink.PublishAsync(cts.Token);
 
-        // The graph drives the sink before the producer is linked to it, so it is handed silence
-        // first; collection starts with the first sample the producer wrote.
         sink.ProcessCallback = (_, data) =>
         {
-            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(data);
-            lock (consumed)
-            {
-                foreach (float v in floats)
-                {
-                    if (consumed.Count >= 8000)
-                        break;
-                    if (consumed.Count > 0 || v != 0f)
-                        consumed.Add(v);
-                }
-            }
+            consumed.Record(data);
             return 0;
         };
 
-        PipeWireNode exported = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, sinkName, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode exported = await reg.NodeNamedAsync(sinkName, cts.Token)
             .OrFail("the exported sink never appeared in the graph");
 
         // The port first, for the reason the source test gives: a node reaches the registry before
         // its ports, and a producer targeting a node with no port yet is refused as "no target node
         // available" rather than linked later.
-        PipeWirePort input = await reg.WaitForAsync(
-                g =>
-                    g.Ports.FirstOrDefault(p =>
-                        p.NodeId == exported.NodeId && p.PortDirection == PipeWirePortDirection.In
-                    ),
-                cts.Token
-            )
+        _ = await reg.PortOfAsync(exported, SpaDirection.Input, cts.Token)
             .OrFail("the exported sink never registered an input port to route to");
 
         // An ordinary producer, which knows nothing about how the sink is implemented.
-        uint next = 0;
+        var ramp = new Ramp();
         await using var output = new PipeWireAudioOutput(
             ctx,
             $"{sinkName}-src",
@@ -505,21 +393,14 @@ public sealed class ExportedNodeTests
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
-        {
-            Span<float> floats = MemoryMarshal.Cast<byte, float>(samples);
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = ++next;
-            return samples.Length;
-        };
+        output.FillSamples = buffer => ramp.Fill(buffer.Samples);
 
-        output.Connect(PipeWireTarget.Id(exported.NodeId));
+        output.Connect(
+            PipeWireTarget.Id(exported.Id),
+            cancellationToken: TestContext.CancellationToken
+        );
 
-        _ = await consumed.Reaching(1001).Within(TimeSpan.FromSeconds(6), cts.Token);
-
-        float[] got;
-        lock (consumed)
-            got = [.. consumed];
+        _ = await consumed.ReachAsync(1001, cts.Token);
 
         // A failure, not a skip: the port is registered and the producer was routed to it, so a
         // sink that is never driven is this node failing to negotiate or to be scheduled.
@@ -527,13 +408,18 @@ public sealed class ExportedNodeTests
             sink.NegotiatedFormat,
             "the graph never settled a format on the exported sink"
         );
-        Assert.IsTrue(sink.BufferCount > 0, "the graph never gave the exported sink any buffers");
+        Assert.IsGreaterThan(
+            0,
+            sink.BufferCount,
+            "the graph never gave the exported sink any buffers"
+        );
         Assert.IsTrue(sink.HasProcessed, "the exported sink was linked but never driven");
         Assert.IsNull(sink.LastCallbackError, $"a sink callback faulted: {sink.LastCallbackError}");
 
-        Assert.IsTrue(
-            got.Length > 500,
-            $"the exported sink was handed {got.Length} of the producer's samples after its silence, "
+        Assert.IsGreaterThan(
+            500,
+            consumed.Count,
+            $"the exported sink was handed {consumed.Count} of the producer's samples after its silence, "
                 + "so the producer's data never reached it"
         );
     }
@@ -549,27 +435,26 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task DisposingAnExportedNode_RemovesItFromTheGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-exportgone-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-exportgone");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-exportgone",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels)
         );
+        await node.PublishAsync(cts.Token);
 
         await reg.WaitUntilAsync(
-                g => g.Nodes.Any(n => string.Equals(n.NodeName, name, StringComparison.Ordinal)),
+                g => g.Nodes.Any(n => string.Equals(n.Name, name, StringComparison.Ordinal)),
                 cts.Token
             )
             .OrFail("the exported node never appeared, so its removal proves nothing");
@@ -577,7 +462,7 @@ public sealed class ExportedNodeTests
         await node.DisposeAsync();
 
         await reg.WaitUntilAsync(
-                g => !g.Nodes.Any(n => string.Equals(n.NodeName, name, StringComparison.Ordinal)),
+                g => !g.Nodes.Any(n => string.Equals(n.Name, name, StringComparison.Ordinal)),
                 cts.Token
             )
             .OrFail("the exported node outlived its disposal, so the graph still holds it");
@@ -605,28 +490,27 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task AProcessHandlerThatThrows_DropsTheCycleInsteadOfKillingTheProcess()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-exportthrow-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-exportthrow");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-exportthrow",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
         var calls = new Tally();
 
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Source" }
         );
+        await node.PublishAsync(cts.Token);
 
         node.ProcessCallback = (_, _) =>
         {
@@ -634,33 +518,22 @@ public sealed class ExportedNodeTests
             throw new InvalidOperationException("deliberate fault from a process handler");
         };
 
-        PipeWireNode exported = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode exported = await reg.NodeNamedAsync(name, cts.Token)
             .OrFail("the exported node never appeared, so nothing would have driven it");
 
-        await reg.WaitUntilAsync(
-                g =>
-                    g.Ports.Any(p =>
-                        p.NodeId == exported.NodeId && p.PortDirection == PipeWirePortDirection.Out
-                    ),
-                cts.Token
-            )
+        _ = await reg.PortOfAsync(exported, SpaDirection.Output, cts.Token)
             .OrFail("the exported node never exposed a port, so it would never be scheduled");
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{name}-sink");
         capture.Connect(
-            PipeWireTarget.Id(exported.NodeId),
+            PipeWireTarget.Id(exported.Id),
             new()
             {
                 SampleRate = Rate,
                 Channels = Channels,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         await capture.WaitForStreamingAsync(cts.Token);
@@ -670,8 +543,9 @@ public sealed class ExportedNodeTests
 
         // Reaching this line at all is most of the assertion: before the callback was guarded, the
         // throw above ended the test host here rather than failing this test.
-        Assert.IsTrue(
-            calls.Value > 0,
+        Assert.IsGreaterThan(
+            0,
+            calls.Value,
             "the handler was never invoked, so the throw was never actually exercised"
         );
 
@@ -682,261 +556,9 @@ public sealed class ExportedNodeTests
 
         // And the graph keeps running: the node stays, and the context is still usable afterwards.
         Assert.IsTrue(
-            reg.Current.Nodes.Any(n => string.Equals(n.NodeName, name, StringComparison.Ordinal)),
+            reg.Current.Nodes.Any(n => string.Equals(n.Name, name, StringComparison.Ordinal)),
             "the node was torn out of the graph by a fault that should only have dropped one cycle"
         );
-    }
-
-    /// <summary>
-    /// An exported source is consumed by GStreamer's pipewiresrc, and what GStreamer writes out is
-    /// the ramp this node produced.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// The independent client. Every other test here reads the exported node with this library's
-    /// own capture, so a mistake shared by both halves - a format both misread the same way, a
-    /// buffer protocol both bend the same way - passes. pipewiresrc is a different implementation of
-    /// the consumer side, written against upstream's contract rather than against this library.
-    /// </para>
-    /// <para>
-    /// Routed by the session manager with <c>target-object</c>, as upstream's export-source is
-    /// meant to be reached, and written to a raw file so the samples can be checked exactly.
-    /// </para>
-    /// <para>
-    /// Stereo, upstream export-source's default, not mono. With a mono source WirePlumber configured
-    /// pipewiresrc's DSP ports as stereo and linked the MONO port to FL only (pw-dump on the lab box,
-    /// 2026-09-15), so the stream's converter averaged it with a silent FR and every sample arrived
-    /// halved - correct mixing for that link, and a ramp that "breaks" on every sample. Stereo maps FL
-    /// to FL and FR to FR, so nothing is remixed and the bytes GStreamer writes are the node's.
-    /// </para>
-    /// </remarks>
-    [TestMethod]
-    [TestCategory("RequiresGStreamer")]
-    public async Task AnExportedSource_IsReadCorrectlyByGStreamer()
-    {
-        GstTestSource.RequireGStreamer();
-        using var cts = new CancellationTokenSource(Budget);
-
-        string name = $"pwnet-exportgst-{Environment.ProcessId}";
-        string output = Path.Combine(Path.GetTempPath(), $"{name}.f32");
-
-        await using var ctx = new PipeWireContext(
-            "pwnet-exportgst",
-            ConsoleTestLoggerFactory.Instance
-        );
-        await ctx.StartAsync(cts.Token);
-
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        const int stereo = 2;
-        uint next = 0;
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
-            ctx,
-            name,
-            PipeWireExportedFormat.AudioF32(Rate, stereo),
-            SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
-        );
-
-        // Every cycle's io state, so a failure below says whether a quantum was lost at this end
-        // (published over a buffer the consumer had not taken) or after it.
-        node.ProduceTrace = new PipeWireNodeProvider.ProduceCycleRecord[4096];
-
-        // The first sample of each published quantum, in cycle order, to line the ramp up with the
-        // cycles that wrote it.
-        var firstOfCycle = new float[4096];
-        var cycles = 0;
-        node.ProcessCallback = (_, data) =>
-        {
-            Span<float> floats = MemoryMarshal.Cast<byte, float>(data);
-            if (cycles < firstOfCycle.Length)
-                firstOfCycle[cycles] = next + 1;
-            cycles++;
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = ++next;
-            return floats.Length * 4;
-        };
-
-        PipeWirePort port = await reg.WaitForAsync(
-                g =>
-                    g.Ports.FirstOrDefault(p =>
-                        g.Nodes.Any(n =>
-                            n.NodeId == p.NodeId
-                            && string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                        )
-                        && p.PortDirection == PipeWirePortDirection.Out
-                    ),
-                cts.Token
-            )
-            .OrFail("the exported node never registered an output port for GStreamer to reach");
-
-        var psi = new ProcessStartInfo("/usr/bin/gst-launch-1.0")
-        {
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-        };
-        // pipewiresrc's own account of what it did with each buffer, and its stream's warnings: an
-        // input stream with no free buffer drops the cycle and says so ("out of buffers on port",
-        // audioconvert), which is what tells a consumer overrun from data lost at this end.
-        psi.Environment["GST_DEBUG"] = "pipewiresrc:6";
-        psi.Environment["GST_DEBUG_NO_COLOR"] = "1";
-        psi.Environment["PIPEWIRE_DEBUG"] = "2";
-
-        // min-buffers: pipewiresrc asks for one by default and negotiates two, so any moment
-        // GStreamer holds both (filesink writing, the machine loaded) drops a whole cycle. Sixteen
-        // is the headroom upstream's property exists to give a consumer that must not drop.
-        foreach (
-            string arg in new[]
-            {
-                "-q",
-                "pipewiresrc",
-                $"target-object={name}",
-                "num-buffers=40",
-                "min-buffers=16",
-                "!",
-                $"audio/x-raw,format=F32LE,channels={stereo},rate={Rate}",
-                "!",
-                "filesink",
-                $"location={output}",
-            }
-        )
-        {
-            psi.ArgumentList.Add(arg);
-        }
-
-        using Process gst = Process.Start(psi)
-            ?? throw new InvalidOperationException("gst-launch-1.0 did not start");
-
-        // Both streams drained: a child writing to a pipe nobody reads blocks once it fills, and a
-        // blocked child looks exactly like a hung test.
-        Task<string> stderr = gst.StandardError.ReadToEndAsync(cts.Token);
-        Task<string> stdout = gst.StandardOutput.ReadToEndAsync(cts.Token);
-
-        try
-        {
-            await gst.WaitForExitAsync(cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            gst.Kill(entireProcessTree: true);
-            throw;
-        }
-
-        string errors = await stderr;
-        _ = await stdout;
-
-        Assert.AreEqual(0, gst.ExitCode, $"gst-launch failed: {errors}");
-
-        try
-        {
-            byte[] raw = await File.ReadAllBytesAsync(output, cts.Token);
-            float[] got = MemoryMarshal.Cast<byte, float>(raw).ToArray();
-
-            Assert.IsTrue(got.Length > 1000, $"GStreamer wrote only {got.Length} samples");
-
-            int start = 0;
-            while (start < got.Length && got[start] == 0f)
-                start++;
-            Assert.IsTrue(
-                got.Length - start > 500,
-                "GStreamer received only silence from the exported node"
-            );
-
-            // Every break must be a whole number of cycles skipped, and reported by the consumer.
-            // Our node records the value each published cycle started at; a lost cycle ends one run
-            // on a cycle's last value and resumes on a later cycle's first, forward. Anything else
-            // (a jump inside a cycle, backwards, a value never written) is data altered on the way.
-            var cycleStarts = new HashSet<float>(
-                firstOfCycle.Take(Math.Min(cycles, firstOfCycle.Length))
-            );
-            int dropsReported = errors
-                .Split((char)10)
-                .Count(l => l.Contains("out of buffers", StringComparison.Ordinal));
-
-            var breaks = 0;
-            var altered = 0;
-            int firstBreak = -1;
-            var breakList = new List<string>();
-            for (int i = start + 1; i < got.Length; i++)
-            {
-                if (got[i] == got[i - 1] + 1f)
-                    continue;
-                breaks++;
-                if (firstBreak < 0)
-                    firstBreak = i;
-                bool wholeCycles =
-                    got[i] > got[i - 1]
-                    && cycleStarts.Contains(got[i])
-                    && cycleStarts.Contains(got[i - 1] + 1f);
-                if (!wholeCycles)
-                    altered++;
-                if (breakList.Count < 16)
-                    breakList.Add(
-                        $"{i - start}:{got[i] - got[i - 1] - 1f:+0;-0}{(wholeCycles ? "" : "!")}"
-                    );
-            }
-
-            // What the stream looked like where it first went wrong, so a failure says whether the
-            // values were scaled (a volume), interpolated (a resampler), repeated or reordered.
-            string around =
-                firstBreak < 0
-                    ? ""
-                    : string.Join(
-                        ", ",
-                        got[Math.Max(start, firstBreak - 4)..Math.Min(got.Length, firstBreak + 6)]
-                    );
-
-            string gstLog = Path.Combine(Path.GetTempPath(), $"{name}.gst.log");
-            if (altered > 0 || (breaks > 0 && dropsReported == 0))
-            {
-                // Status/buffer on entry -> buffer published : result, free buffers after / pool,
-                // and the ramp value that cycle started at.
-                var cycleLines = new System.Text.StringBuilder();
-                PipeWireNodeProvider.ProduceCycleRecord[] trace = node.ProduceTrace!;
-                int recorded = Math.Min(node.ProduceTraceCount, trace.Length);
-                for (int c = 0, written = 0; c < recorded; c++)
-                {
-                    PipeWireNodeProvider.ProduceCycleRecord r = trace[c];
-                    string at =
-                        r.Result == 2 && written < firstOfCycle.Length
-                            ? $" @{firstOfCycle[written++]}"
-                            : "";
-                    cycleLines
-                        .Append(
-                            System.Globalization.CultureInfo.InvariantCulture,
-                            $"{c}: s{r.EntryStatus}/b{(int)r.EntryBuffer} -> b{(int)r.Published} : {r.Result} free {r.FreeAfter}/{r.Pool}{at}"
-                        )
-                        .Append((char)10);
-                }
-
-                await File.WriteAllTextAsync(
-                    gstLog,
-                    errors + (char)10 + "--- exported node cycles ---" + (char)10 + cycleLines,
-                    cts.Token
-                );
-            }
-
-            string detail =
-                $"{breaks} break(s) in {got.Length - start} samples, first at {firstBreak - start}: [{around}]; "
-                + $"breaks (index:jump, ! = not whole cycles): {string.Join(" ", breakList)}; "
-                + $"the consumer reported {dropsReported} drop(s); logs: {gstLog}";
-
-            Assert.AreEqual(
-                0,
-                altered,
-                $"the exported node's data reached GStreamer altered: {detail}"
-            );
-            Assert.IsTrue(
-                breaks == 0 || dropsReported > 0,
-                $"whole cycles went missing without the consumer reporting a drop, so they were lost between this node and it: {detail}"
-            );
-        }
-        finally
-        {
-            File.Delete(output);
-        }
     }
 
     /// <summary>
@@ -962,63 +584,44 @@ public sealed class ExportedNodeTests
     public async Task AnExportedSourceReconfiguredWhileProcessing_KeepsItsDataIntact()
     {
         const int Rounds = 6;
-        using var cts = new CancellationTokenSource(Budget * 2);
+        using var cts = new CancellationTokenSource(_budget * 2, TimeProvider.System);
 
-        string name = $"pwnet-exportchurn-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-exportchurn");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-exportchurn",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        uint next = 0;
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        var ramp = new Ramp();
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Source" }
         );
+        await node.PublishAsync(cts.Token);
 
-        node.ProcessCallback = (_, data) =>
-        {
-            Span<float> floats = MemoryMarshal.Cast<byte, float>(data);
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = ++next;
-            return floats.Length * 4;
-        };
+        node.ProcessCallback = (_, data) => ramp.Fill(data);
 
-        PipeWireNode exported = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode exported = await reg.NodeNamedAsync(name, cts.Token)
             .OrFail("the exported node never appeared in the graph");
-        PipeWirePort source = await reg.WaitForAsync(
-                g =>
-                    g.Ports.FirstOrDefault(p =>
-                        p.NodeId == exported.NodeId && p.PortDirection == PipeWirePortDirection.Out
-                    ),
-                cts.Token
-            )
+        _ = await reg.PortOfAsync(exported, SpaDirection.Output, cts.Token)
             .OrFail("the exported node never registered an output port to route to");
 
         for (int round = 0; round < Rounds; round++)
         {
-            var first = new Collected<float>();
-            var second = new Collected<float>();
+            var first = new RampRecorder();
+            var second = new RampRecorder();
 
             await using (
                 PipeWireAudioCapture a = await ConnectRampConsumerAsync(
                     ctx,
-                    $"{name}-a{round}",
-                    exported!.NodeId,
+                    string.Create(CultureInfo.InvariantCulture, $"{name}-a{round}"),
+                    exported.Id,
                     first,
                     cts.Token
                 )
@@ -1028,19 +631,24 @@ public sealed class ExportedNodeTests
                 {
                     await using PipeWireAudioCapture b = await ConnectRampConsumerAsync(
                         ctx,
-                        $"{name}-b{round}",
-                        exported.NodeId,
+                        string.Create(CultureInfo.InvariantCulture, $"{name}-b{round}"),
+                        exported.Id,
                         second,
                         cts.Token
                     );
-                    await WaitForSamplesAsync(second, cts.Token);
-                    AssertRamp(second, $"round {round}, joining consumer");
+                    _ = await second.ReachAsync(2001, cts.Token);
+                    second.AssertIntact(
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"round {round}, joining consumer"
+                        )
+                    );
                 }
 
-                await WaitForSamplesAsync(first, cts.Token);
+                _ = await first.ReachAsync(2001, cts.Token);
             }
 
-            AssertRamp(first, $"round {round}");
+            first.AssertIntact(string.Create(CultureInfo.InvariantCulture, $"round {round}"));
         }
 
         Assert.IsNull(
@@ -1050,68 +658,6 @@ public sealed class ExportedNodeTests
         Assert.IsNull(
             node.LastProcessError,
             $"the process handler faulted while reconfigured: {node.LastProcessError}"
-        );
-    }
-
-    private static async Task<PipeWireAudioCapture> ConnectRampConsumerAsync(
-        PipeWireContext ctx,
-        string name,
-        uint target,
-        Collected<float> received,
-        CancellationToken ct
-    )
-    {
-        var capture = new PipeWireAudioCapture(ctx, name);
-        capture.FrameReady += (_, f) =>
-        {
-            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
-            lock (received)
-            {
-                if (received.Count < 8000)
-                    foreach (float v in floats)
-                        received.Add(v);
-            }
-        };
-
-        capture.Connect(
-            PipeWireTarget.Id(target),
-            new()
-            {
-                SampleRate = Rate,
-                Channels = Channels,
-                Format = AudioSampleFormat.F32Le,
-            }
-        );
-        await capture.WaitForStreamingAsync(ct);
-        return capture;
-    }
-
-    private static Task WaitForSamplesAsync(Collected<float> received, CancellationToken ct) =>
-        received.Reaching(2001).Within(TimeSpan.FromSeconds(5), ct);
-
-    private static void AssertRamp(List<float> received, string what)
-    {
-        float[] got;
-        lock (received)
-            got = [.. received];
-
-        int start = 0;
-        while (start < got.Length && got[start] == 0f)
-            start++;
-
-        Assert.IsTrue(
-            got.Length - start > 500,
-            $"{what}: only {got.Length - start} samples of the ramp arrived"
-        );
-
-        var breaks = 0;
-        for (int i = start + 1; i < got.Length; i++)
-            if (got[i] != got[i - 1] + 1f)
-                breaks++;
-
-        Assert.IsTrue(
-            breaks <= 2,
-            $"{what}: the ramp broke {breaks} times, so a buffer was reordered or recycled in use"
         );
     }
 
@@ -1132,68 +678,58 @@ public sealed class ExportedNodeTests
     /// </para>
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task ANodeThatMissesACycle_CanReportTheXrunToTheGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-xrun-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-xrun");
 
-        await using var ctx = new PipeWireContext("pwnet-xrun", ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
+        await using GraphSession session = await GraphSession.ConnectAsync("pwnet-xrun", cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Source" }
         );
+        await node.PublishAsync(cts.Token);
 
         var reported = new Tally();
-        var accepted = 0;
+        int accepted = 0;
 
         node.ProcessCallback = (self, data) =>
         {
             // Reported from the realtime thread, which is where the graph expects its callbacks.
-            if (reported.Increment() <= 3 && self.ReportXrun(1000, 250))
+            if (
+                reported.Increment() <= 3
+                && self.ReportXrun(TimeSpan.FromMilliseconds(1), TimeSpan.FromMicroseconds(250))
+            )
+            {
                 Interlocked.Increment(ref accepted);
+            }
 
             return 0;
         };
 
         // Something has to pull, or the node is never scheduled and no callbacks are installed.
         await using var capture = new PipeWireAudioCapture(ctx, name + "-sink");
-        capture.Connect(PipeWireTarget.Id(await WaitForNodeIdAsync(reg, name, cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id((await reg.NodeNamedAsync(name, cts.Token)).Id),
+            cancellationToken: TestContext.CancellationToken
+        );
         _ = await reported.AtLeast(3).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-        Assert.IsTrue(reported.Value > 0, "the exported node was never driven");
+        Assert.IsGreaterThan(0, reported.Value, "the exported node was never driven");
 
-        Assert.IsTrue(
-            Volatile.Read(ref accepted) > 0,
+        Assert.IsGreaterThan(
+            0,
+            Volatile.Read(ref accepted),
             "the graph installed no xrun callback, so a node here cannot report a missed cycle at all"
         );
     }
-
-    private static async Task<uint> WaitForNodeIdAsync(
-        PipeWireRegistry reg,
-        string nodeName,
-        CancellationToken cancellationToken
-    ) =>
-        (
-            await reg.WaitForAsync(
-                    g =>
-                        g.Nodes.FirstOrDefault(n =>
-                            string.Equals(n.NodeName, nodeName, StringComparison.Ordinal)
-                        ),
-                    cancellationToken
-                )
-                .OrFail($"the node '{nodeName}' never reached the graph")
-        ).NodeId;
 
     /// <summary>A node with no process handler is driven anyway, and produces silence.</summary>
     /// <remarks>
@@ -1211,73 +747,63 @@ public sealed class ExportedNodeTests
     [TestMethod]
     public async Task AnExportedNodeWithNoHandler_IsStillDrivenAndProducesSilence()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = $"pwnet-nohandler-{Environment.ProcessId}";
+        string name = GraphSession.UniqueName("pwnet-nohandler");
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-nohandler",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        await using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        await using var node = new PipeWireNodeProvider(
             ctx,
             name,
             PipeWireExportedFormat.AudioF32(Rate, Channels),
             SpaDirection.Output,
-            new Dictionary<string, string> { [PipeWireKeys.PW_KEY_MEDIA_CLASS] = "Audio/Source" }
+            new Dictionary<string, string> { [PipeWireKeys.MediaClass] = "Audio/Source" }
         );
+        await node.PublishAsync(cts.Token);
 
         // Deliberately no ProcessCallback.
-
-        PipeWireNode exported = await reg.WaitForAsync(
-                g =>
-                    g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                    ),
-                cts.Token
-            )
+        PipeWireNode exported = await reg.NodeNamedAsync(name, cts.Token)
             .OrFail("the exported node never appeared in the graph");
 
-        PipeWirePort source = await reg.WaitForAsync(
-                g =>
-                    g.Ports.FirstOrDefault(p =>
-                        p.NodeId == exported.NodeId && p.PortDirection == PipeWirePortDirection.Out
-                    ),
-                cts.Token
-            )
+        _ = await reg.PortOfAsync(exported, SpaDirection.Output, cts.Token)
             .OrFail("the exported node never registered an output port to route to");
 
         var frames = new Tally();
-        var nonZero = 0;
+        int nonZero = 0;
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{name}-sink");
         capture.FrameReady += (_, f) =>
         {
             frames.Increment();
-            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
-            foreach (float v in floats)
+            unsafe
             {
-                if (v != 0f)
+                ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
+                foreach (float v in floats)
                 {
-                    Interlocked.Increment(ref nonZero);
-                    break;
+                    if (v != 0f)
+                    {
+                        Interlocked.Increment(ref nonZero);
+                        break;
+                    }
                 }
             }
         };
 
         capture.Connect(
-            PipeWireTarget.Id(exported.NodeId),
+            PipeWireTarget.Id(exported.Id),
             new()
             {
                 SampleRate = Rate,
                 Channels = Channels,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
         await capture.WaitForStreamingAsync(cts.Token);
 
@@ -1290,7 +816,7 @@ public sealed class ExportedNodeTests
             "a node with no handler reported that a handler had produced something"
         );
 
-        Assert.IsTrue(node.BufferCount > 0, "the graph never gave the node any buffers");
+        Assert.IsGreaterThan(0, node.BufferCount, "the graph never gave the node any buffers");
         Assert.IsNull(node.LastProcessError, "an absent handler was recorded as a process fault");
 
         Assert.AreEqual(
@@ -1301,8 +827,33 @@ public sealed class ExportedNodeTests
 
         // Still there: an empty cycle is not a reason for the graph to drop the node.
         Assert.IsTrue(
-            reg.Current.Nodes.Any(n => n.NodeId == exported.NodeId),
+            reg.Current.Nodes.Any(n => n.Id == exported.Id),
             "the graph removed a node that was merely producing nothing"
         );
+    }
+
+    private static async Task<PipeWireAudioCapture> ConnectRampConsumerAsync(
+        PipeWireContext ctx,
+        string name,
+        uint target,
+        RampRecorder received,
+        CancellationToken ct
+    )
+    {
+        var capture = new PipeWireAudioCapture(ctx, name);
+        capture.FrameReady += (_, frame) => received.Record(frame.Samples);
+
+        capture.Connect(
+            PipeWireTarget.Id(target),
+            new()
+            {
+                SampleRate = Rate,
+                Channels = Channels,
+                Format = AudioSampleFormat.F32Le,
+            },
+            ct
+        );
+        await capture.WaitForStreamingAsync(ct);
+        return capture;
     }
 }

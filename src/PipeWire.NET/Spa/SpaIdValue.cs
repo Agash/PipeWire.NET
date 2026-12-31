@@ -10,6 +10,8 @@ namespace PipeWire.NET.Spa;
 /// </remarks>
 public readonly record struct SpaIdValue
 {
+    // SAFETY: only the size of a type is taken, and the conversion follows once it is known to match.
+
     /// <summary>The numeric id as it goes on the wire.</summary>
     public uint Value { get; }
 
@@ -18,10 +20,6 @@ public readonly record struct SpaIdValue
     /// <summary>Wraps an id whose enum this library does not model.</summary>
     /// <param name="value">The numeric id.</param>
     public static SpaIdValue FromRaw(uint value) => new(value);
-
-    /// <summary>The numeric id.</summary>
-    /// <param name="id">The id.</param>
-    public static implicit operator uint(SpaIdValue id) => id.Value;
 
     /// <summary>Reads the id as the enum the property carrying it is documented to use.</summary>
     /// <typeparam name="TEnum">The enum to read it as; it must be four bytes wide, as every SPA enum is.</typeparam>
@@ -35,19 +33,25 @@ public readonly record struct SpaIdValue
     /// error, reported as one here rather than as a NotSupportedException out of the reinterpret
     /// that names neither type.
     /// </remarks>
-    public unsafe TEnum As<TEnum>()
+    public TEnum As<TEnum>()
         where TEnum : unmanaged, Enum
     {
-        if (sizeof(TEnum) != sizeof(uint))
+        unsafe
         {
-            throw new ArgumentException(
-                $"{typeof(TEnum).Name} is {sizeof(TEnum)} bytes; a SPA id enum is four. "
-                    + "This id does not belong to that enum.",
-                nameof(TEnum)
-            );
+            if (sizeof(TEnum) != sizeof(uint))
+            {
+                throw new ArgumentException(
+                    $"{typeof(TEnum).Name} is {sizeof(TEnum)} bytes; a SPA id enum is four. "
+                        + "This id does not belong to that enum.",
+                    nameof(TEnum)
+                );
+            }
         }
 
-        return System.Runtime.CompilerServices.Unsafe.BitCast<uint, TEnum>(Value);
+        unsafe
+        {
+            return System.Runtime.CompilerServices.Unsafe.BitCast<uint, TEnum>(Value);
+        }
     }
 
     /// <summary>An id drawn from <see cref="SpaType"/>.</summary>
@@ -122,9 +126,9 @@ public readonly record struct SpaIdValue
     /// <param name="id">The id.</param>
     public static implicit operator SpaIdValue(SpaParamPortConfigMode id) => new((uint)id);
 
-    /// <summary>An id drawn from <see cref="SpaParamBitorder"/>.</summary>
+    /// <summary>An id drawn from <see cref="SpaParamBitOrder"/>.</summary>
     /// <param name="id">The id.</param>
-    public static implicit operator SpaIdValue(SpaParamBitorder id) => new((uint)id);
+    public static implicit operator SpaIdValue(SpaParamBitOrder id) => new((uint)id);
 
     /// <summary>An id drawn from <see cref="SpaAudioVolumeRampScale"/>.</summary>
     /// <param name="id">The id.</param>
@@ -133,10 +137,6 @@ public readonly record struct SpaIdValue
     /// <summary>An id drawn from <see cref="SpaIoType"/>.</summary>
     /// <param name="id">The id.</param>
     public static implicit operator SpaIdValue(SpaIoType id) => new((uint)id);
-
-    /// <summary>An id drawn from <see cref="SpaMetaVideotransformValue"/>.</summary>
-    /// <param name="id">The id.</param>
-    public static implicit operator SpaIdValue(SpaMetaVideotransformValue id) => new((uint)id);
 
     /// <inheritdoc/>
     public override string ToString() =>

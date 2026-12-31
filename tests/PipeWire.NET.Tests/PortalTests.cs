@@ -11,7 +11,10 @@ namespace PipeWire.NET.Tests;
 [OSCondition(OperatingSystems.Linux)]
 public sealed class PortalTests
 {
+    // ! Set by MSTest before the test runs.
     public TestContext TestContext { get; set; } = null!;
+
+    private CancellationToken Cancel => TestContext.CancellationToken;
 
     [TestMethod]
     public async Task ScreenCast_Start_RunsTheThreeStepsAndReadsTheStreams()
@@ -46,16 +49,13 @@ public sealed class PortalTests
             Cancel
         );
 
-        CollectionAssert.AreEqual(
-            new[]
-            {
+        Assert.AreSequenceEqual(
+            [
                 "org.freedesktop.portal.ScreenCast.CreateSession",
                 "org.freedesktop.portal.ScreenCast.SelectSources",
                 "org.freedesktop.portal.ScreenCast.Start",
-            },
-            portal
-                .Calls.Where(static c => c.Contains("ScreenCast.", StringComparison.Ordinal))
-                .ToArray()
+            ],
+            [.. portal.Calls.Where(static c => c.Contains("ScreenCast.", StringComparison.Ordinal))]
         );
         Dictionary<string, VariantValue> selected = portal.OptionsOf("SelectSources");
         Assert.AreEqual(3u, selected["types"].GetUInt32());
@@ -139,9 +139,7 @@ public sealed class PortalTests
             bus,
             cancellationToken: Cancel
         );
-        using CancellationTokenSource dialog = CancellationTokenSource.CreateLinkedTokenSource(
-            Cancel
-        );
+        using var dialog = CancellationTokenSource.CreateLinkedTokenSource(Cancel);
         Task<ScreenCastSession> starting = screenCast.StartAsync(new(), dialog.Token);
         await WaitForAsync(() =>
             portal.Calls.Contains("org.freedesktop.portal.ScreenCast.SelectSources")
@@ -166,7 +164,7 @@ public sealed class PortalTests
         await using ScreenCastSession session = await screenCast.StartAsync(new(), Cancel);
         Assert.IsFalse(session.Closed.IsCompleted);
         portal.CloseSession();
-        await session.Closed.WaitAsync(TimeSpan.FromSeconds(10), Cancel);
+        await session.Closed.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, Cancel);
     }
 
     [TestMethod]
@@ -208,15 +206,12 @@ public sealed class PortalTests
         CameraPortal camera = await CameraPortal.CreateAsync(bus, cancellationToken: Cancel);
         Assert.IsTrue(camera.IsCameraPresent);
         using SafeHandle remote = await camera.OpenCameraRemoteAsync(Cancel);
-        CollectionAssert.AreEqual(
-            new[]
-            {
+        Assert.AreSequenceEqual(
+            [
                 "org.freedesktop.portal.Camera.AccessCamera",
                 "org.freedesktop.portal.Camera.OpenPipeWireRemote",
-            },
-            portal
-                .Calls.Where(static c => c.Contains("Camera.", StringComparison.Ordinal))
-                .ToArray()
+            ],
+            [.. portal.Calls.Where(static c => c.Contains("Camera.", StringComparison.Ordinal))]
         );
         await AssertCarriesAsync(portal, remote);
     }
@@ -250,8 +245,6 @@ public sealed class PortalTests
         );
     }
 
-    private CancellationToken Cancel => TestContext.CancellationToken;
-
     // The descriptor reads what the stand-in writes into the pipe it handed over.
     private static async Task AssertCarriesAsync(FakePortal portal, SafeHandle remote)
     {
@@ -259,7 +252,7 @@ public sealed class PortalTests
         byte[] sent = [1, 2, 3, 4];
         await portal.RemoteWriter.WriteAsync(sent);
         await portal.RemoteWriter.FlushAsync();
-        using FileStream read = new(
+        await using FileStream read = new(
             new Microsoft.Win32.SafeHandles.SafeFileHandle(
                 remote.DangerousGetHandle(),
                 ownsHandle: false
@@ -268,7 +261,7 @@ public sealed class PortalTests
         );
         byte[] received = new byte[sent.Length];
         await read.ReadExactlyAsync(received);
-        CollectionAssert.AreEqual(sent, received);
+        Assert.AreSequenceEqual(sent, received);
     }
 
     private static async Task<FakePortal> StartPortalAsync(bool claimName = true) =>
@@ -284,13 +277,14 @@ public sealed class PortalTests
 
     private async Task WaitForAsync(Func<bool> condition)
     {
-        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(
-            Cancel
+        using var timer = new CancellationTokenSource(
+            TimeSpan.FromSeconds(10),
+            TimeProvider.System
         );
-        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Cancel, timer.Token);
         while (!condition())
         {
-            await Task.Delay(10, timeout.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(10), TimeProvider.System, timeout.Token);
         }
     }
 }

@@ -1,5 +1,7 @@
+#pragma warning disable CA1308 // The names compared are lower case.
+using System.Globalization;
+using System.Numerics;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -7,22 +9,12 @@ using PipeWire.NET.Spa;
 namespace PipeWire.NET.Tests;
 
 /// <summary>
-/// The upstream examples this library had no way to express, recreated.
+/// Upstream's examples, written with this library: <c>video-src-reneg</c> and <c>video-src-fixate</c>, where the producer
+/// changes the format, and <c>video-dsp-play</c> and <c>video-dsp-src</c>, where video goes through a filter.
 /// </summary>
 /// <remarks>
-/// <para>
-/// Upstream ships these as the canonical use-cases, and three of them were unreachable from here:
-/// <c>video-src-reneg</c> and <c>video-src-fixate</c> because only the consumer could renegotiate,
-/// and <c>video-dsp-play</c> / <c>video-dsp-src</c> because a filter port could only carry mono
-/// audio, MIDI or control. Both were library gaps rather than missing tests, and both are closed by
-/// <see cref="PipeWireVideoOutput.RequestFormat"/> and
-/// <see cref="PipeWireDspFormat.Rgba32FloatVideo"/>.
-/// </para>
-/// <para>
-/// They matter for real reasons. A capture source whose window is resized has to renegotiate or
-/// tear the stream down and lose its consumer; and video through a filter is how a processing node
-/// sits in the graph without being a stream at either end.
-/// </para>
+/// A capture whose window changes size has to negotiate again or lose its consumer, and video through a filter is how a
+/// processing node sits in the graph without being a stream at either end.
 /// </remarks>
 [TestClass]
 [OSCondition(OperatingSystems.Linux)]
@@ -31,10 +23,11 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class UpstreamExampleTests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(45);
-
     private const int Width = 320;
     private const int Height = 240;
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(45);
+
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// <c>video-src-reneg</c>: a producer offers a new size mid-stream and the stream survives it.
@@ -47,7 +40,7 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task AProducerOfferingANewFormat_KeepsItsConsumer()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-srcreneg",
@@ -55,7 +48,7 @@ public sealed class UpstreamExampleTests
         );
         await ctx.StartAsync(cts.Token);
 
-        var filled = 0;
+        int filled = 0;
 
         await using var output = new PipeWireVideoOutput(
             ctx,
@@ -66,24 +59,31 @@ public sealed class UpstreamExampleTests
             30
         );
 
-        output.FillFrame += (_, pixels, _, _, _, _) =>
+        output.FillFrame = buffer =>
         {
             Interlocked.Increment(ref filled);
-            pixels.Clear();
+            buffer.Pixels.Clear();
             return true;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
         uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
         var received = new Tally();
         await using var capture = new PipeWireVideoCapture(ctx, "pwnet-srcreneg-sink");
         capture.FrameReady += (_, _) => received.Increment();
-        capture.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [PixelFormat.Bgra] });
+        capture.Connect(
+            PipeWireTarget.Id(nodeId),
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         _ = await received.AtLeast(1).Within(TimeSpan.FromSeconds(5), cts.Token);
-        Assert.IsTrue(received.Value > 0, "nothing flowed before the renegotiation");
+        Assert.IsGreaterThan(0, received.Value, "nothing flowed before the renegotiation");
 
         int beforeOffer = received.Value;
 
@@ -95,8 +95,9 @@ public sealed class UpstreamExampleTests
 
         _ = await received.AtLeast(beforeOffer + 1).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-        Assert.IsTrue(
-            received.Value > beforeOffer,
+        Assert.IsGreaterThan(
+            beforeOffer,
+            received.Value,
             "the consumer stopped receiving after the producer offered a new format"
         );
 
@@ -115,7 +116,7 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task AProducerOfferingARange_LetsTheConsumerFixateWithinIt()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-srcfixate",
@@ -132,13 +133,16 @@ public sealed class UpstreamExampleTests
             30
         );
 
-        output.FillFrame += (_, pixels, _, _, _, _) =>
+        output.FillFrame = buffer =>
         {
-            pixels.Clear();
+            buffer.Pixels.Clear();
             return true;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
         uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
         var sizes = new Collected<(int W, int H)>();
@@ -148,11 +152,17 @@ public sealed class UpstreamExampleTests
             lock (sizes)
             {
                 if (sizes.Count < 32)
+                {
                     sizes.Add((f.Width, f.Height));
+                }
             }
         };
 
-        capture.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [PixelFormat.Bgra] });
+        capture.Connect(
+            PipeWireTarget.Id(nodeId),
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         PixelFormat[] formats = [PixelFormat.Bgra];
@@ -165,9 +175,11 @@ public sealed class UpstreamExampleTests
 
         (int W, int H)[] seen;
         lock (sizes)
+        {
             seen = [.. sizes];
+        }
 
-        Assert.IsTrue(seen.Length > 0, "no frame arrived while a range was on offer");
+        Assert.IsNotEmpty(seen, "no frame arrived while a range was on offer");
 
         // Whatever was settled on, every frame has to describe itself consistently - a frame whose
         // geometry does not match its own stride is what an importer crashes on.
@@ -176,9 +188,9 @@ public sealed class UpstreamExampleTests
             Assert.IsTrue(w > 0 && h > 0, $"a frame reported a degenerate size {w}x{h}");
         }
 
-        Assert.AreEqual(
+        Assert.HasCount(
             1,
-            seen.Distinct().Count(),
+            seen.Distinct(),
             "the negotiated size changed between frames without a renegotiation in between"
         );
     }
@@ -201,15 +213,18 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task AProducerServingFromARing_DeliversAnUnbrokenSequence()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        const int rate = 48000,
-            channels = 1;
+        const int Rate = 48000,
+            ChannelCount = 1;
 
         await using var ctx = new PipeWireContext("pwnet-ring", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
 
-        string nodeName = $"pwnet-ring-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-ring-{Environment.ProcessId}"
+        );
 
         // The ring: a counter the producer walks, one value per float written.
         uint next = 0;
@@ -217,38 +232,55 @@ public sealed class UpstreamExampleTests
         await using var output = new PipeWireAudioOutput(
             ctx,
             nodeName,
-            rate,
-            channels,
+            Rate,
+            ChannelCount,
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
-                samples
-            );
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = next++;
-            return samples.Length;
+            unsafe
+            {
+                Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
+                    buffer.Samples
+                );
+                for (int i = 0; i < floats.Length; i++)
+                {
+                    floats[i] = next++;
+                }
+            }
+
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         var received = new Collected<float>();
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
         capture.FrameReady += (_, f) =>
         {
-            ReadOnlySpan<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<
-                byte,
-                float
-            >(f.Samples);
-
-            lock (received)
+            unsafe
             {
-                if (received.Count > 20000)
-                    return;
-                foreach (float v in floats)
-                    received.Add(v);
+                ReadOnlySpan<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<
+                    byte,
+                    float
+                >(f.Samples);
+
+                lock (received)
+                {
+                    if (received.Count > 20000)
+                    {
+                        return;
+                    }
+
+                    foreach (float v in floats)
+                    {
+                        received.Add(v);
+                    }
+                }
             }
         };
 
@@ -256,10 +288,11 @@ public sealed class UpstreamExampleTests
             PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
             new()
             {
-                SampleRate = rate,
-                Channels = channels,
+                SampleRate = Rate,
+                Channels = ChannelCount,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         await capture.WaitForStreamingAsync(cts.Token);
@@ -267,31 +300,43 @@ public sealed class UpstreamExampleTests
 
         float[] got;
         lock (received)
+        {
             got = [.. received];
+        }
 
-        Assert.IsTrue(got.Length > 2000, $"only {got.Length} samples arrived from the ring");
+        Assert.IsGreaterThan(2000, got.Length, $"only {got.Length} samples arrived from the ring");
 
         // Skip the head: the first cycles can carry silence the graph inserted before the producer
         // was scheduled, which is not the producer losing anything.
         int start = 0;
         while (start < got.Length && got[start] == 0f)
+        {
             start++;
+        }
 
-        Assert.IsTrue(got.Length - start > 1000, "the stream was silence all the way through");
+        Assert.IsGreaterThan(
+            1000,
+            got.Length - start,
+            "the stream was silence all the way through"
+        );
 
-        var breaks = 0;
+        int breaks = 0;
         for (int i = start + 1; i < got.Length; i++)
         {
             if (got[i] != got[i - 1] + 1f)
+            {
                 breaks++;
+            }
         }
 
         // Exactly zero: every sample the producer wrote arrived once, in order.
         Assert.AreEqual(
             0,
             breaks,
-            $"the received sequence broke {breaks} times over {got.Length - start} samples, so "
-                + "buffers were dropped or served twice"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the received sequence broke {breaks} times over {got.Length - start} samples, so "
+            ) + "buffers were dropped or served twice"
         );
     }
 
@@ -309,7 +354,7 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task AConsumerAskingForASizeTheProducerLacks_TakesWhatItIsGiven()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-playfixate",
@@ -326,13 +371,16 @@ public sealed class UpstreamExampleTests
             30
         );
 
-        output.FillFrame += (_, pixels, _, _, _, _) =>
+        output.FillFrame = buffer =>
         {
-            pixels.Clear();
+            buffer.Pixels.Clear();
             return true;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
         uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
         var sizes = new Collected<(int W, int H)>();
@@ -342,7 +390,9 @@ public sealed class UpstreamExampleTests
             lock (sizes)
             {
                 if (sizes.Count < 16)
+                {
                     sizes.Add((f.Width, f.Height));
+                }
             }
         };
 
@@ -354,7 +404,8 @@ public sealed class UpstreamExampleTests
                 PreferredFormats = [PixelFormat.Bgra],
                 PreferredWidth = 640,
                 PreferredHeight = 360,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         await capture.WaitForStreamingAsync(cts.Token);
@@ -362,10 +413,12 @@ public sealed class UpstreamExampleTests
 
         (int W, int H)[] seen;
         lock (sizes)
+        {
             seen = [.. sizes];
+        }
 
-        Assert.IsTrue(
-            seen.Length > 0,
+        Assert.IsNotEmpty(
+            seen,
             "asking for a size the producer does not have stopped the negotiation entirely"
         );
 
@@ -377,7 +430,7 @@ public sealed class UpstreamExampleTests
             "the negotiated geometry is neither what was asked for nor what the producer offers"
         );
 
-        Assert.AreEqual(1, seen.Distinct().Count(), "the geometry changed between frames");
+        Assert.HasCount(1, seen.Distinct(), "the geometry changed between frames");
     }
 
     /// <summary>
@@ -406,96 +459,90 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task PixelsWrittenByOneFilter_AreReadByAnotherOverADspVideoLink()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-dspvideo",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
         // - The source half -
-        await using PipeWireFilter source = PipeWireFilter.Create(ctx, "pwnet_dsp_src");
-        PipeWireFilterPort srcOut = source.AddVideoPort(PipeWirePortDirection.Out, "output");
+        await using var source = new PipeWireFilter(ctx, "pwnet_dsp_src");
+        PipeWireVideoPort srcOut = source.AddVideoPort(SpaDirection.Output, "output");
 
-        var written = 0;
+        int written = 0;
         float lastWritten = 0;
 
-        source.ProcessCallback = (f, _, in _) =>
+        source.ProcessCallback = (_, cycle) =>
         {
-            PipeWireVideoCycle v = f.VideoCycle;
-            if (!v.IsValid || v.Width == 0 || v.Height == 0)
-                return;
-
-            Span<float> pixels = srcOut.GetPixels(v.Width, v.Height);
+            Span<Vector4> pixels = srcOut.GetPixels(cycle);
             if (pixels.IsEmpty)
+            {
                 return;
+            }
 
             // A value that changes every cycle, so a stale or repeated buffer is visible.
             float tag = Interlocked.Increment(ref written);
-            pixels.Fill(tag);
+            pixels.Fill(new Vector4(tag));
             Volatile.Write(ref lastWritten, tag);
         };
 
         // - The consuming half -
-        await using PipeWireFilter play = PipeWireFilter.Create(ctx, "pwnet_dsp_play");
-        PipeWireFilterPort playIn = play.AddVideoPort(PipeWirePortDirection.In, "input");
+        await using var play = new PipeWireFilter(ctx, "pwnet_dsp_play");
+        PipeWireVideoPort playIn = play.AddVideoPort(SpaDirection.Input, "input");
 
         var read = new Tally();
-        var nonUniform = 0;
+        int nonUniform = 0;
         float lastRead = 0;
         var pixelCounts = new List<int>();
 
-        play.ProcessCallback = (f, _, in _) =>
+        play.ProcessCallback = (_, cycle) =>
         {
-            PipeWireVideoCycle v = f.VideoCycle;
-            if (!v.IsValid || v.Width == 0 || v.Height == 0)
-                return;
-
-            Span<float> pixels = playIn.GetPixels(v.Width, v.Height);
+            Span<Vector4> pixels = playIn.GetPixels(cycle);
             if (pixels.IsEmpty)
-                return;
-
-            float first = pixels[0];
-            if (first == 0f)
-                return; // a cycle before the source has written anything
-
-            foreach (float px in pixels)
             {
-                if (px != first)
+                return;
+            }
+
+            float first = pixels[0].X;
+            if (first == 0f)
+            {
+                return; // a cycle before the source has written anything
+            }
+
+            foreach (Vector4 pixel in pixels)
+            {
+                if (pixel != new Vector4(first))
                 {
                     Interlocked.Increment(ref nonUniform);
                     break;
                 }
             }
 
-            // Recorded inside the cycle, where the geometry is actually available: four floats
-            // per pixel is the RGBA F32 contract, and a short buffer would mean the accessor
-            // handed back less than a frame.
             lock (pixelCounts)
             {
                 if (pixelCounts.Count < 8)
-                    pixelCounts.Add(pixels.Length - (int)(v.Width * v.Height * 4));
+                {
+                    pixelCounts.Add(
+                        cycle.Video is { } video ? pixels.Length - (video.Width * video.Height) : -1
+                    );
+                }
             }
 
             Volatile.Write(ref lastRead, first);
             read.Increment();
         };
 
-        await source.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
-        await play.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
-
-        uint srcNode = await source.WaitForNodeIdAsync(cts.Token);
-        uint playNode = await play.WaitForNodeIdAsync(cts.Token);
+        uint srcNode = await source.ConnectAsync(cancellationToken: cts.Token);
+        uint playNode = await play.ConnectAsync(cancellationToken: cts.Token);
 
         // Both ports have to reach the registry before they can be linked.
         PipeWirePort outPort = await reg.WaitForAsync(
                 g =>
                     g.Ports.FirstOrDefault(p =>
-                        p.NodeId == srcNode && p.PortDirection == PipeWirePortDirection.Out
+                        p.NodeId == srcNode && p.Direction == SpaDirection.Output
                     ),
                 cts.Token
             )
@@ -503,7 +550,7 @@ public sealed class UpstreamExampleTests
         PipeWirePort inPort = await reg.WaitForAsync(
                 g =>
                     g.Ports.FirstOrDefault(p =>
-                        p.NodeId == playNode && p.PortDirection == PipeWirePortDirection.In
+                        p.NodeId == playNode && p.Direction == SpaDirection.Input
                     ),
                 cts.Token
             )
@@ -511,29 +558,41 @@ public sealed class UpstreamExampleTests
 
         Assert.AreEqual(
             "32 bit float RGBA video",
-            outPort!.DspFormat,
+            outPort.DspFormat,
             "the source port reached the graph declaring the wrong DSP format"
         );
         Assert.AreEqual(
             "32 bit float RGBA video",
-            inPort!.DspFormat,
+            inPort.DspFormat,
             "the consuming port reached the graph declaring the wrong DSP format"
         );
 
-        PipeWireLink link = await reg.CreateLink(outPort, inPort).ExecuteAsync(cts.Token);
+        PipeWireLink link = await reg.CreateLinkAsync(
+            outPort,
+            inPort,
+            cancellationToken: cts.Token
+        );
         Assert.IsNotNull(link, "the two video ports could not be linked");
 
-        source.SetActive(true);
-        play.SetActive(true);
+        source.SetActive(active: true);
+        play.SetActive(active: true);
 
         _ = await read.AtLeast(4).Within(TimeSpan.FromMilliseconds(4000), cts.Token);
 
-        Assert.IsTrue(
-            Volatile.Read(ref written) > 0,
+        Assert.IsGreaterThan(
+            0,
+            Volatile.Read(ref written),
             "the source filter's process callback never got a video buffer to write into"
         );
 
-        Assert.IsTrue(read.Value >= 4, $"only {read.Value} cycles carried pixels across the link");
+        Assert.IsGreaterThanOrEqualTo(
+            4,
+            read.Value,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"only {read.Value} cycles carried pixels across the link"
+            )
+        );
 
         Assert.AreEqual(
             0,
@@ -544,9 +603,11 @@ public sealed class UpstreamExampleTests
         // The accessor handed back exactly one frame: width * height * 4 floats.
         int[] shortfalls;
         lock (pixelCounts)
+        {
             shortfalls = [.. pixelCounts];
+        }
 
-        Assert.IsTrue(shortfalls.Length > 0, "no buffer size was recorded");
+        Assert.IsNotEmpty(shortfalls, "no buffer size was recorded");
 
         foreach (int shortfall in shortfalls)
         {
@@ -565,25 +626,20 @@ public sealed class UpstreamExampleTests
                 + $"(it had written up to {Volatile.Read(ref written)})"
         );
 
-        // Outside a cycle the geometry is deliberately not reported, so a filter cannot size its
-        // next access from a frame the graph has moved on from. Every cycle above proves the other
-        // half: the callback returns early unless the geometry is valid, so 4 reads is 4 cycles
-        // that had it.
-        //
-        // The filter is taken out of the graph before the read. VideoCycle is written on the
-        // realtime thread at the top of each cycle and cleared at the bottom, so a read taken while
-        // cycles are still running races that write and sees a cycle in flight - which is the
-        // contract working, not failing.
-        play.SetActive(false);
-        source.SetActive(false);
+        // Out of the graph, neither runs any more.
+        play.SetActive(active: false);
+        source.SetActive(active: false);
 
         int quiet = read.Value;
-        for (var i = 0; i < 40; i++)
+        for (int i = 0; i < 40; i++)
         {
-            await Task.Delay(50, cts.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, cts.Token);
             int now = read.Value;
             if (now == quiet)
+            {
                 break;
+            }
+
             quiet = now;
         }
 
@@ -591,11 +647,6 @@ public sealed class UpstreamExampleTests
             quiet,
             read.Value,
             "the consuming filter is still being scheduled after SetActive(false)"
-        );
-
-        Assert.IsFalse(
-            play.VideoCycle.IsValid,
-            "the frame geometry is still being reported outside the process callback"
         );
     }
 
@@ -617,68 +668,67 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task TimedMidiEventsWrittenByOneFilter_ArriveAtAnotherInTime()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // A note-on and a note-off as UMP packets, at distinct offsets inside the cycle.
         byte[] noteOn = [0x20, 0x90, 0x3C, 0x64];
         byte[] noteOff = [0x20, 0x80, 0x3C, 0x00];
-        const uint onOffset = 0,
-            offOffset = 64;
+        const uint OnOffset = 0,
+            OffOffset = 64;
 
-        await using var ctx = new PipeWireContext("pwnet-midi", ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
+        await using GraphSession session = await GraphSession.ConnectAsync("pwnet-midi", cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await using var source = new PipeWireFilter(ctx, "pwnet_midi_src");
+        PipeWireEventPort srcOut = source.AddEventPort(
+            SpaDirection.Output,
+            "output",
+            PipeWireEventFormat.Ump
+        );
 
-        await using PipeWireFilter source = PipeWireFilter.Create(ctx, "pwnet_midi_src");
-        PipeWireFilterPort srcOut = source.AddUmpPort(PipeWirePortDirection.Out, "output");
-
-        var sent = 0;
-        source.ProcessCallback = (_, _, in _) =>
+        int sent = 0;
+        source.ProcessCallback = (_, cycle) =>
         {
-            SpaControl[] events =
-            [
-                new SpaControl(onOffset, (uint)SpaControlType.Ump, new SpaBytes([.. noteOn])),
-                new SpaControl(offOffset, (uint)SpaControlType.Ump, new SpaBytes([.. noteOff])),
-            ];
-
-            if (srcOut.WriteEvents(events))
+            using PipeWireEventWriter events = srcOut.WriteEvents(cycle);
+            if (
+                events.TryAdd(OnOffset, SpaControlType.Ump, noteOn)
+                && events.TryAdd(OffOffset, SpaControlType.Ump, noteOff)
+            )
+            {
                 Interlocked.Increment(ref sent);
+            }
         };
 
-        await using PipeWireFilter sink = PipeWireFilter.Create(ctx, "pwnet_midi_sink");
-        PipeWireFilterPort sinkIn = sink.AddUmpPort(PipeWirePortDirection.In, "input");
+        await using var sink = new PipeWireFilter(ctx, "pwnet_midi_sink");
+        PipeWireEventPort sinkIn = sink.AddEventPort(
+            SpaDirection.Input,
+            "input",
+            PipeWireEventFormat.Ump
+        );
 
         var received = new Collected<(uint Offset, byte[] Data)>();
-        sink.ProcessCallback = (_, _, in _) =>
+        sink.ProcessCallback = (_, cycle) =>
         {
-            SpaSequence? seq = sinkIn.ReadEvents();
-            if (seq is null || seq.Controls.Length == 0)
-                return;
-
             lock (received)
             {
-                if (received.Count >= 16)
-                    return;
-                foreach (SpaControl c in seq.Controls)
+                foreach (PipeWireEvent e in sinkIn.ReadEvents(cycle))
                 {
-                    if (c.Value is SpaBytes b)
-                        received.Add((c.Offset, [.. b.Value]));
+                    if (received.Count < 16)
+                    {
+                        received.Add((e.Offset, e.Data.ToArray()));
+                    }
                 }
             }
         };
 
-        await source.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
-        await sink.ConnectAsync(PipeWireFilterFlags.RtProcess, cts.Token);
-
-        uint srcNode = await source.WaitForNodeIdAsync(cts.Token);
-        uint sinkNode = await sink.WaitForNodeIdAsync(cts.Token);
+        uint srcNode = await source.ConnectAsync(cancellationToken: cts.Token);
+        uint sinkNode = await sink.ConnectAsync(cancellationToken: cts.Token);
 
         PipeWirePort outPort = await reg.WaitForAsync(
                 g =>
                     g.Ports.FirstOrDefault(p =>
-                        p.NodeId == srcNode && p.PortDirection == PipeWirePortDirection.Out
+                        p.NodeId == srcNode && p.Direction == SpaDirection.Output
                     ),
                 cts.Token
             )
@@ -686,30 +736,41 @@ public sealed class UpstreamExampleTests
         PipeWirePort inPort = await reg.WaitForAsync(
                 g =>
                     g.Ports.FirstOrDefault(p =>
-                        p.NodeId == sinkNode && p.PortDirection == PipeWirePortDirection.In
+                        p.NodeId == sinkNode && p.Direction == SpaDirection.Input
                     ),
                 cts.Token
             )
             .OrFail("the MIDI sink port never reached the graph");
 
-        PipeWireLink link = await reg.CreateLink(outPort, inPort).ExecuteAsync(cts.Token);
+        PipeWireLink link = await reg.CreateLinkAsync(
+            outPort,
+            inPort,
+            cancellationToken: cts.Token
+        );
         Assert.IsNotNull(link, "the two MIDI ports could not be linked");
 
-        source.SetActive(true);
-        sink.SetActive(true);
+        source.SetActive(active: true);
+        sink.SetActive(active: true);
 
         _ = await received.Reaching(4).Within(TimeSpan.FromMilliseconds(5000), cts.Token);
 
         (uint Offset, byte[] Data)[] got;
         lock (received)
+        {
             got = [.. received];
+        }
 
-        Assert.IsTrue(
-            Volatile.Read(ref sent) > 0,
+        Assert.IsGreaterThan(
+            0,
+            Volatile.Read(ref sent),
             "the source filter never got a buffer to write MIDI into"
         );
 
-        Assert.IsTrue(got.Length >= 4, $"only {got.Length} MIDI events crossed the link");
+        Assert.IsGreaterThanOrEqualTo(
+            4,
+            got.Length,
+            $"only {got.Length} MIDI events crossed the link"
+        );
 
         // The payloads survived intact.
         foreach ((uint offset, byte[] data) in got)
@@ -719,14 +780,14 @@ public sealed class UpstreamExampleTests
 
             Assert.IsTrue(
                 isOn || isOff,
-                $"an event arrived with payload [{string.Join(" ", data.Select(b => b.ToString("X2")))}], "
+                $"an event arrived with payload [{string.Join(" ", data.Select(b => b.ToString("X2", CultureInfo.InvariantCulture)))}], "
                     + "which is neither packet that was sent"
             );
 
             // And at the offset it was sent at: a sequence that lost its timing would deliver the
             // right notes at the wrong moment inside the quantum.
             Assert.AreEqual(
-                isOn ? onOffset : offOffset,
+                isOn ? OnOffset : OffOffset,
                 offset,
                 "a MIDI event arrived at the wrong offset within the cycle"
             );
@@ -751,29 +812,26 @@ public sealed class UpstreamExampleTests
     [TestMethod]
     public async Task EveryDspFormat_ReachesTheGraphAsTheStringPipeWireReads()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-dspformats",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await using var filter = new PipeWireFilter(ctx, "pwnet_dsp_formats");
 
-        await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_dsp_formats");
+        filter.AddAudioPort(SpaDirection.Input, "audio_in");
+        filter.AddEventPort(SpaDirection.Input, "midi_in", PipeWireEventFormat.Midi);
+        filter.AddEventPort(SpaDirection.Input, "control_in", PipeWireEventFormat.Control);
+        filter.AddVideoPort(SpaDirection.Input, "video_in");
+        filter.AddEventPort(SpaDirection.Input, "ump_in", PipeWireEventFormat.Ump);
 
-        filter.AddAudioPort(PipeWirePortDirection.In, "audio_in");
-        filter.AddMidiPort(PipeWirePortDirection.In, "midi_in");
-        filter.AddControlPort(PipeWirePortDirection.In, "control_in");
-        filter.AddVideoPort(PipeWirePortDirection.In, "video_in");
-        filter.AddUmpPort(PipeWirePortDirection.In, "ump_in");
+        Assert.HasCount(5, filter.Ports);
 
-        Assert.AreEqual(5, filter.Ports.Count);
-
-        await filter.ConnectAsync(cancellationToken: cts.Token);
-        uint nodeId = await filter.WaitForNodeIdAsync(cts.Token);
+        uint nodeId = await filter.ConnectAsync(cancellationToken: cts.Token);
 
         // All five have to reach the registry before anything can link to them.
         PipeWirePort[] ports = await reg.WaitForAsync(
@@ -787,8 +845,8 @@ public sealed class UpstreamExampleTests
 
         Dictionary<string, string?> byName = ports.ToDictionary(
             p =>
-                p.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_PORT_NAME)
-                ?? p.PortId.ToString(),
+                p.Properties.GetValueOrDefault(PipeWireKeys.PortName)
+                ?? p.Id.ToString(CultureInfo.InvariantCulture),
             p => p.DspFormat,
             StringComparer.Ordinal
         );
@@ -807,9 +865,9 @@ public sealed class UpstreamExampleTests
         // the registry global (impl-port.c global_keys). It arrives with the port's info once the
         // port is bound, and binding files it into the registry's record of the port.
         PipeWirePort ump = ports.Single(p =>
-            p.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_PORT_NAME) == "ump_in"
+            p.Properties.GetValueOrDefault(PipeWireKeys.PortName) == "ump_in"
         );
-        await using PipeWirePortProxy bound = reg.BindPort(ump.PortId);
+        await using PipeWirePortProxy bound = await reg.BindAsync(ump, cts.Token);
         uint umpId = ump.Id;
         ump = await reg.WaitForAsync(
                 g =>
@@ -829,7 +887,8 @@ public sealed class UpstreamExampleTests
         {
             Assert.AreEqual(
                 "true",
-                ump.Properties.GetValueOrDefault("control.ump")?.ToLowerInvariant(),
+                ump.Properties.GetValueOrDefault("control.ump"),
+                ignoreCase: true,
                 "the UMP port reached the graph as plain MIDI, so MIDI 2.0 packets would be misread"
             );
         }

@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -29,10 +29,11 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class GeneratedKeyRoundTripTests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
     private const int Rate = 48000;
     private const int Channels = 2;
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
+
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// Properties this library writes under generated keys come back out of <c>pw-dump</c> under
@@ -47,11 +48,14 @@ public sealed class GeneratedKeyRoundTripTests
     {
         PwTools.Require();
 
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string nodeName = $"pwnet-keyroundtrip-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-keyroundtrip-{Environment.ProcessId}"
+        );
         string description = $"description-{Guid.NewGuid():N}";
-        string role = "Production";
+        const string Role = "Production";
 
         await using var ctx = new PipeWireContext(
             "pwnet-keyroundtrip",
@@ -67,34 +71,37 @@ public sealed class GeneratedKeyRoundTripTests
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await reg.ReadyAsync(cts.Token);
 
         // Retag while running, which is the path that writes the keys through to the daemon.
         int changed = output.UpdateProperties(
             new Dictionary<string, string>
             {
-                [PipeWireKeys.PW_KEY_NODE_DESCRIPTION] = description,
-                [PipeWireKeys.PW_KEY_MEDIA_ROLE] = role,
+                [PipeWireKeys.NodeDescription] = description,
+                [PipeWireKeys.MediaRole] = Role,
             }
         );
 
-        Assert.IsTrue(changed > 0, "the daemon accepted no property change");
+        Assert.IsGreaterThan(0, changed, "the daemon accepted no property change");
 
         // The daemon holds the change once the graph reports it; pw-dump then reads it from there.
         _ = await reg.WaitUntilAsync(
                 g =>
                     g.Nodes.Any(n =>
-                        string.Equals(n.NodeName, nodeName, StringComparison.Ordinal)
-                        && n.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_NODE_DESCRIPTION)
+                        string.Equals(n.Name, nodeName, StringComparison.Ordinal)
+                        && n.Properties.GetValueOrDefault(PipeWireKeys.NodeDescription)
                             == description
                     ),
                 cts.Token
@@ -104,11 +111,7 @@ public sealed class GeneratedKeyRoundTripTests
         PwDump dump = await PwDump.CaptureAsync(cts.Token);
         PwDump.Entry? seen = dump.OfKind("Node")
             .FirstOrDefault(e =>
-                string.Equals(
-                    e.Prop(PipeWireKeys.PW_KEY_NODE_NAME),
-                    nodeName,
-                    StringComparison.Ordinal
-                )
+                string.Equals(e.Prop(PipeWireKeys.NodeName), nodeName, StringComparison.Ordinal)
             );
 
         Assert.IsNotNull(seen, $"pw-dump never reported a node named {nodeName}");
@@ -117,20 +120,20 @@ public sealed class GeneratedKeyRoundTripTests
         // reading it under this name is what proves the name is PipeWire's.
         Assert.AreEqual(
             description,
-            seen!.Prop(PipeWireKeys.PW_KEY_NODE_DESCRIPTION),
-            $"'{PipeWireKeys.PW_KEY_NODE_DESCRIPTION}' is not the name the daemon stored it under"
+            seen.Prop(PipeWireKeys.NodeDescription),
+            $"'{PipeWireKeys.NodeDescription}' is not the name the daemon stored it under"
         );
 
         Assert.AreEqual(
-            role,
-            seen.Prop(PipeWireKeys.PW_KEY_MEDIA_ROLE),
-            $"'{PipeWireKeys.PW_KEY_MEDIA_ROLE}' is not the name the daemon stored it under"
+            Role,
+            seen.Prop(PipeWireKeys.MediaRole),
+            $"'{PipeWireKeys.MediaRole}' is not the name the daemon stored it under"
         );
 
         Assert.AreEqual(
             nodeName,
-            seen.Prop(PipeWireKeys.PW_KEY_NODE_NAME),
-            $"'{PipeWireKeys.PW_KEY_NODE_NAME}' is not the name the daemon stored it under"
+            seen.Prop(PipeWireKeys.NodeName),
+            $"'{PipeWireKeys.NodeName}' is not the name the daemon stored it under"
         );
     }
 
@@ -147,29 +150,27 @@ public sealed class GeneratedKeyRoundTripTests
     {
         PwTools.Require();
 
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // A sink of our own, so the set below does not depend on the session having hardware. A
         // headless runner has no card and therefore no ports at all, which made this fail for a
         // reason that says nothing about whether the generated names match the wire.
-        await using var ctx = new PipeWireContext(
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-typenames",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry reg = ctxSession.Registry;
 
         PipeWireNode sink = await reg.CreateVirtualSinkAsync(
             "pwnet type names",
             cancellationToken: cts.Token
         );
 
-        _ = await reg.WaitUntilAsync(g => g.Ports.Any(p => p.NodeId == sink.NodeId), cts.Token)
+        _ = await reg.WaitUntilAsync(g => g.Ports.Any(p => p.NodeId == sink.Id), cts.Token)
             .Within(TimeSpan.FromSeconds(5), cts.Token);
 
         Assert.IsTrue(
-            reg.Current.Ports.Any(p => p.NodeId == sink.NodeId),
+            reg.Current.Ports.Any(p => p.NodeId == sink.Id),
             "the virtual sink never published a port, so there is nothing to compare against"
         );
 
@@ -181,30 +182,31 @@ public sealed class GeneratedKeyRoundTripTests
             .Where(t => t.StartsWith("PipeWire:Interface:", StringComparison.Ordinal))
             .ToHashSet(StringComparer.Ordinal);
 
-        Assert.IsTrue(types.Count > 0, "pw-dump reported no interface types at all");
+        Assert.IsNotEmpty(types, "pw-dump reported no interface types at all");
 
         // Only the ones a live session is certain to contain. A daemon with no security context or
         // profiler bound would make those absent for reasons that are not this library's fault.
         foreach (
             string expected in new[]
             {
-                PipeWireKeys.PW_TYPE_INTERFACE_Core,
-                PipeWireKeys.PW_TYPE_INTERFACE_Node,
-                PipeWireKeys.PW_TYPE_INTERFACE_Port,
-                PipeWireKeys.PW_TYPE_INTERFACE_Client,
-                PipeWireKeys.PW_TYPE_INTERFACE_Module,
-                PipeWireKeys.PW_TYPE_INTERFACE_Factory,
+                PipeWireInterfaces.Core,
+                PipeWireInterfaces.Node,
+                PipeWireInterfaces.Port,
+                PipeWireInterfaces.Client,
+                PipeWireInterfaces.Module,
+                PipeWireInterfaces.Factory,
             }
         )
         {
-            Assert.IsTrue(
-                types.Contains(expected),
+            Assert.Contains(
+                expected,
+                types,
                 $"the daemon reports no object of type '{expected}'; the generated name does not "
                     + $"match the wire. Present: {string.Join(", ", types.Order(StringComparer.Ordinal))}"
             );
         }
 
-        await reg.DestroyGlobalAsync(sink.NodeId, cts.Token);
+        await reg.DestroyAsync(sink.Id, cts.Token);
     }
 
     /// <summary>
@@ -219,7 +221,7 @@ public sealed class GeneratedKeyRoundTripTests
     [TestMethod]
     public async Task TheGraphClock_AdvancesMonotonicallyWhileStreaming()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-clockadvance",
@@ -227,7 +229,10 @@ public sealed class GeneratedKeyRoundTripTests
         );
         await ctx.StartAsync(cts.Token);
 
-        string nodeName = $"pwnet-clockadvance-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-clockadvance-{Environment.ProcessId}"
+        );
 
         await using var output = new PipeWireAudioOutput(
             ctx,
@@ -239,57 +244,78 @@ public sealed class GeneratedKeyRoundTripTests
 
         // Read once a cycle, from the cycle itself: each reading is a clock the graph has just
         // published.
-        var readings = new Collected<(ulong TimeNs, ulong Position)>();
-        output.FillSamples += (_, samples, _, _, _) =>
+        var readings = new Collected<(long TimeNs, ulong Position)>();
+        output.FillSamples = buffer =>
         {
-            if (output.GraphClock is { } clock && clock.TimeNs > 0)
+            if (output.GraphClock is { } clock && clock.Time.InNs() > 0)
             {
                 lock (readings)
                 {
                     if (
                         readings.Count < 6
-                        && (readings.Count == 0 || clock.TimeNs != readings[^1].TimeNs)
+                        && (readings.Count == 0 || clock.Time.InNs() != readings[^1].TimeNs)
                     )
-                        readings.Add((clock.TimeNs, clock.Position));
+                    {
+                        readings.Add((clock.Time.InNs(), clock.Position));
+                    }
                 }
             }
 
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
 
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         _ = await readings.Reaching(6).Within(TimeSpan.FromSeconds(2), cts.Token);
 
-        Assert.IsTrue(
-            readings.Count >= 6,
+        Assert.IsGreaterThanOrEqualTo(
+            6,
+            readings.Count,
             $"the graph clock produced only {readings.Count} distinct readings in two seconds"
         );
 
-        for (var i = 1; i < readings.Count; i++)
+        for (int i = 1; i < readings.Count; i++)
         {
-            Assert.IsTrue(
-                readings[i].TimeNs > readings[i - 1].TimeNs,
-                $"the clock went backwards at reading {i}: "
-                    + $"{readings[i - 1].TimeNs} then {readings[i].TimeNs}"
+            Assert.IsGreaterThan(
+                readings[i - 1].TimeNs,
+                readings[i].TimeNs,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the clock went backwards at reading {i}: "
+                )
+                    + string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{readings[i - 1].TimeNs} then {readings[i].TimeNs}"
+                    )
             );
 
-            Assert.IsTrue(
-                readings[i].Position >= readings[i - 1].Position,
-                $"the graph position went backwards at reading {i}"
+            Assert.IsGreaterThanOrEqualTo(
+                readings[i - 1].Position,
+                readings[i].Position,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the graph position went backwards at reading {i}"
+                )
             );
         }
 
         // Sampled over roughly two seconds of wall clock, so the reported time has to have moved
         // by a real amount rather than by a tick or two of jitter.
-        Assert.IsTrue(
-            readings[^1].TimeNs - readings[0].TimeNs > 100_000_000,
+        Assert.IsGreaterThan(
+            100_000_000,
+            readings[^1].TimeNs - readings[0].TimeNs,
             "the graph clock advanced by under 100ms while streaming for two seconds"
         );
     }
@@ -298,15 +324,13 @@ public sealed class GeneratedKeyRoundTripTests
     /// A driving output can be put on a timer, and the timer actually produces cycles.
     /// </summary>
     /// <remarks>
-    /// <c>DriveAt</c> is what a producer with no hardware clock of its own uses to pace the graph -
-    /// a screen capture feeding a stream has nothing else telling it when a frame is due. Whether
-    /// the daemon grants the driver role depends on the session, so refusal is not a failure; what
-    /// is pinned is that accepting it produces cycles rather than a silently idle stream.
+    /// <c>DriveInterval</c> is what a producer with no hardware clock of its own uses to pace the graph -
+    /// a screen capture feeding a stream has nothing else telling it when a frame is due.
     /// </remarks>
     [TestMethod]
     public async Task ADrivingOutput_ProducesCyclesOnItsTimer()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-drivetimer",
@@ -314,8 +338,11 @@ public sealed class GeneratedKeyRoundTripTests
         );
         await ctx.StartAsync(cts.Token);
 
-        string nodeName = $"pwnet-drivetimer-{Environment.ProcessId}";
-        var cycles = 0;
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-drivetimer-{Environment.ProcessId}"
+        );
+        int cycles = 0;
 
         await using var output = new PipeWireAudioOutput(
             ctx,
@@ -325,32 +352,52 @@ public sealed class GeneratedKeyRoundTripTests
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
             Interlocked.Increment(ref cycles);
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false, Driver = true },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
 
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
-        if (!output.DriveAt(TimeSpan.FromMilliseconds(20)))
-            Assert.Inconclusive("the daemon did not grant this stream the driver role.");
+        // The daemon assigns the driver without an event to wait on.
+        for (int i = 0; i < 100 && !output.IsDriving; i++)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, cts.Token);
+        }
 
+        Assert.IsTrue(output.IsDriving, "the stream asked to drive the graph and does not");
+
+        // Nothing else runs cycles, so all that come from here on are the timer's.
+        output.DriveInterval = TimeSpan.FromMilliseconds(20);
         Volatile.Write(ref cycles, 0);
         // A measured window: the cycles counted in it give the driving rate.
-        await Task.Delay(500, cts.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, cts.Token);
 
         int seen = Volatile.Read(ref cycles);
 
         // 20ms over 500ms is about 25 cycles. Asserting a lower bound well under that keeps this
         // from failing on a loaded box while still catching a timer that never fires at all.
-        Assert.IsTrue(seen > 4, $"the drive timer produced only {seen} cycles in 500ms");
+        Assert.IsGreaterThan(
+            4,
+            seen,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the drive timer produced only {seen} cycles in 500ms"
+            )
+        );
 
         // And the stream survived being driven, rather than erroring out partway.
         Assert.IsNotNull(output.Queue, "the stream stopped answering after being put on a timer");

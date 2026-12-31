@@ -3,19 +3,6 @@ using System.Runtime.Versioning;
 
 namespace PipeWire.NET.Media;
 
-/// <summary>The DRM format modifiers one device can use for one pixel format.</summary>
-/// <remarks>
-/// Modifiers are per format as well as per device: a tiling layout a GPU imports as BGRA it may not
-/// import as NV12, whose planes it samples as separate single- and two-channel images.
-/// </remarks>
-/// <param name="Format">The pixel format.</param>
-/// <param name="Modifiers">Its modifiers, in priority order.</param>
-[SupportedOSPlatform("linux")]
-public readonly record struct DmaBufFormatModifiers(
-    PixelFormat Format,
-    ImmutableArray<long> Modifiers
-);
-
 /// <summary>
 /// One device and the formats and DRM format modifiers it can use, offered as one candidate in a
 /// DMA-BUF negotiation.
@@ -33,22 +20,24 @@ public readonly record struct DmaBufDeviceOffer(
     ImmutableArray<DmaBufFormatModifiers> Formats
 )
 {
-    /// <summary>An offer of one pixel format.</summary>
+    /// <summary>Initializes a new instance of the <see cref="DmaBufDeviceOffer"/> struct. An offer of one pixel format.</summary>
     /// <param name="device">The device.</param>
     /// <param name="format">The pixel format.</param>
     /// <param name="modifiers">Its modifiers, in priority order.</param>
-    public DmaBufDeviceOffer(DrmDevice device, PixelFormat format, ImmutableArray<long> modifiers)
+    public DmaBufDeviceOffer(DrmDevice device, PixelFormat format, ImmutableArray<ulong> modifiers)
         : this(device, [new DmaBufFormatModifiers(format, modifiers)]) { }
 
     /// <summary>The modifiers offered for a format; empty when the format is not offered.</summary>
     /// <param name="format">The pixel format.</param>
     /// <returns>The modifiers, in priority order.</returns>
-    public ImmutableArray<long> ModifiersFor(PixelFormat format)
+    public ImmutableArray<ulong> ModifiersFor(PixelFormat format)
     {
         foreach (DmaBufFormatModifiers entry in Formats.IsDefault ? [] : Formats)
         {
             if (entry.Format == format)
+            {
                 return entry.Modifiers.IsDefault ? [] : entry.Modifiers;
+            }
         }
 
         return [];

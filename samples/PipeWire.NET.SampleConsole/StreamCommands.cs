@@ -1,5 +1,6 @@
+#pragma warning disable CA1303 // The texts of a sample are English only.
+using System.Globalization;
 using System.Runtime.Versioning;
-using PipeWire.NET;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.SampleConsole;
@@ -16,7 +17,7 @@ internal static class StreamCommands
     {
         int seconds = Program.Seconds(args, 5);
 
-        await using var session = await Session
+        await using Session session = await Session
             .ConnectAsync("sample-capture-audio", cancellationToken)
             .ConfigureAwait(false);
 
@@ -38,9 +39,9 @@ internal static class StreamCommands
         };
 
         var states = new StateLogger();
-        capture.StateChanged += (_, oldState, newState) => states.Log(oldState, newState);
+        capture.StateChanged += (_, change) => states.Log(change.Previous, change.Current);
 
-        capture.Connect();
+        capture.Connect(cancellationToken: cancellationToken);
 
         long lastFrames = 0;
         long lastBytes = 0;
@@ -48,7 +49,8 @@ internal static class StreamCommands
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(1), TimeProvider.System, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -58,8 +60,14 @@ internal static class StreamCommands
             long nowFrames = Interlocked.Read(ref frames);
             long nowBytes = Interlocked.Read(ref bytes);
             Console.WriteLine(
-                $"  audio: {nowFrames - lastFrames}/s, "
-                    + $"{(nowBytes - lastBytes) / 1024.0:F1} KiB/s"
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  audio: {nowFrames - lastFrames}/s, "
+                )
+                    + string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{(nowBytes - lastBytes) / 1024.0:F1} KiB/s"
+                    )
             );
             lastFrames = nowFrames;
             lastBytes = nowBytes;
@@ -74,10 +82,21 @@ internal static class StreamCommands
         }
 
         Console.WriteLine(
-            $"Negotiated: {Volatile.Read(ref rate)} Hz, "
-                + $"{Volatile.Read(ref channels)}ch, {(AudioSampleFormat)Volatile.Read(ref format)}."
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Negotiated: {Volatile.Read(ref rate)} Hz, "
+            )
+                + string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{Volatile.Read(ref channels)}ch, {(AudioSampleFormat)Volatile.Read(ref format)}."
+                )
         );
-        Console.WriteLine($"Total: {totalFrames} frames, {totalBytes:N0} bytes.");
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Total: {totalFrames} frames, {totalBytes:N0} bytes."
+            )
+        );
         return 0;
     }
 
@@ -88,7 +107,7 @@ internal static class StreamCommands
     {
         int seconds = Program.Seconds(args, 5);
 
-        await using var session = await Session
+        await using Session session = await Session
             .ConnectAsync("sample-capture-video", cancellationToken)
             .ConfigureAwait(false);
 
@@ -110,9 +129,9 @@ internal static class StreamCommands
         };
 
         var states = new StateLogger();
-        capture.StateChanged += (_, oldState, newState) => states.Log(oldState, newState);
+        capture.StateChanged += (_, change) => states.Log(change.Previous, change.Current);
 
-        capture.Connect();
+        capture.Connect(cancellationToken: cancellationToken);
 
         long lastFrames = 0;
         long lastBytes = 0;
@@ -120,7 +139,8 @@ internal static class StreamCommands
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(1), TimeProvider.System, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -130,8 +150,14 @@ internal static class StreamCommands
             long nowFrames = Interlocked.Read(ref frames);
             long nowBytes = Interlocked.Read(ref bytes);
             Console.WriteLine(
-                $"  video: {nowFrames - lastFrames} fps, "
-                    + $"{(nowBytes - lastBytes) / 1024.0 / 1024.0:F2} MiB/s"
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  video: {nowFrames - lastFrames} fps, "
+                )
+                    + string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{(nowBytes - lastBytes) / 1024.0 / 1024.0:F2} MiB/s"
+                    )
             );
             lastFrames = nowFrames;
             lastBytes = nowBytes;
@@ -146,10 +172,17 @@ internal static class StreamCommands
         }
 
         Console.WriteLine(
-            $"Negotiated: {Volatile.Read(ref width)}x{Volatile.Read(ref height)} "
-                + $"{(PixelFormat)Volatile.Read(ref format)}."
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Negotiated: {Volatile.Read(ref width)}x{Volatile.Read(ref height)} "
+            ) + $"{(PixelFormat)Volatile.Read(ref format)}."
         );
-        Console.WriteLine($"Total: {totalFrames} frames, {totalBytes:N0} bytes.");
+        Console.WriteLine(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Total: {totalFrames} frames, {totalBytes:N0} bytes."
+            )
+        );
         return 0;
     }
 
@@ -165,9 +198,14 @@ internal static class StreamCommands
             {
                 int count = Interlocked.Increment(ref _errors);
                 if (count == 3)
+                {
                     Console.WriteLine("  (further errors suppressed)");
+                }
+
                 if (count >= 3)
+                {
                     return;
+                }
             }
 
             Console.WriteLine($"  state: {oldState} -> {newState}");

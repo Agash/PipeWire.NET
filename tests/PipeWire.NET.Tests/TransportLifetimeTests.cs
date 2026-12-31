@@ -1,6 +1,7 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -11,7 +12,7 @@ namespace PipeWire.NET.Tests;
 /// <remarks>
 /// <para>
 /// A sender that hands its own GPU allocations to PipeWire has to know when it may stop holding
-/// them. <see cref="PipeWireVideoOutput.ReleaseDmaBuf"/> is that signal, and no test subscribed to
+/// them. <see cref="IDmaBufAllocator.Release"/> is that signal, and no test subscribed to
 /// it - the existing lifetime tests check descriptors are still open after teardown, which proves
 /// nothing was closed too early but says nothing about whether the app was ever *told* it could
 /// close them.
@@ -32,24 +33,6 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
     private const int Height = 240;
     private const int PoolCap = 8;
 
-    private const string RenderNode = "/dev/dri/renderD128";
-
-    private static GbmAllocator RequireGbm()
-    {
-        if (!File.Exists(RenderNode))
-            Assert.Inconclusive($"No GPU render node ({RenderNode}).");
-
-        try
-        {
-            return new GbmAllocator(RenderNode);
-        }
-        catch (Exception ex)
-        {
-            Assert.Inconclusive($"libgbm unavailable ({ex.Message}).");
-            throw;
-        }
-    }
-
     /// <summary>
     /// Every buffer the app backed is released back to it, and never while still in use.
     /// </summary>
@@ -64,10 +47,10 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
     [TestCategory("RequiresGpu")]
     public async Task EveryBufferTheAppBacked_IsReleasedBackToIt()
     {
-        using GbmAllocator gbm = RequireGbm();
+        using var gbm = GbmAllocator.OpenOrSkip();
         var buffers = new List<GbmAllocator.Buffer>();
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
 
         var allocated = new ConcurrentQueue<int>();
         var released = new ConcurrentQueue<int>();
@@ -80,7 +63,7 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
             {
                 await ctx.StartAsync(cts.Token);
 
-                long modifier = (long)GbmAllocator.LinearModifier;
+                const ulong Modifier = GbmAllocator.LinearModifier;
 
                 await using var output = new PipeWireVideoOutput(
                     ctx,
@@ -91,21 +74,33 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
                     30
                 );
 
-                output.AllocateDmaBuf += (_, index, _, _, _, _, planes) =>
+                var outputMemory = new TestAllocator(request =>
                 {
-                    if (index >= PoolCap)
-                        return 0;
-                    while (buffers.Count <= index)
-                        buffers.Add(gbm.CreateBgra(Width, Height));
-                    allocated.Enqueue(index);
-                    GbmAllocator.Buffer b = buffers[index];
-                    planes[0] = new VideoPlane(b.Fd, b.Offset, b.Stride, b.Size);
-                    return 1;
-                };
+                    if (request.BufferIndex >= PoolCap)
+                    {
+                        return null;
+                    }
 
-                output.ReleaseDmaBuf += (_, index) => released.Enqueue(index);
-                output.FillDmaBuf += (_, _) => true;
-                output.ConnectDmaBufWithoutDevice([modifier]);
+                    while (buffers.Count <= request.BufferIndex)
+                    {
+                        buffers.Add(gbm.CreateBgra(Width, Height));
+                    }
+
+                    allocated.Enqueue(request.BufferIndex);
+                    GbmAllocator.Buffer b = buffers[request.BufferIndex];
+                    return new DmaBufAllocation([
+                        new VideoPlane((int)b.Fd, b.Offset, b.Stride, b.Size),
+                    ]);
+                })
+                {
+                    Released = index => released.Enqueue(index),
+                };
+                output.FillDmaBuf = _ => true;
+                output.ConnectDmaBufWithoutDevice(
+                    outputMemory,
+                    [Modifier],
+                    cancellationToken: TestContext.CancellationToken
+                );
 
                 uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
@@ -114,13 +109,14 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
                 capture.FrameReady += (_, _) => frames.Increment();
                 capture.Connect(
                     PipeWireTarget.Id(nodeId),
-                    new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [modifier] }
+                    new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [Modifier] },
+                    TestContext.CancellationToken
                 );
 
                 // Streamed until the pool has turned over a few times.
                 _ = await frames.AtLeast(20).Within(TimeSpan.FromSeconds(3), cts.Token);
 
-                Assert.IsTrue(frames.Value > 0, "no frames flowed, so no pool was built");
+                Assert.IsGreaterThan(0, frames.Value, "no frames flowed, so no pool was built");
                 Assert.IsFalse(allocated.IsEmpty, "the app was never asked to back a buffer");
 
                 // Teardown is what triggers the releases: the pool goes away with the stream.
@@ -129,19 +125,23 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
             int[] backed = [.. allocated];
             int[] handedBack = [.. released];
 
-            Assert.IsFalse(
-                handedBack.Length == 0,
+            Assert.IsNotEmpty(
+                handedBack,
                 $"the app backed {backed.Length} buffers and was told to release none of them; "
                     + "a zero-copy sender would hold every GPU allocation for the process lifetime"
             );
 
             // Nothing released that was never backed.
-            var backedSet = backed.ToHashSet();
+            HashSet<int> backedSet = [.. backed];
             foreach (int index in handedBack)
             {
-                Assert.IsTrue(
-                    backedSet.Contains(index),
-                    $"released buffer index {index}, which the app never backed"
+                Assert.Contains(
+                    index,
+                    backedSet,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"released buffer index {index}, which the app never backed"
+                    )
                 );
             }
 
@@ -157,7 +157,9 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
         finally
         {
             foreach (GbmAllocator.Buffer b in buffers)
+            {
                 b.Dispose();
+            }
         }
     }
 
@@ -165,7 +167,7 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
     /// Each triggered publish reaches the consumer, carrying what that cycle wrote.
     /// </summary>
     /// <remarks>
-    /// <see cref="PipeWireVideoOutput.TriggerProcessAndWaitAsync"/> is what a sender uses when it has
+    /// <see cref="PipeWireStream.RunCycleAsync"/> is what a sender uses when it has
     /// one frame ready and needs to know it left - a screen capture pacing itself off its own
     /// compositor rather than off the graph. So the assertion is that the frames arrive and carry
     /// the values those cycles produced, not merely that the wait returned: a wait that completed
@@ -176,7 +178,7 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
     [TestCategory("RequiresDaemon")]
     public async Task EachTriggeredPublish_ReachesTheConsumerWithItsContent()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-trigwait",
@@ -184,7 +186,7 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        var filled = 0;
+        int filled = 0;
 
         await using var output = new PipeWireVideoOutput(
             ctx,
@@ -195,33 +197,41 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
             30
         );
 
-        output.FillFrame += (_, pixels, stride, width, height, _) =>
+        output.FillFrame = buffer =>
         {
             // Every byte of the frame carries this cycle's number, so a consumer can say which
             // publish it is looking at and whether the whole frame was written.
             byte tag = (byte)(Interlocked.Increment(ref filled) & 0xFF);
-            for (var y = 0; y < height; y++)
-                pixels.Slice(y * stride, width * 4).Fill(tag);
+            for (int y = 0; y < buffer.Height; y++)
+            {
+                buffer.Pixels.Slice(y * buffer.Stride, buffer.Width * 4).Fill(tag);
+            }
+
             return true;
         };
 
         // A self-paced sender asks to drive, as upstream's video-src does; a follower's triggers
         // never report completion, whatever the caller waits for.
-        output.Connect(options: new() { AutoConnect = false, Driver = true });
+        output.Connect(
+            options: new() { AutoConnect = false, Driver = true },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
         var tags = new Collected<byte>();
-        var torn = 0;
+        int torn = 0;
 
         await using var capture = new PipeWireVideoCapture(ctx, "pwnet-trigwait-sink");
         capture.FrameReady += (_, f) =>
         {
             if (f.Pixels.IsEmpty)
+            {
                 return;
+            }
 
             byte tag = f.Pixels[0];
-            for (var y = 0; y < f.Height; y++)
+            for (int y = 0; y < f.Height; y++)
             {
                 ReadOnlySpan<byte> row = f.Pixels.Slice(y * f.Stride, f.Width * 4);
                 foreach (byte b in row)
@@ -237,17 +247,26 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
             lock (tags)
             {
                 if (tags.Count < 64)
+                {
                     tags.Add(tag);
+                }
             }
         };
 
-        capture.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [PixelFormat.Bgra] });
+        capture.Connect(
+            PipeWireTarget.Id(nodeId),
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         // The driver role is assigned with no event to wait on, and a self-paced driver has no
         // cycle until it is triggered: read until it is reported.
-        for (var i = 0; i < 100 && !output.IsDriving; i++)
-            await Task.Delay(50, cts.Token);
+        for (int i = 0; i < 100 && !output.IsDriving; i++)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, cts.Token);
+        }
+
         Assert.IsTrue(
             output.IsDriving,
             "the daemon never made the driver-flagged output the graph's driver"
@@ -256,20 +275,25 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
         int before = Volatile.Read(ref filled);
         int tagsBefore;
         lock (tags)
+        {
             tagsBefore = tags.Count;
+        }
 
-        const int triggers = 8;
-        for (var i = 0; i < triggers; i++)
+        const int Triggers = 8;
+        for (int i = 0; i < Triggers; i++)
         {
             int filledBefore = Volatile.Read(ref filled);
             int seenBefore;
             lock (tags)
+            {
                 seenBefore = tags.Count;
+            }
+
             try
             {
                 await output
-                    .TriggerProcessAndWaitAsync(cts.Token)
-                    .WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+                    .RunCycleAsync(cts.Token)
+                    .WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token);
             }
             catch (TimeoutException)
             {
@@ -279,13 +303,22 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
                 // report was lost.
                 int seenAfter;
                 lock (tags)
+                {
                     seenAfter = tags.Count;
+                }
+
                 string state =
-                    $"trigger {i}: fills {Volatile.Read(ref filled) - filledBefore}, "
-                    + $"frames delivered {seenAfter - seenBefore}, driving {output.IsDriving}";
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"trigger {i}: fills {Volatile.Read(ref filled) - filledBefore}, "
+                    )
+                    + string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"frames delivered {seenAfter - seenBefore}, driving {output.IsDriving}"
+                    );
                 bool retried = await output
-                    .TriggerProcessAndWaitAsync(cts.Token)
-                    .WaitAsync(TimeSpan.FromSeconds(5), cts.Token)
+                    .RunCycleAsync(cts.Token)
+                    .WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System, cts.Token)
                     .ContinueWith(t => t.IsCompletedSuccessfully, TaskScheduler.Default);
                 Assert.Fail(
                     $"a triggered cycle never reported completion ({state}); "
@@ -295,24 +328,31 @@ public sealed class TransportLifetimeTests : PipeWireTestBase
         }
 
         // The last triggered frame is still on its way to the consumer.
-        _ = await tags.Reaching(tagsBefore + triggers).Within(TimeSpan.FromSeconds(2), cts.Token);
+        _ = await tags.Reaching(tagsBefore + Triggers).Within(TimeSpan.FromSeconds(2), cts.Token);
 
         byte[] seen;
         lock (tags)
+        {
             seen = [.. tags];
+        }
 
         Assert.AreEqual(0, Volatile.Read(ref torn), "a frame arrived only partly written");
 
-        Assert.IsTrue(
-            Volatile.Read(ref filled) - before >= triggers,
-            $"{triggers} triggered waits produced only {Volatile.Read(ref filled) - before} publishes"
+        Assert.IsGreaterThanOrEqualTo(
+            Triggers,
+            Volatile.Read(ref filled) - before,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{Triggers} triggered waits produced only {Volatile.Read(ref filled) - before} publishes"
+            )
         );
 
-        Assert.IsTrue(seen.Length > 0, "the triggered publishes never reached the consumer");
+        Assert.IsNotEmpty(seen, "the triggered publishes never reached the consumer");
 
         // The values the consumer saw are ones the producer actually wrote.
-        Assert.IsTrue(
-            seen.Distinct().Count() > 1,
+        Assert.IsGreaterThan(
+            1,
+            seen.Distinct().Count(),
             "every triggered frame carried the same value, so the consumer saw one buffer repeatedly"
         );
 

@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
 
 namespace PipeWire.NET;
 
@@ -22,6 +21,8 @@ namespace PipeWire.NET;
 [SupportedOSPlatform("linux")]
 public static class PipeWireLog
 {
+    // SAFETY: the function takes a number.
+
     /// <summary>Sets how much the native library logs to stderr.</summary>
     /// <param name="level">The level to set.</param>
     /// <remarks>
@@ -38,6 +39,9 @@ public static class PipeWireLog
         if (level is < PipeWireLogLevel.None or > PipeWireLogLevel.Trace)
             throw new ArgumentOutOfRangeException(nameof(level));
 
-        Native.pw_log_set_level((int)level);
+        unsafe
+        {
+            Native.pw_log_set_level((int)level);
+        }
     }
 }

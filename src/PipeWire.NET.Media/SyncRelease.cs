@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+
 namespace PipeWire.NET.Media;
 
 /// <summary>
@@ -19,16 +22,20 @@ namespace PipeWire.NET.Media;
 /// <c>UNSCHEDULED_RELEASE</c> set, so the producer does not wait for a release nobody can send.
 /// </para>
 /// <para>
-/// A value type so that retaining a borrowed frame stays allocation-free. It is moved between slots
-/// rather than copied, and whoever holds it signals it exactly once.
+/// It is moved and not copied: whoever has it signals it exactly once.
 /// </para>
 /// </remarks>
+[StructLayout(LayoutKind.Auto)]
 internal readonly struct SyncRelease
 {
     // 0 is "nothing promised", which is what default(SyncRelease) must mean.
-    private const byte None = 0,
-        Syncobj = 1,
-        Eventfd = 2;
+    private const byte None = 0;
+
+    // 0 is "nothing promised", which is what default(SyncRelease) must mean.
+    private const byte Syncobj = 1;
+
+    // 0 is "nothing promised", which is what default(SyncRelease) must mean.
+    private const byte Eventfd = 2;
 
     private readonly byte _kind;
     private readonly uint _handle;
@@ -43,7 +50,7 @@ internal readonly struct SyncRelease
         _point = point;
     }
 
-    /// <summary>Whether there is a release still to signal.</summary>
+    /// <summary>Gets a value indicating whether there is a release still to signal.</summary>
     internal bool IsPending => _kind != None;
 
     /// <summary>
@@ -53,7 +60,9 @@ internal readonly struct SyncRelease
     internal static SyncRelease For(int releaseFd, ulong point)
     {
         if (releaseFd < 0 || point == 0)
+        {
             return default;
+        }
 
         return SyncTimeline.Classify(releaseFd, out uint handle, out _) switch
         {
@@ -62,6 +71,14 @@ internal readonly struct SyncRelease
             _ => default,
         };
     }
+
+    /// <summary>The same promise for a kept frame, whose stream can close its descriptors before it is read.</summary>
+    /// <param name="memory">The memory of the frame.</param>
+    [SupportedOSPlatform("linux")]
+    internal SyncRelease Through(BufferMemory memory) =>
+        _kind == Eventfd
+            ? new SyncRelease(Eventfd, 0, memory.DescriptorFor(_eventFd), _point)
+            : this;
 
     /// <summary>Signals the release and lets go of the handle. Call once, on a value that was moved out.</summary>
     /// <returns>

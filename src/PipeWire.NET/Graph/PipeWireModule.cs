@@ -10,57 +10,31 @@ namespace PipeWire.NET.Graph;
 /// that factory here" and little else.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed record PipeWireModule : IPipeWireObject
+public sealed record PipeWireModule : PipeWireObject
 {
     internal PipeWireModule(
-        uint Id,
-        PipeWirePermissions Permissions,
-        uint InterfaceVersion,
-        string? ModuleName,
-        string? Description,
-        string? Author,
-        string? ModuleVersion,
-        PipeWireProperties? Properties = null
+        uint id,
+        PipeWirePermissions permissions,
+        uint interfaceVersion,
+        PipeWireProperties properties
     )
-    {
-        this.Properties = Properties ?? PipeWireProperties.Empty;
-        this.ObjectSerial = this.Properties.Serial;
-        this.Id = Id;
-        this.Permissions = Permissions;
-        this.InterfaceVersion = InterfaceVersion;
-        this.ModuleName = ModuleName;
-        this.Description = Description;
-        this.Author = Author;
-        this.ModuleVersion = ModuleVersion;
-    }
-
-    /// <inheritdoc/>
-    public uint Id { get; }
-
-    /// <inheritdoc/>
-    public PipeWireObjectKind Kind => PipeWireObjectKind.Module;
-
-    /// <inheritdoc/>
-    public PipeWirePermissions Permissions { get; }
-
-    /// <inheritdoc/>
-    public uint InterfaceVersion { get; }
-
-    /// <inheritdoc/>
-    public PipeWireProperties Properties { get; }
-
-    /// <inheritdoc/>
-    public ulong? ObjectSerial { get; }
+        : base(id, permissions, interfaceVersion, properties) { }
 
     /// <summary>The library name, such as <c>libpipewire-module-protocol-native</c>.</summary>
-    public string? ModuleName { get; }
+    public string? Name => Properties.Text(PipeWireKeys.ModuleName);
 
     /// <summary>What the module says it does.</summary>
-    public string? Description { get; }
+    public string? Description => Properties.Text(PipeWireKeys.ModuleDescription);
 
     /// <summary>Who wrote it.</summary>
-    public string? Author { get; }
+    public string? Author => Properties.Text(PipeWireKeys.ModuleAuthor);
 
     /// <summary>The version it reports, which need not match the daemon.</summary>
-    public string? ModuleVersion { get; }
+    public string? Version => Properties.Text(PipeWireKeys.ModuleVersion);
+
+    /// <summary>The file the daemon loaded it from; null until <see cref="PipeWireRegistry.ReadDetailsAsync"/>.</summary>
+    public string? FileName { get; internal init; }
+
+    /// <summary>What it was loaded with; null until <see cref="PipeWireRegistry.ReadDetailsAsync"/>, and when it took nothing.</summary>
+    public string? Arguments { get; internal init; }
 }

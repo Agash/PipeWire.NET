@@ -1,6 +1,6 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -27,173 +27,162 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class ControlSurfaceTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
-    private static async Task<(PipeWireContext Context, PipeWireRegistry Registry)> ConnectAsync(
-        string name,
-        CancellationToken cancellationToken
-    )
-    {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return (context, registry);
-    }
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
     [TestMethod]
     public async Task ANodesSupportedFormats_CanBeEnumerated()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-formats",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Formats",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_formats_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+            },
+            cts.Token
+        );
+
+        await using PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
+
+        // An adapter reports the formats it can be configured for. An empty result is a valid
+        // answer for a node that has none, so the contract is "does not fail", not "is not empty".
+        ImmutableArray<SpaObject> formats = await control.EnumerateFormatsAsync(cts.Token);
+
+        foreach (SpaObject format in formats)
         {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Formats")
-                .WithName($"pwnet_formats_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .ExecuteAsync(cts.Token);
-
-            await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-            await control.ReadyAsync(cts.Token);
-
-            // An adapter reports the formats it can be configured for. An empty result is a valid
-            // answer for a node that has none, so the contract is "does not fail", not "is not empty".
-            ImmutableArray<SpaObject> formats = await control.EnumerateFormatsAsync(cts.Token);
-
-            foreach (SpaObject format in formats)
-                Assert.AreEqual(SpaType.ObjectFormat, format.ObjectType);
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+            Assert.AreEqual(SpaType.ObjectFormat, format.ObjectType);
         }
+
+        await registry.DestroyAsync(node.Id, cts.Token);
     }
 
     [TestMethod]
     public async Task TheDefaultAudioSource_CanBeSetToWhatItAlreadyIs()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-defsource",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = ctxSession.Registry;
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cts.Token);
+        if (store is null)
         {
-            PipeWireMetadataProxy? store = registry.BindMetadata("default");
-            if (store is null)
-                Assert.Inconclusive("no session manager, so no default store.");
+            Assert.Inconclusive("no session manager, so no default store.");
+        }
 
-            await using (store)
+        await using (store)
+        {
+            string? current = new PipeWireDefaultDevices(store).AudioSource;
+            if (current is null)
             {
-                await store.ReadyAsync(cts.Token);
-
-                string? current = store.DefaultAudioSource?.NameValue;
-                if (current is null)
-                    Assert.Inconclusive("this session has no default audio source.");
-
-                // Writing back the value it already holds: the write path runs, the session does not
-                // move. The daemon sends no echo for a no-op change, which is why this asserts the
-                // cache rather than waiting for an event.
-                await store.SetDefaultAudioSourceAsync(current!, cts.Token);
-
-                Assert.AreEqual(
-                    current,
-                    store.DefaultAudioSource?.NameValue,
-                    "rewriting the default source must leave it where it was"
-                );
+                Assert.Inconclusive("this session has no default audio source.");
             }
+
+            // Writing back the value it already holds: the write path runs, the session does not
+            // move. The daemon sends no echo for a no-op change, which is why this asserts the
+            // cache rather than waiting for an event.
+            await new PipeWireDefaultDevices(store).SetAudioSourceAsync(current, cts.Token);
+
+            Assert.AreEqual(
+                current,
+                new PipeWireDefaultDevices(store).AudioSource,
+                "rewriting the default source must leave it where it was"
+            );
         }
     }
 
     [TestMethod]
     public async Task AStoreAndAClientControl_RefuseWorkAfterDisposal()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-disposed",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = ctxSession.Registry;
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cts.Token);
+        if (store is null)
         {
-            PipeWireMetadataProxy? store = registry.BindMetadata("default");
-            if (store is null)
-                Assert.Inconclusive("no session manager, so no default store.");
-
-            await store!.DisposeAsync();
-
-            // ClearAsync empties a store the whole session shares, so it is checked only to the
-            // point of its guard - calling it for real would take the session's defaults with it.
-            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
-                await store.ClearAsync(cts.Token)
-            );
-            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
-                await store.SetAsync("k", "v", cancellationToken: cts.Token)
-            );
-
-            PipeWireClient? self = registry.Current.Clients.FirstOrDefault();
-            if (self is null)
-                Assert.Inconclusive("the registry reported no clients.");
-
-            PipeWireClientProxy client = registry.BindClient(self!.Id);
-            await client.DisposeAsync();
-
-            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
-                await client.UpdatePropertiesAsync(
-                    new Dictionary<string, string> { ["k"] = "v" },
-                    cts.Token
-                )
-            );
+            Assert.Inconclusive("no session manager, so no default store.");
         }
+
+        await store.DisposeAsync();
+
+        // ClearAsync empties a store the whole session shares, so it is checked only to the
+        // point of its guard - calling it for real would take the session's defaults with it.
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
+            await store.ClearAsync(cts.Token)
+        );
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
+            await store.SetAsync("k", "v", cancellationToken: cts.Token)
+        );
+
+        PipeWireClient? self = registry.Current.Clients.FirstOrDefault();
+        if (self is null)
+        {
+            Assert.Inconclusive("the registry reported no clients.");
+        }
+
+        PipeWireClientProxy client = await registry.BindAsync(self, cts.Token);
+        await client.DisposeAsync();
+
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
+            await client.UpdatePropertiesAsync(
+                new Dictionary<string, string> { ["k"] = "v" },
+                cts.Token
+            )
+        );
     }
 
     [TestMethod]
     public async Task UpdatingPermissionsWithNothingToApply_IsRejectedBeforeItReachesTheDaemon()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-perms",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        PipeWireClient? self = registry.Current.Clients.FirstOrDefault();
+        if (self is null)
         {
-            PipeWireClient? self = registry.Current.Clients.FirstOrDefault();
-            if (self is null)
-                Assert.Inconclusive("the registry reported no clients.");
-
-            await using PipeWireClientProxy client = registry.BindClient(self!.Id);
-
-            // Reducing a real client's permissions can cut off the connection that would restore
-            // them, so only the argument guard is driven here.
-            await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-                await client.UpdatePermissionsAsync(
-                    ReadOnlyMemory<PipeWireObjectPermission>.Empty,
-                    cts.Token
-                )
-            );
+            Assert.Inconclusive("the registry reported no clients.");
         }
+
+        await using PipeWireClientProxy client = await registry.BindAsync(self, cts.Token);
+
+        // Reducing a real client's permissions can cut off the connection that would restore
+        // them, so only the argument guard is driven here.
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+            await client.UpdatePermissionsAsync(default, cts.Token)
+        );
     }
 
     [TestMethod]
     public async Task TheContextLock_IsHandedOutWhileOpenAndRefusedOnceDisposed()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         var ctx = new PipeWireContext("pwnet-lock", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
 
-        Assert.IsTrue(ctx.TryLock(out PipeWireContext.LoopLock granted));
+        Assert.IsTrue(ctx.TryLock(out PipeWireLoopLock granted));
         granted.Dispose();
 
         using (ctx.Lock())
         {
             // Recursive: the loop's mutex is, and the library relies on it - a write issued inside a
             // round-trip takes the lock the round-trip is already holding.
-            Assert.IsTrue(ctx.TryLock(out PipeWireContext.LoopLock nested));
+            Assert.IsTrue(ctx.TryLock(out PipeWireLoopLock nested));
             nested.Dispose();
         }
 
@@ -212,74 +201,82 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
         // 1.0.5 emits the current volume as the first subscribed event where 1.6.8 emits only
         // the change, so this expectation only holds where the daemon behaves the newer way.
         SessionGates.RequireDaemonAtLeast(1, 6, 8);
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-subscribe",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Subscribe")
-                .WithName($"pwnet_sub_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithoutRestoredProps()
-                .ExecuteAsync(cts.Token);
-
-            await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-            await control.ReadyAsync(cts.Token);
-
-            control.SubscribeParameters(SpaParamType.Props);
-            CollectionAssert.AreEqual(
-                new[] { SpaParamType.Props },
-                control.SubscribedParameters.ToArray()
-            );
-
-            // Completed by the event that carries the value written below, not by whichever Props
-            // object arrives first. The subscription and the eight enumerations below share one
-            // event, so latching the first one can capture a read's answer - the volume before the
-            // write - and report it as the change. Waiting for the written value still fails if no
-            // event ever carries it, which is the property under test.
-            var changed = new TaskCompletionSource<SpaObject>(
-                TaskCreationOptions.RunContinuationsAsynchronously
-            );
-            control.ParameterChanged += (_, value) =>
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Subscribe",
+            new()
             {
-                if (
-                    value.ObjectType == SpaType.ObjectProps
-                    && value[SpaProp.Volume] is SpaFloat v
-                    && Math.Abs(v.Value - 0.5f) < 0.0001f
-                )
-                {
-                    changed.TrySetResult(value);
-                }
-            };
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_sub_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+                RestoresVolume = false,
+            },
+            cts.Token
+        );
 
-            // No writer is active, so every concurrent read must file under its own key and all
-            // must describe the same state.
-            Task<ImmutableArray<SpaObject>>[] reads = Enumerable
+        await using PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
+
+        control.SubscribeParameters(SpaParamType.Props);
+        Assert.AreSequenceEqual([SpaParamType.Props], control.SubscribedParameters);
+
+        // Completed by the event that carries the value written below, not by whichever Props
+        // object arrives first. The subscription and the eight enumerations below share one
+        // event, so latching the first one can capture a read's answer - the volume before the
+        // write - and report it as the change. Waiting for the written value still fails if no
+        // event ever carries it, which is the property under test.
+        var changed = new TaskCompletionSource<SpaObject>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        control.ParameterChanged += (_, value) =>
+        {
+            if (
+                value.ObjectType == SpaType.ObjectProps
+                && value[SpaProp.Volume] is SpaFloat v
+                && Math.Abs(v.Value - 0.5f) < 0.0001f
+            )
+            {
+                changed.TrySetResult(value);
+            }
+        };
+
+        // No writer is active, so every concurrent read must file under its own key and all
+        // must describe the same state.
+        Task<ImmutableArray<SpaObject>>[] reads =
+        [
+            .. Enumerable
                 .Range(0, 8)
                 .Select(_ =>
                     control.EnumerateParametersAsync(
                         SpaParamType.Props,
                         cancellationToken: cts.Token
                     )
-                )
-                .ToArray();
-            ImmutableArray<SpaObject>[] results = await Task.WhenAll(reads);
-            foreach (ImmutableArray<SpaObject> result in results)
-                CollectionAssert.AreEqual(results[0].ToArray(), result.ToArray());
-
-            await control.SetVolumeAsync(0.5f, cts.Token);
-
-            SpaObject update = await changed.Task.WaitAsync(TimeSpan.FromSeconds(15), cts.Token);
-            Assert.AreEqual(0.5f, (update[SpaProp.Volume] as SpaFloat)?.Value);
-
-            control.UnsubscribeParameters();
-            Assert.AreEqual(0, control.SubscribedParameters.Length);
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+                ),
+        ];
+        ImmutableArray<SpaObject>[] results = await Task.WhenAll(reads);
+        foreach (ImmutableArray<SpaObject> result in results)
+        {
+            Assert.AreSequenceEqual(results[0], result);
         }
+
+        await control.SetVolumeAsync(0.5f, cts.Token);
+
+        SpaObject update = await changed.Task.WaitAsync(
+            TimeSpan.FromSeconds(15),
+            TimeProvider.System,
+            cts.Token
+        );
+        Assert.AreEqual(new SpaFloat(0.5f), update[SpaProp.Volume]);
+
+        control.UnsubscribeParameters();
+        Assert.IsEmpty(control.SubscribedParameters);
+
+        await registry.DestroyAsync(node.Id, cts.Token);
     }
 
     [TestMethod]
@@ -287,56 +284,56 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     {
         // Every argument guard on the node surface: none of these may reach the daemon, so all
         // of them are checked against a node that is otherwise fully usable.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-nodeguards",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Guards")
-                .WithName($"pwnet_guards_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithoutRestoredProps()
-                .ExecuteAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Guards",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_guards_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+                RestoresVolume = false,
+            },
+            cts.Token
+        );
 
-            await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-            await control.ReadyAsync(cts.Token);
+        await using PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
 
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => control.SetVolumeAsync(-1f));
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
-                control.SetVolumeAsync(float.NaN)
-            );
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            control.SetVolumeAsync(-1f, TestContext.CancellationToken)
+        );
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            control.SetVolumeAsync(float.NaN, TestContext.CancellationToken)
+        );
 
-            await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
-                await control.SetPortConfigAsync(null!, cts.Token)
-            );
-            await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
-                await control.SetProcessLatencyAsync(null!, cts.Token)
-            );
-            await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
-                await control.SetTagAsync(null!, cts.Token)
-            );
+        // ! Refusing null is what is tested.
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
+            await control.SetPortConfigAsync(null!, cts.Token)
+        );
+        // ! Refusing null is what is tested.
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
+            await control.SetProcessLatencyAsync(null!, cts.Token)
+        );
+        // ! Refusing null is what is tested.
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
+            await control.SetTagAsync(null!, cts.Token)
+        );
 
-            // Both channel-volume overloads reach the daemon: unchecked writes verbatim, checked
-            // writes against the map and the current volumes.
-            await control.SetChannelVolumesAsync(
-                new float[] { 0.5f, 0.5f },
-                matchChannelMap: false,
-                cts.Token
-            );
-            await control.SetChannelVolumesAsync(
-                new float[] { 0.5f, 0.5f },
-                matchChannelMap: true,
-                cts.Token
-            );
+        // Both channel-volume overloads reach the daemon: unchecked writes verbatim, checked
+        // writes against the map and the current volumes.
+        await control.SetChannelVolumesAsync([0.5f, 0.5f], matchChannelMap: false, cts.Token);
+        await control.SetChannelVolumesAsync([0.5f, 0.5f], matchChannelMap: true, cts.Token);
 
-            ImmutableArray<float> volumes = await control.GetChannelVolumesAsync(cts.Token);
-            CollectionAssert.AreEqual(new[] { 0.5f, 0.5f }, volumes.ToArray());
+        ImmutableArray<float> volumes = await control.GetChannelVolumesAsync(cts.Token);
+        Assert.AreSequenceEqual([0.5f, 0.5f], volumes);
 
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-        }
+        await registry.DestroyAsync(node.Id, cts.Token);
     }
 
     [TestMethod]
@@ -344,17 +341,20 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     {
         // Disposal here does no I/O, so the synchronous form must tear down exactly what the
         // asynchronous one does.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         var ctx = new PipeWireContext("pwnet-syncdispose", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
         var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
 
-        PipeWireMetadataProxy? store = registry.BindMetadata("settings");
-        store?.Dispose();
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("settings", cts.Token);
+        if (store is not null)
+        {
+            await store.DisposeAsync();
+        }
 
-        registry.Dispose();
+        await registry.DisposeAsync();
         await ctx.DisposeAsync();
 
         Assert.IsTrue(ctx.IsDisposed, "the context did not report itself disposed");
@@ -365,27 +365,26 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     {
         // A default stored by an empty name would drift onto whatever the daemon picks, so the
         // empty case is refused here rather than written.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-defguards",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = ctxSession.Registry;
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cts.Token);
+        if (store is null)
         {
-            PipeWireMetadataProxy? store = registry.BindMetadata("default");
-            if (store is null)
-                Assert.Inconclusive("no session manager, so no default store.");
+            Assert.Inconclusive("no session manager, so no default store.");
+        }
 
-            await using (store)
-            {
-                await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-                    await store!.SetDefaultAudioSinkAsync("", cts.Token)
-                );
-                await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-                    await store!.SetDefaultAudioSourceAsync("", cts.Token)
-                );
-            }
+        await using (store)
+        {
+            await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+                await new PipeWireDefaultDevices(store).SetAudioSinkAsync("", cts.Token)
+            );
+            await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+                await new PipeWireDefaultDevices(store).SetAudioSourceAsync("", cts.Token)
+            );
         }
     }
 
@@ -401,64 +400,57 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     /// locally - which is all an idempotence check would prove.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task RetaggingAConnection_ReachesTheDaemonAndComesBack()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         const string Before = "pwnet-retag";
         const string After = "pwnet retagged client";
 
-        (PipeWireContext ctx, PipeWireRegistry reg) = await ConnectAsync(Before, cts.Token);
-
-        await using (ctx)
-        await using (reg)
-        {
-            // This process's own client, found by the name the context connected under.
-            PipeWireClient own = await reg.WaitForAsync(
-                    g =>
-                        g.Clients.FirstOrDefault(c =>
-                            c.Properties.TryGetValue(PipeWireKeys.PW_KEY_APP_NAME, out string? v)
-                            && v == Before
-                        ),
-                    cts.Token
-                )
-                .OrFail($"no client in the graph is this process (application.name '{Before}')");
-
-            await using PipeWireClientProxy client = reg.BindClient(own.Id);
-            await client.ReadyAsync(cts.Token);
-
-            Assert.AreEqual(
-                Before,
-                client.Properties.TryGetValue(PipeWireKeys.PW_KEY_APP_NAME, out string? initial)
-                    ? initial
-                    : null,
-                "the bound client did not report the name it connected under"
-            );
-
-            Assert.IsTrue(
-                ctx.UpdateProperties(
-                    new Dictionary<string, string> { [PipeWireKeys.PW_KEY_APP_NAME] = After }
-                ) > 0,
-                "the new application.name changed nothing, so it was never stored"
-            );
-
-            // The info event that carries the new name to the proxy also updates the graph, which
-            // is when this is checked again.
-            bool Renamed() =>
-                client.Properties.TryGetValue(PipeWireKeys.PW_KEY_APP_NAME, out string? now)
-                && now == After;
-            if (
-                await reg.WaitUntilAsync(_ => Renamed(), cts.Token)
-                    .Within(TimeSpan.FromSeconds(5), cts.Token)
+        await using GraphSession session = await GraphSession.ConnectAsync(Before, cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
+        // This process's own client, found by the name the context connected under.
+        PipeWireClient own = await reg.WaitForAsync(
+                g =>
+                    g.Clients.FirstOrDefault(c =>
+                        c.Properties.TryGetValue(PipeWireKeys.AppName, out string? v) && v == Before
+                    ),
+                cts.Token
             )
-                return;
+            .OrFail($"no client in the graph is this process (application.name '{Before}')");
 
-            Assert.Fail(
-                "the daemon never sent the retagged application.name back on the client's info event"
-            );
+        await using PipeWireClientProxy client = await reg.BindAsync(own, cts.Token);
+
+        Assert.AreEqual(
+            Before,
+            client.Properties.TryGetValue(PipeWireKeys.AppName, out string? initial)
+                ? initial
+                : null,
+            "the bound client did not report the name it connected under"
+        );
+
+        Assert.IsGreaterThan(
+            0,
+            ctx.UpdateProperties(new Dictionary<string, string> { [PipeWireKeys.AppName] = After }),
+            "the new application.name changed nothing, so it was never stored"
+        );
+
+        // The info event that carries the new name to the proxy also updates the graph, which
+        // is when this is checked again.
+        bool Renamed() =>
+            client.Properties.TryGetValue(PipeWireKeys.AppName, out string? now) && now == After;
+        if (
+            await reg.WaitUntilAsync(_ => Renamed(), cts.Token)
+                .Within(TimeSpan.FromSeconds(5), cts.Token)
+        )
+        {
+            return;
         }
+
+        Assert.Fail(
+            "the daemon never sent the retagged application.name back on the client's info event"
+        );
     }
 
     /// <summary>A client's permissions can be read back, not only written.</summary>
@@ -469,48 +461,41 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     /// returns something.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task AClientsPermissions_CanBeReadBack()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry reg) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-perm-read",
             cts.Token
         );
+        PipeWireRegistry reg = session.Registry;
+        PipeWireClient own = await reg.WaitForAsync(
+                g =>
+                    g.Clients.FirstOrDefault(c =>
+                        c.Properties.TryGetValue(PipeWireKeys.AppName, out string? v)
+                        && v == "pwnet-perm-read"
+                    ),
+                cts.Token
+            )
+            .OrFail("no client in the graph is this process");
 
-        await using (ctx)
-        await using (reg)
-        {
-            PipeWireClient own = await reg.WaitForAsync(
-                    g =>
-                        g.Clients.FirstOrDefault(c =>
-                            c.Properties.TryGetValue(PipeWireKeys.PW_KEY_APP_NAME, out string? v)
-                            && v == "pwnet-perm-read"
-                        ),
-                    cts.Token
-                )
-                .OrFail("no client in the graph is this process");
+        await using PipeWireClientProxy client = await reg.BindAsync(own, cts.Token);
 
-            await using PipeWireClientProxy client = reg.BindClient(own.Id);
-            await client.ReadyAsync(cts.Token);
+        ImmutableArray<PipeWireObjectPermission> permissions = await client.GetPermissionsAsync(
+            cancellationToken: cts.Token
+        );
 
-            ImmutableArray<PipeWireObjectPermission> permissions = await client.GetPermissionsAsync(
-                cancellationToken: cts.Token
-            );
+        Assert.IsFalse(
+            permissions.IsDefaultOrEmpty,
+            "the daemon answered with no permission entries at all"
+        );
 
-            Assert.IsFalse(
-                permissions.IsDefaultOrEmpty,
-                "the daemon answered with no permission entries at all"
-            );
+        // Reading twice in a row has to work: the waiter is per-call and must be cleared.
+        ImmutableArray<PipeWireObjectPermission> again = await client.GetPermissionsAsync(
+            cancellationToken: cts.Token
+        );
 
-            // Reading twice in a row has to work: the waiter is per-call and must be cleared.
-            ImmutableArray<PipeWireObjectPermission> again = await client.GetPermissionsAsync(
-                cancellationToken: cts.Token
-            );
-
-            Assert.AreEqual(permissions.Length, again.Length, "a second read answered differently");
-        }
+        Assert.HasCount(permissions.Length, again, "a second read answered differently");
     }
 
     /// <summary>A proxy is told when the daemon destroys the object behind it.</summary>
@@ -521,40 +506,31 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     /// this test does not use, precisely because the point is the proxy's own signal.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task AProxyWhoseObjectIsDestroyed_IsToldAboutIt()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry reg) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-removed",
             cts.Token
         );
+        PipeWireRegistry reg = session.Registry;
+        PipeWireNode node = await reg.CreateVirtualSinkAsync(
+            "pwnet removed probe",
+            cancellationToken: cts.Token
+        );
 
-        await using (ctx)
-        await using (reg)
-        {
-            PipeWireNode node = await reg.CreateVirtualSinkAsync(
-                "pwnet removed probe",
-                cancellationToken: cts.Token
-            );
+        await using PipeWireNodeProxy proxy = await reg.BindAsync(node, cts.Token);
 
-            await using PipeWireNodeProxy proxy = reg.BindNode(node.NodeId);
-            await proxy.ReadyAsync(cts.Token);
+        var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        proxy.Removed += (_, _) => removed.TrySetResult();
 
-            var removed = new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously
-            );
-            proxy.Removed += () => removed.TrySetResult();
+        Assert.IsFalse(proxy.IsRemoved, "a live proxy reported its object as removed");
 
-            Assert.IsFalse(proxy.IsRemoved, "a live proxy reported its object as removed");
+        await reg.DestroyAsync(node.Id, cts.Token);
 
-            await reg.DestroyGlobalAsync(node.NodeId, cts.Token);
+        await removed.Task.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token);
 
-            await removed.Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
-
-            Assert.IsTrue(proxy.IsRemoved, "the proxy raised Removed but does not report it");
-        }
+        Assert.IsTrue(proxy.IsRemoved, "the proxy raised Removed but does not report it");
     }
 
     /// <summary>The disconnect signal is readable and starts clear.</summary>
@@ -565,29 +541,23 @@ public sealed class ControlSurfaceTests : PipeWireTestBase
     /// until this session.
     /// </remarks>
     [TestMethod]
-    [TestCategory("Integration")]
-    [TestCategory("RequiresDaemon")]
     public async Task AHealthyConnection_ReportsNoFaultAndAcceptsALostHandler()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry reg) = await ConnectAsync("pwnet-fault", cts.Token);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-fault",
+            cts.Token
+        );
+        PipeWireContext ctx = session.Context;
+        int seen = 0;
+        void OnLost(object? sender, PipeWireConnectionClosedException e) =>
+            Interlocked.Increment(ref seen);
 
-        await using (ctx)
-        await using (reg)
-        {
-            var seen = 0;
-            void OnLost(PipeWireConnectionClosedException _) => Interlocked.Increment(ref seen);
+        ctx.ConnectionLost += OnLost;
 
-            ctx.ConnectionLost += OnLost;
+        Assert.IsNull(ctx.ConnectionFault, "a healthy connection reported a fault");
+        Assert.AreEqual(0, Volatile.Read(ref seen), "ConnectionLost fired on a healthy connection");
 
-            Assert.IsNull(ctx.ConnectionFault, "a healthy connection reported a fault");
-            Assert.AreEqual(
-                0,
-                Volatile.Read(ref seen),
-                "ConnectionLost fired on a healthy connection"
-            );
-
-            ctx.ConnectionLost -= OnLost;
-        }
+        ctx.ConnectionLost -= OnLost;
     }
 }

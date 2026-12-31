@@ -1,56 +1,42 @@
-using PipeWire.NET.Spa;
-
 namespace PipeWire.NET.Graph;
 
-/// <summary>The latency a port reports for one direction, as the graph has settled it.</summary>
+/// <summary>The latency a port reports for one direction.</summary>
 /// <remarks>
-/// Three units for the same quantity, and they are not interchangeable. The nanosecond figures are
-/// the only ones meaningful on their own; the quantum and rate figures are relative to the graph's
-/// current quantum and sample rate, so they change meaning when the graph reconfigures. A caller
-/// showing a number to a person wants <see cref="MinNs"/> and <see cref="MaxNs"/>.
-/// <para>
-/// Reported per direction, so the latency of a path is the sum along it rather than any single
-/// port's figure.
-/// </para>
+/// Three parts that add up: some in quantums of the graph, some in samples at its rate and some in time. The first two change
+/// with the settings of the graph. The latency of a path is the sum of what its ports report.
 /// </remarks>
-/// <param name="Direction">Which side of the port this describes.</param>
-/// <param name="MinQuantum">Minimum latency as a fraction of the graph quantum.</param>
-/// <param name="MaxQuantum">Maximum latency as a fraction of the graph quantum.</param>
-/// <param name="MinRate">Minimum latency in samples at the graph rate.</param>
-/// <param name="MaxRate">Maximum latency in samples at the graph rate.</param>
-/// <param name="MinNs">Minimum latency in nanoseconds.</param>
-/// <param name="MaxNs">Maximum latency in nanoseconds.</param>
+/// <param name="Direction">Which side of the port this is about.</param>
+/// <param name="MinQuantum">The least latency in quantums of the graph.</param>
+/// <param name="MaxQuantum">The most.</param>
+/// <param name="MinSamples">The least latency in samples at the rate of the graph.</param>
+/// <param name="MaxSamples">The most.</param>
+/// <param name="MinTime">The least latency as time.</param>
+/// <param name="MaxTime">The most.</param>
 public sealed record PipeWireLatency(
     SpaDirection Direction,
-    float MinQuantum,
-    float MaxQuantum,
-    int MinRate,
-    int MaxRate,
-    long MinNs,
-    long MaxNs
+    float MinQuantum = 0f,
+    float MaxQuantum = 0f,
+    int MinSamples = 0,
+    int MaxSamples = 0,
+    TimeSpan MinTime = default,
+    TimeSpan MaxTime = default
 )
 {
-    /// <summary>Reads one out of a <c>SPA_PARAM_Latency</c> object, or null if it is not one.</summary>
-    /// <remarks>
-    /// Absent members read as zero rather than refusing the object. A producer sends the units it
-    /// knows and leaves the rest out, so requiring all seven would reject most real pods; zero is
-    /// also what the C helpers leave in an uninitialised <c>spa_latency_info</c>.
-    /// </remarks>
-    public static PipeWireLatency? From(SpaObject? param)
-    {
-        if (param is null || param.ObjectType != SpaType.ObjectParamLatency)
-            return null;
-
-        return new PipeWireLatency(
-            (SpaDirection)Id(param, SpaParamLatency.Direction),
-            Float(param, SpaParamLatency.MinQuantum),
-            Float(param, SpaParamLatency.MaxQuantum),
-            Int(param, SpaParamLatency.MinRate),
-            Int(param, SpaParamLatency.MaxRate),
-            Long(param, SpaParamLatency.MinNs),
-            Long(param, SpaParamLatency.MaxNs)
-        );
-    }
+    /// <summary>Reads a parameter.</summary>
+    /// <param name="param">The parameter.</param>
+    /// <returns>The latency, or null when the parameter is none.</returns>
+    public static PipeWireLatency? From(SpaObject? param) =>
+        param?.ObjectType != SpaType.ObjectParamLatency
+            ? null
+            : new PipeWireLatency(
+                param.Id<SpaDirection>(SpaParamLatency.Direction) ?? 0,
+                param.Float(SpaParamLatency.MinQuantum) ?? 0f,
+                param.Float(SpaParamLatency.MaxQuantum) ?? 0f,
+                param.Int(SpaParamLatency.MinRate) ?? 0,
+                param.Int(SpaParamLatency.MaxRate) ?? 0,
+                Nanoseconds.ToTimeSpan(param.Long(SpaParamLatency.MinNs) ?? 0),
+                Nanoseconds.ToTimeSpan(param.Long(SpaParamLatency.MaxNs) ?? 0)
+            );
 
     /// <summary>This latency as the parameter object the daemon expects.</summary>
     public SpaObject ToParameter() =>
@@ -58,25 +44,21 @@ public sealed record PipeWireLatency(
             SpaType.ObjectParamLatency,
             SpaParamType.Latency,
             [
-                new SpaPodProperty((uint)SpaParamLatency.Direction, 0, new SpaId((uint)Direction)),
-                new SpaPodProperty((uint)SpaParamLatency.MinQuantum, 0, new SpaFloat(MinQuantum)),
-                new SpaPodProperty((uint)SpaParamLatency.MaxQuantum, 0, new SpaFloat(MaxQuantum)),
-                new SpaPodProperty((uint)SpaParamLatency.MinRate, 0, new SpaInt(MinRate)),
-                new SpaPodProperty((uint)SpaParamLatency.MaxRate, 0, new SpaInt(MaxRate)),
-                new SpaPodProperty((uint)SpaParamLatency.MinNs, 0, new SpaLong(MinNs)),
-                new SpaPodProperty((uint)SpaParamLatency.MaxNs, 0, new SpaLong(MaxNs)),
+                new SpaPodProperty(SpaParamLatency.Direction, 0, new SpaId(Direction)),
+                new SpaPodProperty(SpaParamLatency.MinQuantum, 0, new SpaFloat(MinQuantum)),
+                new SpaPodProperty(SpaParamLatency.MaxQuantum, 0, new SpaFloat(MaxQuantum)),
+                new SpaPodProperty(SpaParamLatency.MinRate, 0, new SpaInt(MinSamples)),
+                new SpaPodProperty(SpaParamLatency.MaxRate, 0, new SpaInt(MaxSamples)),
+                new SpaPodProperty(
+                    SpaParamLatency.MinNs,
+                    0,
+                    new SpaLong(Nanoseconds.From(MinTime))
+                ),
+                new SpaPodProperty(
+                    SpaParamLatency.MaxNs,
+                    0,
+                    new SpaLong(Nanoseconds.From(MaxTime))
+                ),
             ]
         );
-
-    private static uint Id(SpaObject o, SpaParamLatency key) =>
-        o[(uint)key] is SpaId v ? v.Value : 0;
-
-    private static float Float(SpaObject o, SpaParamLatency key) =>
-        o[(uint)key] is SpaFloat v ? v.Value : 0f;
-
-    private static int Int(SpaObject o, SpaParamLatency key) =>
-        o[(uint)key] is SpaInt v ? v.Value : 0;
-
-    private static long Long(SpaObject o, SpaParamLatency key) =>
-        o[(uint)key] is SpaLong v ? v.Value : 0L;
 }

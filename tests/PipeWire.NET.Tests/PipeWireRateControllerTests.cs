@@ -1,4 +1,4 @@
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+using System.Globalization;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -11,15 +11,6 @@ namespace PipeWire.NET.Tests;
 [TestClass]
 public sealed class PipeWireRateControllerTests
 {
-    private static PipeWireRateController Tuned(
-        double bandwidth = PipeWireRateController.MinBandwidth
-    )
-    {
-        var dll = new PipeWireRateController();
-        dll.SetBandwidth(bandwidth, period: 1024, rate: 48000);
-        return dll;
-    }
-
     [TestMethod]
     public void AFreshController_AsksForNoCorrection()
     {
@@ -32,12 +23,14 @@ public sealed class PipeWireRateControllerTests
     {
         PipeWireRateController dll = Tuned();
         for (int i = 0; i < 1000; i++)
+        {
             Assert.AreEqual(
                 1.0,
                 dll.Update(0.0),
                 1e-12,
                 $"drifted at cycle {i} with nothing to correct"
             );
+        }
     }
 
     /// <summary>
@@ -51,21 +44,21 @@ public sealed class PipeWireRateControllerTests
     {
         PipeWireRateController dll = Tuned();
 
-        const double target = 4800.0;
-        const double period = 480.0;
+        const double Target = 4800.0;
+        const double Period = 480.0;
         double avail = 4000.0; // starts short by more than a period
         double correction = 1.0;
 
         for (int i = 0; i < 20000; i++)
         {
-            correction = dll.Update(target - avail);
+            correction = dll.Update(Target - avail);
 
             // Produced at the nominal rate, consumed at the corrected one. A correction below 1
             // consumes less than arrives, so a short queue refills.
-            avail += period - (period * correction);
+            avail += Period - (Period * correction);
         }
 
-        Assert.AreEqual(target, avail, 1.0, "the queue never reached its target");
+        Assert.AreEqual(Target, avail, 1.0, "the queue never reached its target");
         Assert.AreEqual(1.0, correction, 1e-3, "the loop settled on a standing rate correction");
     }
 
@@ -78,16 +71,16 @@ public sealed class PipeWireRateControllerTests
     {
         PipeWireRateController dll = Tuned();
 
-        const double target = 4800.0;
-        const double period = 480.0;
+        const double Target = 4800.0;
+        const double Period = 480.0;
         double avail = 5600.0;
 
         for (int i = 0; i < 20000; i++)
         {
-            avail += period - (period * dll.Update(target - avail));
+            avail += Period - (Period * dll.Update(Target - avail));
         }
 
-        Assert.AreEqual(target, avail, 1.0, "the queue never came back down to its target");
+        Assert.AreEqual(Target, avail, 1.0, "the queue never came back down to its target");
     }
 
     /// <summary>
@@ -107,12 +100,26 @@ public sealed class PipeWireRateControllerTests
         for (int i = 0; i < 2000; i++)
         {
             double next = dll.Update(64.0);
-            Assert.IsTrue(next <= previous, $"the correction reversed direction at cycle {i}");
+            Assert.IsLessThanOrEqualTo(
+                previous,
+                next,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the correction reversed direction at cycle {i}"
+                )
+            );
             biggestStep = Math.Max(biggestStep, Math.Abs(next - previous));
             previous = next;
         }
 
-        Assert.IsTrue(biggestStep < 1.0, $"a single cycle moved the correction by {biggestStep}");
+        Assert.IsLessThan(
+            1.0,
+            biggestStep,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"a single cycle moved the correction by {biggestStep}"
+            )
+        );
     }
 
     [TestMethod]
@@ -152,9 +159,13 @@ public sealed class PipeWireRateControllerTests
             wideMoved = Math.Abs(1.0 - wide.Update(64.0));
         }
 
-        Assert.IsTrue(
-            wideMoved > narrowMoved,
-            $"the wider bandwidth should have moved further after 50 cycles: {wideMoved} vs {narrowMoved}"
+        Assert.IsGreaterThan(
+            narrowMoved,
+            wideMoved,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the wider bandwidth should have moved further after 50 cycles: {wideMoved} vs {narrowMoved}"
+            )
         );
     }
 
@@ -163,7 +174,9 @@ public sealed class PipeWireRateControllerTests
     {
         PipeWireRateController dll = Tuned();
         for (int i = 0; i < 200; i++)
+        {
             dll.Update(64.0);
+        }
 
         Assert.AreNotEqual(1.0, dll.Update(64.0), 1e-9);
 
@@ -182,5 +195,14 @@ public sealed class PipeWireRateControllerTests
         var dll = new PipeWireRateController();
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => dll.SetBandwidth(0.05, 0, 48000));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => dll.SetBandwidth(0.05, 1024, 0));
+    }
+
+    private static PipeWireRateController Tuned(
+        double bandwidth = PipeWireRateController.MinBandwidth
+    )
+    {
+        var dll = new PipeWireRateController();
+        dll.SetBandwidth(bandwidth, period: 1024, rate: 48000);
+        return dll;
     }
 }

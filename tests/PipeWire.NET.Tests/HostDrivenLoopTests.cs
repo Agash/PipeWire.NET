@@ -1,6 +1,6 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -14,7 +14,7 @@ namespace PipeWire.NET.Tests;
 /// The point is where callbacks run. By default this library owns a thread and events arrive on it,
 /// so anything touching UI state has to marshal. A host that drives the loop itself gets the events
 /// on its own thread instead - for a GTK application that is <c>g_unix_fd_add</c> over
-/// <see cref="PipeWireContext.LoopDescriptor"/>, and the view model updates without a hop.
+/// <see cref="PipeWireHostLoop.Descriptor"/>, and the view model updates without a hop.
 /// </para>
 /// <para>
 /// What makes it work rather than deadlock is that PipeWire's loop mutex is recursive: the driving
@@ -31,17 +31,6 @@ public sealed partial class HostDrivenLoopTests
 {
     private const short PollIn = 0x001;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PollFd
-    {
-        public int Fd;
-        public short Events;
-        public short Revents;
-    }
-
-    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
-    private static partial int Poll(ref PollFd fds, nuint nfds, int timeout);
-
     /// <summary>
     /// A host that polls the loop descriptor and iterates gets the graph, on its own thread.
     /// </summary>
@@ -54,7 +43,7 @@ public sealed partial class HostDrivenLoopTests
     [TestMethod]
     public async Task AHostThatPumpsTheLoop_ReceivesEventsOnItsOwnThread()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-hostloop",
@@ -66,10 +55,12 @@ public sealed partial class HostDrivenLoopTests
 
         await ctx.StartAsync(cts.Token);
 
-        int fd = ctx.LoopDescriptor;
-        Assert.IsTrue(fd >= 0, "the context exposed no loop descriptor to poll");
+        PipeWireHostLoop? loop = ctx.HostLoop;
+        Assert.IsNotNull(loop);
+        int fd = loop.Descriptor;
+        Assert.IsGreaterThanOrEqualTo(0, fd, "the context exposed no loop descriptor to poll");
 
-        ctx.EnterLoop();
+        loop.Enter();
         try
         {
             await using var reg = new PipeWireRegistry(ctx);
@@ -80,25 +71,29 @@ public sealed partial class HostDrivenLoopTests
 
             // The host's loop: wait on the descriptor, dispatch what is ready. Nothing else is
             // running, so if this stops pumping, nothing arrives.
-            var iterations = 0;
+            int iterations = 0;
             PipeWireGraphSnapshot graph = reg.Current;
 
-            for (var i = 0; i < 600 && !graph.Nodes.Any(); i++)
+            unsafe
             {
-                var pfd = new PollFd { Fd = fd, Events = PollIn };
-                if (Poll(ref pfd, 1, 50) > 0 && (pfd.Revents & PollIn) != 0)
+                for (int i = 0; i < 600 && !graph.Nodes.Any(); i++)
                 {
-                    Assert.IsTrue(ctx.IterateLoop(0) >= 0, "iterating the loop failed");
+                    var pfd = new PollFd { Fd = fd, Events = PollIn };
+                    if (Poll(ref pfd, 1, 50) > 0 && (pfd.Revents & PollIn) != 0)
+                    {
+                        loop.Dispatch();
 
-                    iterations++;
+                        iterations++;
+                    }
+
+                    graph = reg.Current;
+                    cts.Token.ThrowIfCancellationRequested();
                 }
-
-                graph = reg.Current;
-                cts.Token.ThrowIfCancellationRequested();
             }
 
-            Assert.IsTrue(
-                iterations > 0,
+            Assert.IsGreaterThan(
+                0,
+                iterations,
                 "the loop descriptor never signalled, so nothing was pumped"
             );
 
@@ -108,46 +103,96 @@ public sealed partial class HostDrivenLoopTests
             );
 
             // The whole point: the events arrived on the thread that pumped, not a PipeWire one.
-            Assert.IsTrue(callbackThreads.Count > 0, "no graph change was observed at all");
+            Assert.IsNotEmpty(callbackThreads, "no graph change was observed at all");
 
-            CollectionAssert.AreEquivalent(
-                new[] { drivingThread },
-                callbackThreads.ToArray(),
+            Assert.AreSequenceEqual(
+                [drivingThread],
+                [.. callbackThreads],
+                Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder,
                 "events were dispatched on a thread other than the one driving the loop, so a UI "
                     + "host would still have to marshal"
             );
         }
         finally
         {
-            ctx.LeaveLoop();
+            loop.Leave();
         }
     }
 
-    /// <summary>
-    /// The host-driven surface refuses to be used on a context that runs its own thread.
-    /// </summary>
-    /// <remarks>
-    /// Two iterators on one loop race over the poll set. Refusing is the only safe answer, and it
-    /// has to be an exception rather than a silent no-op: a host that thought it was driving would
-    /// otherwise poll a descriptor nothing ever services.
-    /// </remarks>
+    /// <summary>A context with its own thread offers no loop to drive: two threads on one loop would race.</summary>
     [TestMethod]
-    public async Task TheHostDrivenCalls_RefuseAContextThatOwnsItsThread()
+    public void AContextWithItsOwnThread_HasNoHostLoop()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-
-        await using var ctx = new PipeWireContext(
-            "pwnet-hostloop-refuse",
+        using var ctx = new PipeWireContext(
+            "pwnet-hostloop-none",
             ConsoleTestLoggerFactory.Instance
         );
+
+        Assert.IsFalse(ctx.DriveExternally);
+        Assert.IsNull(ctx.HostLoop);
+    }
+
+    /// <summary>A handler runs inside the dispatch, so disposing the context there would free the loop under it.</summary>
+    [TestMethod]
+    public async Task DisposingTheContext_InAHandlerOfADispatch_IsRefused()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
+        await using var ctx = new PipeWireContext(
+            "pwnet-hostloop-dispose",
+            ConsoleTestLoggerFactory.Instance
+        )
+        {
+            DriveExternally = true,
+        };
         await ctx.StartAsync(cts.Token);
+        PipeWireHostLoop? loop = ctx.HostLoop;
+        Assert.IsNotNull(loop);
 
-        Assert.ThrowsExactly<InvalidOperationException>(() => ctx.IterateLoop());
-        Assert.ThrowsExactly<InvalidOperationException>(ctx.EnterLoop);
-        Assert.ThrowsExactly<InvalidOperationException>(ctx.LeaveLoop);
+        loop.Enter();
+        try
+        {
+            await using var registry = new PipeWireRegistry(ctx);
+            Exception? refused = null;
+            registry.GraphChanged += (_, _) =>
+            {
+                try
+                {
+#pragma warning disable MA0045 // The handler is the loop's own call, which is what is tested.
+                    ctx.Dispose();
+#pragma warning restore MA0045
+                }
+                catch (InvalidOperationException ex)
+                {
+                    refused = ex;
+                }
+            };
 
-        // The descriptor is still readable, because polling it is harmless and a caller may want to
-        // know the loop is alive; it is driving it that is refused.
-        Assert.IsTrue(ctx.LoopDescriptor >= 0);
+            for (int i = 0; i < 100; i++)
+            {
+                loop.Dispatch(TimeSpan.FromMilliseconds(100));
+                if (Volatile.Read(ref refused) is not null)
+                {
+                    break;
+                }
+            }
+
+            Assert.IsNotNull(refused, "the context let itself be disposed by its own loop");
+            Assert.IsFalse(ctx.IsDisposed);
+        }
+        finally
+        {
+            loop.Leave();
+        }
+    }
+
+    [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
+    private static unsafe partial int Poll(ref PollFd fds, nuint nfds, int timeout);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd
+    {
+        public int Fd;
+        public short Events;
+        public short Revents;
     }
 }

@@ -1,7 +1,7 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.Versioning;
-using System.Text;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -28,27 +28,7 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class HostileConditionsTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
-    // ------------------------------------------------------------------ lifecycle order
-
-    /// <summary>A small host-memory producer of this library's own, publishing, unrouted.</summary>
-    private static async Task<PipeWireVideoOutput> StartSourceAsync(
-        PipeWireContext ctx,
-        string name,
-        CancellationToken ct
-    )
-    {
-        var output = new PipeWireVideoOutput(ctx, name, 64, 48, [PixelFormat.Bgra], 30);
-        output.FillFrame += (_, pixels, _, _, _, _) =>
-        {
-            pixels.Fill(0x80);
-            return true;
-        };
-        output.Connect(options: new() { AutoConnect = false });
-        await output.WaitForNodeIdAsync(ct);
-        return output;
-    }
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
     /// <summary>
     /// Every accessor on a disposed capture, called anyway. Each has to answer rather than touch
@@ -62,7 +42,7 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [TestMethod]
     public async Task EveryAccessorOnADisposedCapture_AnswersInsteadOfTouchingTheStream()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-hc-disposed",
             ConsoleTestLoggerFactory.Instance
@@ -78,11 +58,14 @@ public sealed class HostileConditionsTests : PipeWireTestBase
             cts.Token
         );
 
-        var capture = new PipeWireVideoCapture(ctx, "pwnet-hc-disposed-consumer");
-        capture.Retention = FrameRetention.Owned;
+        var capture = new PipeWireVideoCapture(ctx, "pwnet-hc-disposed-consumer")
+        {
+            KeepLatestFrame = true,
+        };
         capture.Connect(
             PipeWireTarget.Id(await source.WaitForNodeIdAsync(cts.Token)),
-            new() { PreferredFormats = [PixelFormat.Bgra] }
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
         );
         await capture.DisposeAsync();
 
@@ -91,35 +74,36 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         Assert.IsNull(capture.RateMatch);
         Assert.IsNull(capture.NodeId);
         Assert.IsTrue(capture.Controls.IsEmpty);
-        Assert.IsNull(capture.GetControl(0));
+        Assert.IsNull(capture.GetControl(SpaProp.Volume));
 
-        // Pulling: nothing retained, in either form.
-        Assert.IsFalse(capture.TryGetFrame(out PulledVideoFrame? pulled));
-        Assert.IsNull(pulled);
-        Assert.IsFalse(capture.TryGetBorrowedFrame(out BorrowedVideoFrame borrowed));
-        Assert.AreEqual(0, borrowed.PlaneCount);
+        // A frame that was kept went with the capture.
+        Assert.IsFalse(capture.TryGetLatestFrame(out _));
 
-        // Writing splits two ways, deliberately. A hint the graph is free to ignore is ignored
-        // here too rather than throwing at a caller who has nothing to do about it.
-        capture.SetRate(1.5);
-        capture.AnnounceLatency(new PipeWireLatency(SpaDirection.Input, 0, 0, 0, 0, 0, 0));
-
-        // A command whose failure the caller has to handle says so, which is the .NET convention
-        // and the reason this one is not quietly swallowed like the hints above.
-        Assert.ThrowsExactly<ObjectDisposedException>(() => capture.SetControl(0, [0.5f]));
+        // Every command says that the stream is gone.
+        Assert.ThrowsExactly<ObjectDisposedException>(() =>
+            capture.TrySetRate(1.5, TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<ObjectDisposedException>(() =>
+            capture.AnnounceLatency(
+                new PipeWireLatency(SpaDirection.Input),
+                cancellationToken: TestContext.CancellationToken
+            )
+        );
+        Assert.ThrowsExactly<ObjectDisposedException>(() =>
+            capture.SetControl(SpaProp.Volume, [0.5f], TestContext.CancellationToken)
+        );
 
         // And disposing again, which a using block layered over an explicit dispose does routinely.
         await capture.DisposeAsync();
     }
 
     /// <summary>
-    /// Retention is opt-in, so a puller that never set it gets nothing rather than a frame that
-    /// was quietly being copied on every cycle.
+    /// Keeping the latest frame takes a buffer from its source, so it happens only when asked for.
     /// </summary>
     [TestMethod]
     public async Task PullingWithoutOptingIn_ReturnsNothing()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-hc-nopull",
             ConsoleTestLoggerFactory.Instance
@@ -135,27 +119,31 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         );
 
         await using var capture = new PipeWireVideoCapture(ctx, "pwnet-hc-nopull-consumer");
-        Assert.AreEqual(FrameRetention.None, capture.Retention, "retention must be off by default");
+        Assert.IsFalse(capture.KeepLatestFrame, "a frame is kept without having been asked for");
 
         var delivered = new Tally();
         capture.FrameReady += (_, _) => delivered.Increment();
         capture.Connect(
             PipeWireTarget.Id(await source.WaitForNodeIdAsync(cts.Token)),
-            new() { PreferredFormats = [PixelFormat.Bgra] }
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
         );
         await capture.WaitForStreamingAsync(cts.Token);
 
         _ = await delivered.AtLeast(5).Within(TimeSpan.FromMilliseconds(3000), cts.Token);
-        Assert.IsTrue(delivered.Value >= 5, "no frames flowed, so there was nothing to not retain");
+        Assert.IsGreaterThanOrEqualTo(
+            5,
+            delivered.Value,
+            "no frames flowed, so there was nothing to not retain"
+        );
 
-        Assert.IsFalse(capture.TryGetFrame(out _));
-        Assert.IsFalse(capture.TryGetBorrowedFrame(out _));
+        Assert.IsFalse(capture.TryGetLatestFrame(out _));
     }
 
     [TestMethod]
     public async Task StartingTwice_IsRefusedWithoutLeakingTheFirstLoop()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-hc-twice",
             ConsoleTestLoggerFactory.Instance
@@ -172,11 +160,8 @@ public sealed class HostileConditionsTests : PipeWireTestBase
 
         // Either way the context must still be usable afterwards.
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-        Assert.IsTrue(
-            reg.Current.Nodes.Length > 0,
-            "the context stopped working after a double start"
-        );
+        await reg.ReadyAsync(cts.Token);
+        Assert.IsNotEmpty(reg.Current.Nodes, "the context stopped working after a double start");
     }
 
     [TestMethod]
@@ -187,19 +172,17 @@ public sealed class HostileConditionsTests : PipeWireTestBase
             ConsoleTestLoggerFactory.Instance
         );
 
-        // There is no core to get a registry from yet. Dereferencing a null core in native code
-        // would be a segfault, so this has to be a managed failure.
-        try
-        {
-            await using var reg = new PipeWireRegistry(ctx);
-            Assert.Fail("a registry on an unstarted context must not appear to work");
-        }
-        catch (Exception ex)
-            when (ex
-                    is InvalidOperationException
-                        or ObjectDisposedException
-                        or ArgumentNullException
-            ) { }
+        // There is no connection to ask yet, and the native calls would read a null pointer.
+        Assert.ThrowsExactly<InvalidOperationException>(() => new PipeWireRegistry(ctx));
+        Assert.ThrowsExactly<InvalidOperationException>(() => new PipeWireFilter(ctx, "none"));
+        await using var output = new PipeWireAudioOutput(ctx, "none");
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            output.Connect(cancellationToken: TestContext.CancellationToken)
+        );
+        await using var provider = new PipeWireMetadataProvider(ctx, "none");
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            provider.PublishAsync(TestContext.CancellationToken)
+        );
     }
 
     [TestMethod]
@@ -215,7 +198,7 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [TestMethod]
     public async Task UsingAContextAfterDisposal_ThrowsRatherThanTouchingFreedMemory()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         var ctx = new PipeWireContext("pwnet-hc-afterdispose", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
         await ctx.DisposeAsync();
@@ -237,12 +220,12 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [TestMethod]
     public async Task DisposingWhileTheRegistryIsStillAlive_DoesNotCrash()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         var ctx = new PipeWireContext("pwnet-hc-order", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
 
         var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await reg.ReadyAsync(cts.Token);
 
         // Deliberately the wrong order: the loop the registry depends on goes first. The handle
         // ref-counting exists precisely so this does not free the loop out from under it.
@@ -251,7 +234,6 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     }
 
     // ------------------------------------------------------------------ hostile names
-
     [TestMethod]
     [DataRow("a")]
     [DataRow("with spaces and punctuation!")]
@@ -262,28 +244,28 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [DataRow("\t\n\r")]
     public async Task ANodeNameThatIsHostileOrExotic_IsHandledOrRefusedCleanly(string name)
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-hc-names",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry reg = session.Registry;
 
         // These become C strings in a property dictionary. The property separator characters are
         // the interesting ones: a name must not be able to inject a second property.
         try
         {
-            PipeWireNode node = await reg.CreateVirtualSink("Hostile")
-                .WithName(name)
-                .ExecuteAsync(cts.Token);
+            PipeWireNode node = await reg.CreateVirtualSinkAsync(
+                "Hostile",
+                new() { Name = name },
+                cts.Token
+            );
 
-            PipeWireNode? live = reg.Current.GetNode(node.NodeId);
+            PipeWireNode? live = reg.Current.GetNode(node.Id);
             Assert.IsNotNull(live);
             Assert.AreEqual(
                 name,
-                live!.NodeName,
+                live.Name,
                 "the name must round-trip exactly, not be reinterpreted"
             );
             Assert.AreEqual(
@@ -292,7 +274,7 @@ public sealed class HostileConditionsTests : PipeWireTestBase
                 "a name must never be able to change another property"
             );
 
-            await reg.DestroyGlobalAsync(node.NodeId, cts.Token);
+            await reg.DestroyAsync(node.Id, cts.Token);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
@@ -303,32 +285,32 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [TestMethod]
     public async Task ANameContainingAnEmbeddedNul_DoesNotTruncateSilentlyIntoAnotherProperty()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-hc-nul",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry reg = session.Registry;
 
         // A C string ends at the first NUL, so everything after it is invisible to the daemon.
         // Whatever we do, the surviving prefix must be exactly what the graph reports.
         const string Name = "pwnet_hc_nul\0hidden";
         try
         {
-            PipeWireNode node = await reg.CreateVirtualSink("Nul")
-                .WithName(Name)
-                .ExecuteAsync(cts.Token);
+            PipeWireNode node = await reg.CreateVirtualSinkAsync(
+                "Nul",
+                new() { Name = Name },
+                cts.Token
+            );
 
-            string? stored = reg.Current.GetNode(node.NodeId)?.NodeName;
+            string? stored = reg.Current.GetNode(node.Id)?.Name;
             Assert.IsNotNull(stored);
             Assert.IsFalse(
-                stored!.Contains("hidden", StringComparison.Ordinal),
+                stored.Contains("hidden", StringComparison.Ordinal),
                 "text after a NUL must not reappear in the graph"
             );
 
-            await reg.DestroyGlobalAsync(node.NodeId, cts.Token);
+            await reg.DestroyAsync(node.Id, cts.Token);
         }
         catch (ArgumentException) { }
     }
@@ -336,32 +318,31 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [TestMethod]
     public async Task AVeryLongNodeName_IsAcceptedOrRefusedButNeverTruncatedSilently()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-hc-long",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry reg = session.Registry;
 
-        var name = "pwnet_hc_" + new string('x', 8192);
-        PipeWireNode node = await reg.CreateVirtualSink("Long")
-            .WithName(name)
-            .ExecuteAsync(cts.Token);
+        string name = "pwnet_hc_" + new string('x', 8192);
+        PipeWireNode node = await reg.CreateVirtualSinkAsync(
+            "Long",
+            new() { Name = name },
+            cts.Token
+        );
 
-        string? stored = reg.Current.GetNode(node.NodeId)?.NodeName;
+        string? stored = reg.Current.GetNode(node.Id)?.Name;
         Assert.AreEqual(name, stored, "a name that was accepted must come back whole");
 
-        await reg.DestroyGlobalAsync(node.NodeId, cts.Token);
+        await reg.DestroyAsync(node.Id, cts.Token);
     }
 
     // ------------------------------------------------------------------ streams pointed nowhere
-
     [TestMethod]
     public async Task CapturingFromANodeThatDoesNotExist_FailsOrIdlesButNeverHangs()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-hc-nowhere",
             ConsoleTestLoggerFactory.Instance
@@ -369,7 +350,7 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         await ctx.StartAsync(cts.Token);
 
         var states = new List<PipeWireStreamState>();
-        var frames = 0;
+        int frames = 0;
 
         // Without node.dont-fallback WirePlumber links a stream whose target does not exist to the
         // default source instead (linking/find-defined-target.lua), so "streaming" would be a correct
@@ -379,10 +360,12 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         {
             ExtraProperties = new Dictionary<string, string> { ["node.dont-fallback"] = "true" },
         };
-        capture.StateChanged += (_, _, s) =>
+        capture.StateChanged += (_, s) =>
         {
             lock (states)
-                states.Add(s);
+            {
+                states.Add(s.Current);
+            }
         };
         capture.FrameReady += (_, _) => Interlocked.Increment(ref frames);
 
@@ -392,7 +375,8 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         {
             capture.Connect(
                 PipeWireTarget.Id(999_999),
-                new() { PreferredFormats = [PixelFormat.Bgra] }
+                new() { PreferredFormats = [PixelFormat.Bgra] },
+                TestContext.CancellationToken
             );
         }
         catch (Exception e) when (e is InvalidOperationException or PipeWireException)
@@ -400,13 +384,14 @@ public sealed class HostileConditionsTests : PipeWireTestBase
             return; // refusing outright is the cleanest answer
         }
 
-        await Task.Delay(2000, cts.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(2000), TimeProvider.System, cts.Token);
 
         lock (states)
         {
-            Assert.IsTrue(states.Count > 0, "the stream never reported any state at all");
-            Assert.IsFalse(
-                states[^1] is PipeWireStreamState.Streaming,
+            Assert.IsNotEmpty(states, "the stream never reported any state at all");
+            Assert.AreNotEqual(
+                PipeWireStreamState.Streaming,
+                states[^1],
                 "a stream targeting a nonexistent node must not claim to be streaming"
             );
         }
@@ -421,38 +406,41 @@ public sealed class HostileConditionsTests : PipeWireTestBase
     [TestMethod]
     public async Task CapturingFromANodeThatDisappearsBeforeWeConnect_IsHandled()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-hc-gone",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
         // A patchbay holding a stale id and acting on it is the everyday version of this.
-        PipeWireNode node = await reg.CreateVirtualSink("Gone")
-            .WithName("pwnet_hc_gone")
-            .ExecuteAsync(cts.Token);
-        uint staleId = node.NodeId;
-        await reg.DestroyGlobalAsync(staleId, cts.Token);
+        PipeWireNode node = await reg.CreateVirtualSinkAsync(
+            "Gone",
+            new() { Name = "pwnet_hc_gone" },
+            cts.Token
+        );
+        uint staleId = node.Id;
+        await reg.DestroyAsync(staleId, cts.Token);
         await reg.WaitUntilAsync(g => g.GetNode(staleId) is null, cts.Token);
 
         await using var capture = new PipeWireAudioCapture(ctx, "pwnet-hc-gone-consumer");
         try
         {
-            capture.Connect(PipeWireTarget.Id(staleId));
-            await Task.Delay(1500, cts.Token); // must not hang, whatever it decides
+            capture.Connect(
+                PipeWireTarget.Id(staleId),
+                cancellationToken: TestContext.CancellationToken
+            );
+            await Task.Delay(TimeSpan.FromMilliseconds(1500), TimeProvider.System, cts.Token); // must not hang, whatever it decides
         }
         catch (Exception e) when (e is InvalidOperationException or PipeWireException) { }
     }
 
     // ------------------------------------------------------------------ pressure
-
     [TestMethod]
     public async Task ManySimultaneousContexts_AllConnectAndAllReleaseTheirDescriptors()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         int fdsBefore = OpenFds();
 
@@ -464,53 +452,60 @@ public sealed class HostileConditionsTests : PipeWireTestBase
             for (int i = 0; i < Count; i++)
             {
                 var ctx = new PipeWireContext(
-                    $"pwnet-hc-many-{i}",
+                    string.Create(CultureInfo.InvariantCulture, $"pwnet-hc-many-{i}"),
                     ConsoleTestLoggerFactory.Instance
                 );
                 await ctx.StartAsync(cts.Token);
                 contexts.Add(ctx);
 
                 var reg = new PipeWireRegistry(ctx);
-                await reg.WaitForInitialEnumerationAsync(cts.Token);
+                await reg.ReadyAsync(cts.Token);
                 registries.Add(reg);
             }
 
             // Each is a real connection with its own loop thread; all must see the same graph.
             foreach (PipeWireRegistry reg in registries)
-                Assert.IsTrue(reg.Current.Nodes.Length > 0, "a connection came up blind");
+            {
+                Assert.IsNotEmpty(reg.Current.Nodes, "a connection came up blind");
+            }
         }
         finally
         {
             foreach (PipeWireRegistry reg in registries)
+            {
                 await reg.DisposeAsync();
+            }
+
             foreach (PipeWireContext ctx in contexts)
+            {
                 await ctx.DisposeAsync();
+            }
         }
 
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
+        Garbage.CollectAndFinalize();
         // Descriptors close on the loop threads after the contexts go; a beat for them to.
-        await Task.Delay(300, cts.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(300), TimeProvider.System, cts.Token);
 
         int fdsAfter = OpenFds();
-        Assert.IsTrue(
-            fdsAfter <= fdsBefore + 4,
-            $"{Count} connect/disconnect cycles leaked descriptors: {fdsBefore} -> {fdsAfter}"
+        Assert.IsLessThanOrEqualTo(
+            fdsBefore + 4,
+            fdsAfter,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{Count} connect/disconnect cycles leaked descriptors: {fdsBefore} -> {fdsAfter}"
+            )
         );
     }
 
     [TestMethod]
     public async Task AStormOfCreatesAndRemoves_KeepsTheGraphAccurate()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-hc-storm",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry reg = ctxSession.Registry;
 
         // Every serial this test creates, so what is asserted at the end is this test's residue
         // rather than the session's population. Serials, not ids: the daemon hands out the lowest
@@ -538,26 +533,41 @@ public sealed class HostileConditionsTests : PipeWireTestBase
                             for (int i = 0; i < 10; i++)
                             {
                                 // Paced churn: creations spread over time rather than one burst.
-                                await Task.Delay(TimeSpan.FromMilliseconds(25), cts.Token);
+                                await Task.Delay(
+                                    TimeSpan.FromMilliseconds(25),
+                                    TimeProvider.System,
+                                    cts.Token
+                                );
 
                                 // No media.class. The session manager reads that as a routable endpoint and builds
                                 // a session item for it, then tries to link it - and these nodes exist for a few
                                 // milliseconds, so it never finds a target and every one of them ends as an
                                 // aborted activation. Nothing here needs the node to be a sink.
-                                PipeWireNode n = await reg.CreateVirtualSink($"Storm {w}-{i}")
-                                    .WithName($"pwnet_hc_storm_{w}_{i}")
-                                    .WithMediaClass("")
-                                    .ExecuteAsync(cts.Token);
+                                PipeWireNode n = await reg.CreateVirtualSinkAsync(
+                                    string.Create(CultureInfo.InvariantCulture, $"Storm {w}-{i}"),
+                                    new()
+                                    {
+                                        Name = string.Create(
+                                            CultureInfo.InvariantCulture,
+                                            $"pwnet_hc_storm_{w}_{i}"
+                                        ),
+                                        Properties = new Dictionary<string, string>
+                                        {
+                                            ["media.class"] = "",
+                                        },
+                                    },
+                                    cts.Token
+                                );
                                 Assert.IsNotNull(
-                                    n.ObjectSerial,
+                                    n.Serial,
                                     "a created node arrived without a serial"
                                 );
-                                mine.Add(n.ObjectSerial!.Value);
+                                mine.Add(n.Serial.Value);
                                 Assert.IsNotNull(
-                                    reg.Current.GetNode(n.NodeId),
+                                    reg.Current.GetNode(n.Id),
                                     "a created node was not in the graph"
                                 );
-                                await reg.DestroyGlobalAsync(n.NodeId, cts.Token);
+                                await reg.DestroyAsync(n.Id, cts.Token);
                             }
                         },
                         cts.Token
@@ -583,48 +593,35 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         );
     }
 
-    /// <summary>Ids this test created that still resolve to one of its nodes, or to no name.</summary>
-    /// <summary>The nodes this test made that are still in the graph, by serial.</summary>
-    private static ulong[] StillOurs(PipeWireGraphSnapshot graph, ConcurrentBag<ulong> mine)
-    {
-        var ours = new HashSet<ulong>(mine);
-        return
-        [
-            .. graph
-                .Nodes.Where(n => n.ObjectSerial is { } serial && ours.Contains(serial))
-                .Select(n => n.ObjectSerial!.Value),
-        ];
-    }
-
     // ------------------------------------------------------------------ losing the daemon
-
     [TestMethod]
     public async Task BeingDisconnectedByTheDaemon_IsSurvivedAndObservable()
     {
         PwTools.Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         const string AppName = "pwnet-hc-kicked";
-        await using var ctx = new PipeWireContext(AppName, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await using GraphSession session = await GraphSession.ConnectAsync(AppName, cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        PipeWireNode node = await reg.CreateVirtualSink("Doomed")
-            .WithName("pwnet_hc_kicked_node")
-            .ExecuteAsync(cts.Token);
-        Assert.IsNotNull(reg.Current.GetNode(node.NodeId));
-        uint? clientId = await FindOurClientIdAsync(AppName, cts.Token);
-        if (clientId is null)
-            Assert.Inconclusive("could not identify our own client object to disconnect");
+        PipeWireNode node = await reg.CreateVirtualSinkAsync(
+            "Doomed",
+            new() { Name = "pwnet_hc_kicked_node" },
+            cts.Token
+        );
+        Assert.IsNotNull(reg.Current.GetNode(node.Id));
+        PipeWireClient us = reg.Current.Clients.Single(client =>
+            client.ProcessId == Environment.ProcessId && client.ApplicationName == AppName
+        );
 
         // An admin kicking us off, or the daemon restarting: the connection dies underneath a
         // perfectly healthy process. Nothing here may abort or hang.
         var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        ctx.ConnectionLost += _ => lost.TrySetResult();
-        await PwTools.DestroyAsync(clientId.Value, cts.Token);
+        ctx.ConnectionLost += (_, _) => lost.TrySetResult();
+        await PwTools.DestroyAsync(us.Id, cts.Token);
         await lost
-            .Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token)
+            .Task.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token)
             .OrFail("the context never reported losing its connection");
 
         // Reads must keep working - the snapshot is immutable and independent of the connection.
@@ -636,15 +633,20 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         // test's budget, a request that hangs forever ends as a cancellation, and catching that
         // alongside the real refusals reports a hang as a pass. Silence is the outcome this test
         // exists to catch, so it has to be told apart from a refusal rather than share its handler.
-        using var prompt = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-        prompt.CancelAfter(TimeSpan.FromSeconds(10));
+        using var timer = new CancellationTokenSource(
+            TimeSpan.FromSeconds(10),
+            TimeProvider.System
+        );
+        using var prompt = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timer.Token);
 
-        long startedTicks = Environment.TickCount64;
+        long startedAt = TimeProvider.System.GetTimestamp();
         try
         {
-            await reg.CreateVirtualSink("After")
-                .WithName("pwnet_hc_after")
-                .ExecuteAsync(prompt.Token);
+            await reg.CreateVirtualSinkAsync(
+                "After",
+                new() { Name = "pwnet_hc_after" },
+                prompt.Token
+            );
             Assert.Fail("a create on a destroyed connection reported success");
         }
         catch (Exception ex)
@@ -660,64 +662,57 @@ public sealed class HostileConditionsTests : PipeWireTestBase
         catch (OperationCanceledException) when (!cts.IsCancellationRequested)
         {
             Assert.Fail(
-                $"a create on a destroyed connection was still outstanding after "
-                    + $"{(Environment.TickCount64 - startedTicks) / 1000.0:F1}s rather than failing"
+                "a create on a destroyed connection was still outstanding after "
+                    + string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{TimeProvider.System.GetElapsedTime(startedAt).TotalSeconds:F1}s rather than failing"
+                    )
             );
         }
         // And disposal after the connection is gone must still be clean.
         await reg.DisposeAsync();
     }
 
-    // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ lifecycle order
 
-    private static int OpenFds() =>
-        Directory.GetFileSystemEntries($"/proc/{Environment.ProcessId}/fd").Length;
-
-    /// <summary>
-    /// Finds the daemon's Client object for this process.
-    /// </summary>
-    /// <remarks>
-    /// Matched on <c>pipewire.sec.pid</c> rather than a name: the daemon records the connecting
-    /// process, whereas <c>application.name</c> is whatever the client chose to claim.
-    /// </remarks>
-    private static async Task<uint?> FindOurClientIdAsync(string appName, CancellationToken ct)
+    /// <summary>A small host-memory producer of this library's own, publishing, unrouted.</summary>
+    private static async Task<PipeWireVideoOutput> StartSourceAsync(
+        PipeWireContext ctx,
+        string name,
+        CancellationToken ct
+    )
     {
-        var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/pw-dump")
+        var output = new PipeWireVideoOutput(ctx, name, 64, 48, [PixelFormat.Bgra], 30)
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
+            FillFrame = buffer =>
+            {
+                buffer.Pixels.Fill(0x80);
+                return true;
+            },
         };
-        using System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi)!;
-        string json = await p.StandardOutput.ReadToEndAsync(ct);
-        await p.WaitForExitAsync(ct);
-
-        using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(json);
-        foreach (System.Text.Json.JsonElement o in doc.RootElement.EnumerateArray())
-        {
-            if (!o.TryGetProperty("type", out System.Text.Json.JsonElement type))
-                continue;
-            if (!(type.GetString()?.EndsWith("Client", StringComparison.Ordinal) ?? false))
-                continue;
-            if (!o.TryGetProperty("info", out System.Text.Json.JsonElement info))
-                continue;
-            if (!info.TryGetProperty("props", out System.Text.Json.JsonElement props))
-                continue;
-            if (!o.TryGetProperty("id", out System.Text.Json.JsonElement id))
-                continue;
-
-            bool ourPid =
-                props.TryGetProperty("pipewire.sec.pid", out System.Text.Json.JsonElement pid)
-                && pid.TryGetInt32(out int value)
-                && value == Environment.ProcessId;
-
-            bool ourName =
-                props.TryGetProperty("application.name", out System.Text.Json.JsonElement name)
-                && name.GetString() == appName;
-
-            if (ourPid || ourName)
-                return id.GetUInt32();
-        }
-        return null;
+        output.Connect(options: new() { AutoConnect = false }, cancellationToken: ct);
+        await output.WaitForNodeIdAsync(ct);
+        return output;
     }
+
+    /// <summary>The nodes this test made that are still in the graph, by serial.</summary>
+    private static ulong[] StillOurs(PipeWireGraphSnapshot graph, ConcurrentBag<ulong> mine)
+    {
+        var ours = new HashSet<ulong>(mine);
+        // ! Filtered or set above.
+        return
+        [
+            .. graph
+                .Nodes.Where(n => n.Serial is { } serial && ours.Contains(serial))
+                .Select(n => n.Serial!.Value),
+        ];
+    }
+
+    // ------------------------------------------------------------------ helpers
+    private static int OpenFds() =>
+        Directory
+            .GetFileSystemEntries(
+                string.Create(CultureInfo.InvariantCulture, $"/proc/{Environment.ProcessId}/fd")
+            )
+            .Length;
 }

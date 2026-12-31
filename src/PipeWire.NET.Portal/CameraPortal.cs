@@ -16,7 +16,7 @@ namespace PipeWire.NET.Portal;
 /// if (portal.IsCameraPresent)
 /// {
 ///     using SafeHandle remote = await portal.OpenCameraRemoteAsync();
-///     await context.StartOnFdAsync(remote);
+///     await context.StartAsync(remote);
 /// }
 /// </code>
 /// </example>
@@ -43,10 +43,10 @@ public sealed partial class CameraPortal : IAsyncDisposable
         IsCameraPresent = isCameraPresent;
     }
 
-    /// <summary>The version of the portal's Camera interface.</summary>
+    /// <summary>Gets the version of the portal's Camera interface.</summary>
     public uint Version { get; }
 
-    /// <summary>Whether a camera was present when the portal was connected.</summary>
+    /// <summary>Gets a value indicating whether a camera was present when the portal was connected.</summary>
     public bool IsCameraPresent { get; }
 
     /// <summary>Connects to the portal on the session bus, on a connection of its own.</summary>
@@ -104,7 +104,7 @@ public sealed partial class CameraPortal : IAsyncDisposable
 
     /// <summary>
     /// Asks the user for camera access (AccessCamera), then opens the PipeWire remote that shows the
-    /// cameras (OpenPipeWireRemote). Pass it to <c>PipeWireContext.StartOnFdAsync</c>.
+    /// cameras (OpenPipeWireRemote). Pass it to <c>PipeWireContext.StartAsync</c>.
     /// </summary>
     /// <param name="cancellationToken">Cancels the request and dismisses the dialog.</param>
     /// <returns>The remote's descriptor, owned by the caller.</returns>

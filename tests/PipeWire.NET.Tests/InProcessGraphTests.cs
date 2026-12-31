@@ -1,18 +1,17 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
 
 /// <summary>
-/// <c>internal</c>: a PipeWire graph that lives entirely inside this process, with no daemon.
+/// <see langword="internal"/>: a PipeWire graph that lives entirely inside this process, with no daemon.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <c>pw_context_connect_self</c> makes the context its own core. Nothing is shared with the
 /// session, no socket is opened, and there is no daemon that has to be running. An in-process graph
 /// starts with nothing in it - not even a factory to make nodes with - so the modules that provide
-/// those have to be loaded first, which is why <see cref="PipeWireContext.LoadModule"/> exists.
+/// those have to be loaded first, which is why <see cref="PipeWireContext.Modules"/> exists.
 /// </para>
 /// <para>
 /// Worth having for its own sake, beyond the example: a graph with no external dependency is one a
@@ -25,7 +24,7 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class InProcessGraphTests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(45);
 
     /// <summary>
     /// A self-connected context comes up and has a graph of its own, without any daemon.
@@ -47,7 +46,7 @@ public sealed class InProcessGraphTests
     [TestMethod]
     public async Task ASelfConnectedContext_HasItsOwnGraphWithNoDaemon()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-inprocess",
@@ -55,74 +54,47 @@ public sealed class InProcessGraphTests
         )
         {
             RunInProcess = true,
-        };
 
-        // Without these the graph has no way to create anything, which is the difference between
-        // connecting to a daemon and being one.
-        ctx.LoadModule("libpipewire-module-spa-node-factory");
-        ctx.LoadModule("libpipewire-module-link-factory");
+            // Without these the graph has no way to create anything, which is the difference between
+            // connecting to a daemon and being one.
+            Modules =
+            [
+                new("libpipewire-module-spa-node-factory"),
+                new("libpipewire-module-link-factory"),
+            ],
+        };
 
         await ctx.StartAsync(cts.Token);
 
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await reg.ReadyAsync(cts.Token);
 
         PipeWireGraphSnapshot graph = reg.Current;
 
         Assert.IsNotNull(graph.Core, "the in-process graph has no core object");
 
+        // ! Filtered or set above.
         string[] factories =
         [
-            .. graph.Factories.Select(f => f.FactoryName).Where(n => n is not null).Select(n => n!),
+            .. graph.Factories.Select(f => f.Name).Where(n => n is not null).Select(n => n!),
         ];
 
         Assert.IsTrue(
             factories.Contains("spa-node-factory", StringComparer.Ordinal),
-            $"the spa-node-factory module did not load; factories present: "
+            "the spa-node-factory module did not load; factories present: "
                 + $"{string.Join(", ", factories)}"
         );
 
         Assert.IsTrue(
             factories.Contains("link-factory", StringComparer.Ordinal),
-            $"the link-factory module did not load; factories present: "
+            "the link-factory module did not load; factories present: "
                 + $"{string.Join(", ", factories)}"
         );
 
         Assert.IsFalse(
-            graph.Nodes.Any(n =>
-                n.NodeName?.StartsWith("alsa_", StringComparison.Ordinal) ?? false
-            ),
+            graph.Nodes.Any(n => n.Name?.StartsWith("alsa_", StringComparison.Ordinal) ?? false),
             "the graph contains the session's ALSA nodes, so this connected to a daemon rather "
                 + "than running its own graph"
-        );
-    }
-
-    /// <summary>
-    /// Modules have to be loaded before the context starts, and saying so beats failing later.
-    /// </summary>
-    /// <remarks>
-    /// The self-connection creates the core out of whatever the context holds, so a module added
-    /// afterwards would load into a context whose core already exists and silently do nothing for
-    /// the graph in use.
-    /// </remarks>
-    [TestMethod]
-    public async Task LoadingAModuleAfterStarting_IsRefused()
-    {
-        using var cts = new CancellationTokenSource(Budget);
-
-        await using var ctx = new PipeWireContext(
-            "pwnet-inprocess-late",
-            ConsoleTestLoggerFactory.Instance
-        )
-        {
-            RunInProcess = true,
-        };
-
-        ctx.LoadModule("libpipewire-module-spa-node-factory");
-        await ctx.StartAsync(cts.Token);
-
-        Assert.ThrowsExactly<InvalidOperationException>(() =>
-            ctx.LoadModule("libpipewire-module-link-factory")
         );
     }
 
@@ -130,7 +102,7 @@ public sealed class InProcessGraphTests
     [TestMethod]
     public async Task AMissingModule_FailsTheStartRatherThanBeingIgnored()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-inprocess-missing",
@@ -138,9 +110,8 @@ public sealed class InProcessGraphTests
         )
         {
             RunInProcess = true,
+            Modules = [new("libpipewire-module-pwnet-does-not-exist")],
         };
-
-        ctx.LoadModule("libpipewire-module-pwnet-does-not-exist");
 
         PipeWireException ex = await Assert.ThrowsExactlyAsync<PipeWireInteropException>(() =>
             ctx.StartAsync(cts.Token)

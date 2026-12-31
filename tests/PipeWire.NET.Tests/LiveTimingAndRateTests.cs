@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -31,43 +31,11 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class LiveTimingAndRateTests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
     private const int Rate = 48000;
     private const int Channels = 2;
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
-    /// <summary>Starts a silent output and a capture bound to it, both streaming.</summary>
-    private static async Task<(
-        PipeWireContext Ctx,
-        PipeWireAudioOutput Out,
-        PipeWireAudioCapture Cap
-    )> RunningPairAsync(string name, CancellationToken ct, int rate = Rate)
-    {
-        var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(ct);
-
-        var output = new PipeWireAudioOutput(
-            ctx,
-            $"{name}-{Environment.ProcessId}",
-            rate,
-            Channels,
-            AudioSampleFormat.F32Le
-        );
-
-        output.FillSamples += (_, samples, _, _, _) =>
-        {
-            samples.Clear();
-            return samples.Length;
-        };
-
-        output.Connect(options: new() { AutoConnect = false });
-
-        var capture = new PipeWireAudioCapture(ctx, $"{name}-sink-{Environment.ProcessId}");
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(ct)));
-        await capture.WaitForStreamingAsync(ct);
-
-        return (ctx, output, capture);
-    }
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// The queue fields a rate controller reads report a real, moving depth on a running stream.
@@ -90,7 +58,7 @@ public sealed class LiveTimingAndRateTests
     [TestMethod]
     public async Task AStreamingPair_ReportsEveryQueueFieldAndTheDepthMoves()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         (PipeWireContext ctx, PipeWireAudioOutput output, PipeWireAudioCapture capture) =
             await RunningPairAsync("pwnet-queuefields", cts.Token, rate: 44100);
@@ -100,23 +68,26 @@ public sealed class LiveTimingAndRateTests
         await using (capture)
         {
             var samples = new List<PipeWireStreamQueue>();
-            for (var i = 0; i < 40 && samples.Count < 10; i++)
+            for (int i = 0; i < 40 && samples.Count < 10; i++)
             {
                 if (output.Queue is { } q)
+                {
                     samples.Add(q);
+                }
                 // Sampled at its own cadence, the way a monitoring consumer reads it.
-                await Task.Delay(50, cts.Token);
+                await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, cts.Token);
             }
 
-            Assert.IsTrue(
-                samples.Count >= 10,
+            Assert.IsGreaterThanOrEqualTo(
+                10,
+                samples.Count,
                 $"the stream reported its queue only {samples.Count} times"
             );
 
             // AvailableBuffers is the pool the stream draws from. Zero forever means the reader is
             // looking at the wrong field, because a running stream always has a pool.
             Assert.IsTrue(
-                samples.Any(s => s.AvailableBuffers > 0 || s.QueuedBuffers > 0),
+                samples.Exists(s => s.AvailableBuffers > 0 || s.QueuedBuffers > 0),
                 "no reading reported any buffer at all, queued or available"
             );
 
@@ -128,18 +99,19 @@ public sealed class LiveTimingAndRateTests
             );
 
             Assert.IsTrue(
-                samples.Any(s => s.Buffered > 0),
+                samples.Exists(s => s.Buffered > 0),
                 $"the resampler's held frames read as zero on every sample with a resampler in the path [{seen}]"
             );
 
             // A depth pinned to one value is indistinguishable from a field that is never updated,
             // and a controller cannot converge on a constant.
-            var distinct = samples
+            int distinct = samples
                 .Select(s => (s.Queued, s.Buffered, s.QueuedBuffers, s.AvailableBuffers))
                 .Distinct()
                 .Count();
-            Assert.IsTrue(
-                distinct > 1,
+            Assert.IsGreaterThan(
+                1,
+                distinct,
                 $"the queue reported an identical depth on every sample [{seen}]"
             );
         }
@@ -164,7 +136,7 @@ public sealed class LiveTimingAndRateTests
     [TestMethod]
     public async Task TheRateController_StaysBoundedWhenDrivenFromALiveQueue()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         (PipeWireContext ctx, PipeWireAudioOutput output, PipeWireAudioCapture capture) =
             await RunningPairAsync("pwnet-ratelive", cts.Token);
@@ -177,13 +149,13 @@ public sealed class LiveTimingAndRateTests
             dll.SetBandwidth(PipeWireRateController.MinBandwidth, period: 1024, rate: Rate);
 
             // Settle first: the first cycles of a stream are not representative of its steady state.
-            await Task.Delay(300, cts.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(300), TimeProvider.System, cts.Token);
 
             double target = 0;
-            var observations = 0;
+            int observations = 0;
             var corrections = new List<double>();
 
-            for (var i = 0; i < 60 && observations < 25; i++)
+            for (int i = 0; i < 60 && observations < 25; i++)
             {
                 if (capture.Queue is { } q)
                 {
@@ -192,19 +164,25 @@ public sealed class LiveTimingAndRateTests
                     // The first reading sets the target the loop then holds against, which is how a
                     // receiver picks one: there is no absolute correct depth, only a stable one.
                     if (observations == 0)
+                    {
                         target = avail;
+                    }
 
                     corrections.Add(dll.Update(target - avail));
                     observations++;
                 }
 
                 // The control loop runs on its own timer, as a consumer's rate controller does.
-                await Task.Delay(20, cts.Token);
+                await Task.Delay(TimeSpan.FromMilliseconds(20), TimeProvider.System, cts.Token);
             }
 
-            Assert.IsTrue(
-                observations >= 25,
-                $"only {observations} live queue readings were taken"
+            Assert.IsGreaterThanOrEqualTo(
+                25,
+                observations,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"only {observations} live queue readings were taken"
+                )
             );
 
             foreach (double c in corrections)
@@ -216,8 +194,10 @@ public sealed class LiveTimingAndRateTests
 
                 Assert.IsTrue(
                     c is > 0.9 and < 1.1,
-                    $"the controller ran away to {c:F6} on live data; a real queue must not drive "
-                        + "the rate more than a few percent"
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"the controller ran away to {c:F6} on live data; a real queue must not drive "
+                    ) + "the rate more than a few percent"
                 );
             }
 
@@ -225,7 +205,7 @@ public sealed class LiveTimingAndRateTests
             // measurement never changes.
             Assert.IsTrue(
                 corrections.Distinct().Count() > 1
-                    || corrections.All(c => Math.Abs(c - 1.0) < 1e-9),
+                    || corrections.TrueForAll(c => Math.Abs(c - 1.0) < 1e-9),
                 "the controller neither moved nor sat at neutral, which is not a coherent state"
             );
         }
@@ -243,7 +223,7 @@ public sealed class LiveTimingAndRateTests
     [TestMethod]
     public async Task AStreamGoingLive_DeliversItsNodeCommandsToSubscribers()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-commands",
@@ -255,7 +235,7 @@ public sealed class LiveTimingAndRateTests
 
         await using var output = new PipeWireAudioOutput(
             ctx,
-            $"pwnet-commands-{Environment.ProcessId}",
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-commands-{Environment.ProcessId}"),
             Rate,
             Channels,
             AudioSampleFormat.F32Le
@@ -263,25 +243,34 @@ public sealed class LiveTimingAndRateTests
 
         // Subscribed before connecting: the hook has to be installed at core creation, not on
         // subscription, or the commands raised while going live are missed entirely.
-        output.CommandReceived += commands.Add;
+        output.CommandReceived += (_, command) => commands.Add(command);
         var commanded = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        output.CommandReceived += _ => commanded.TrySetResult();
+        output.CommandReceived += (_, _) => commanded.TrySetResult();
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(
             ctx,
-            $"pwnet-commands-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-commands-sink-{Environment.ProcessId}"
+            )
         );
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         _ = await commanded.Task.Within(TimeSpan.FromSeconds(3), cts.Token);
@@ -295,7 +284,7 @@ public sealed class LiveTimingAndRateTests
 
         Assert.IsTrue(
             seen.Contains(SpaNodeCommand.Start),
-            $"a stream that reached Streaming never reported Start; got: "
+            "a stream that reached Streaming never reported Start; got: "
                 + $"{string.Join(", ", seen.Select(c => c.ToString()).Distinct())}"
         );
     }
@@ -311,10 +300,13 @@ public sealed class LiveTimingAndRateTests
     [TestMethod]
     public async Task PropertiesSetBeforeConnecting_ReachTheDaemonsNode()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         string marker = $"marker-{Guid.NewGuid():N}";
-        string sinkName = $"pwnet-extraprops-sink-{Environment.ProcessId}";
+        string sinkName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-extraprops-sink-{Environment.ProcessId}"
+        );
 
         await using var ctx = new PipeWireContext(
             "pwnet-extraprops",
@@ -324,41 +316,49 @@ public sealed class LiveTimingAndRateTests
 
         await using var output = new PipeWireAudioOutput(
             ctx,
-            $"pwnet-extraprops-{Environment.ProcessId}",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-extraprops-{Environment.ProcessId}"
+            ),
             Rate,
             Channels,
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(ctx, sinkName)
         {
             ExtraProperties = new Dictionary<string, string>
             {
-                [PipeWireKeys.PW_KEY_MEDIA_ROLE] = "Production",
-                [PipeWireKeys.PW_KEY_NODE_DESCRIPTION] = marker,
+                [PipeWireKeys.MediaRole] = "Production",
+                [PipeWireKeys.NodeDescription] = marker,
             },
         };
 
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await reg.ReadyAsync(cts.Token);
 
         PipeWireNode node = await reg.WaitForAsync(
                 g =>
                     g.Nodes.FirstOrDefault(n =>
-                        string.Equals(n.NodeName, sinkName, StringComparison.Ordinal)
-                        && n.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_NODE_DESCRIPTION)
-                            is not null
+                        string.Equals(n.Name, sinkName, StringComparison.Ordinal)
+                        && n.Properties.GetValueOrDefault(PipeWireKeys.NodeDescription) is not null
                     ),
                 cts.Token
             )
@@ -366,13 +366,13 @@ public sealed class LiveTimingAndRateTests
 
         Assert.AreEqual(
             marker,
-            node.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_NODE_DESCRIPTION),
+            node.Properties.GetValueOrDefault(PipeWireKeys.NodeDescription),
             "a property set through ExtraProperties never reached the daemon's node"
         );
 
         Assert.AreEqual(
             "Production",
-            node.Properties.GetValueOrDefault(PipeWireKeys.PW_KEY_MEDIA_ROLE),
+            node.Properties.GetValueOrDefault(PipeWireKeys.MediaRole),
             "a property set through ExtraProperties never reached the daemon's node"
         );
 
@@ -384,6 +384,45 @@ public sealed class LiveTimingAndRateTests
 
         // Asking about lazy scheduling is safe on a running stream and stays coherent with it.
         if (capture.IsLazy)
+        {
             Assert.IsNotNull(capture.Queue, "a lazy stream must still report its queue");
+        }
+    }
+
+    /// <summary>Starts a silent output and a capture bound to it, both streaming.</summary>
+    private static async Task<(
+        PipeWireContext Ctx,
+        PipeWireAudioOutput Out,
+        PipeWireAudioCapture Cap
+    )> RunningPairAsync(string name, CancellationToken ct, int rate = Rate)
+    {
+        var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
+        await ctx.StartAsync(ct);
+
+        var output = new PipeWireAudioOutput(
+            ctx,
+            string.Create(CultureInfo.InvariantCulture, $"{name}-{Environment.ProcessId}"),
+            rate,
+            Channels,
+            AudioSampleFormat.F32Le
+        )
+        {
+            FillSamples = buffer =>
+            {
+                buffer.Samples.Clear();
+                return buffer.Samples.Length;
+            },
+        };
+
+        output.Connect(options: new() { AutoConnect = false });
+
+        var capture = new PipeWireAudioCapture(
+            ctx,
+            string.Create(CultureInfo.InvariantCulture, $"{name}-sink-{Environment.ProcessId}")
+        );
+        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(ct)));
+        await capture.WaitForStreamingAsync(ct);
+
+        return (ctx, output, capture);
     }
 }

@@ -41,7 +41,9 @@ internal static class SessionSettings
             cancellationToken
         );
         if (settings is null)
+        {
             Assert.Inconclusive("no session manager settings store on this session.");
+        }
 
         await settings.ReadyAsync(cancellationToken);
         PipeWireMetadataEntry? original = settings.Entries.FirstOrDefault(e =>

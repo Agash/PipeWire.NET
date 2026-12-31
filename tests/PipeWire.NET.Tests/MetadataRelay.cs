@@ -1,5 +1,5 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -47,10 +47,12 @@ internal static class MetadataRelay
             TaskCreationOptions.RunContinuationsAsynchronously
         );
 
-        void OnChanged(PipeWireMetadataProxy _, PipeWireMetadataEntry entry)
+        void OnChanged(object? sender, PipeWireMetadataEntry entry)
         {
             if (entry.Key == key)
+            {
                 arrived.TrySetResult(entry.Value);
+            }
         }
 
         reader.EntryChanged += OnChanged;
@@ -61,7 +63,7 @@ internal static class MetadataRelay
             try
             {
                 return await arrived
-                    .Task.WaitAsync(Budget, cancellationToken)
+                    .Task.WaitAsync(Budget, TimeProvider.System, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (TimeoutException)

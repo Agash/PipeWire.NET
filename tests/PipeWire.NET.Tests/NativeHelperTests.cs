@@ -1,11 +1,11 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
+using System.Globalization;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Microsoft.Win32.SafeHandles;
 using PipeWire.NET.Interop;
 using PipeWire.NET.Media;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
@@ -20,8 +20,11 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
-public sealed unsafe class NativeHelperTests : PipeWireTestBase
+[OSCondition(OperatingSystems.Linux)]
+public sealed class NativeHelperTests : PipeWireTestBase
 {
+    private const int FGetFd = 1;
+
     [TestMethod]
     public void AnAsyncResult_IsRecognisedAndItsSequenceExtracted()
     {
@@ -31,15 +34,13 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
         {
             int result = NativeConstants.SPA_ASYNC_BIT | seq;
 
-            Assert.IsTrue(Native.SPA_RESULT_IS_ASYNC(result), $"seq {seq} must read as async");
-            Assert.AreEqual(seq, Native.SPA_RESULT_ASYNC_SEQ(result));
+            Assert.IsTrue(SpaResult.IsPending(result), $"seq {seq} must read as async");
+            Assert.AreEqual(seq, SpaResult.Sequence(result));
         }
 
         Assert.AreEqual(
             NativeConstants.SPA_ASYNC_SEQ_MASK,
-            Native.SPA_RESULT_ASYNC_SEQ(
-                NativeConstants.SPA_ASYNC_BIT | NativeConstants.SPA_ASYNC_SEQ_MASK
-            )
+            SpaResult.Sequence(NativeConstants.SPA_ASYNC_BIT | NativeConstants.SPA_ASYNC_SEQ_MASK)
         );
     }
 
@@ -48,9 +49,9 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
     {
         // Zero is the common one: destroying a global and updating permissions both return it, and
         // reading either as a queued request waits for a reply that is never sent.
-        Assert.IsFalse(Native.SPA_RESULT_IS_ASYNC(0));
-        Assert.IsFalse(Native.SPA_RESULT_IS_ASYNC(-13));
-        Assert.IsFalse(Native.SPA_RESULT_IS_ASYNC(1));
+        Assert.IsFalse(SpaResult.IsPending(0));
+        Assert.IsFalse(SpaResult.IsPending(-13));
+        Assert.IsFalse(SpaResult.IsPending(1));
     }
 
     [TestMethod]
@@ -58,30 +59,33 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
     {
         // The list is circular and the daemon walks it, so a wrong unlink either drops the entries
         // after the removed one or leaves it reachable and dispatching into freed memory.
-        spa_hook* a = Alloc();
-        spa_hook* b = Alloc();
-        spa_hook* c = Alloc();
-
-        try
+        unsafe
         {
-            Link(a, b);
-            Link(b, c);
-            Link(c, a);
+            spa_hook* a = Alloc();
+            spa_hook* b = Alloc();
+            spa_hook* c = Alloc();
 
-            Native.spa_hook_remove(b);
+            try
+            {
+                Link(a, b);
+                Link(b, c);
+                Link(c, a);
 
-            Assert.IsTrue(a->link.next == &c->link, "a must now point past the removed hook");
-            Assert.IsTrue(c->link.prev == &a->link, "c must now point back past it");
-            Assert.IsTrue(
-                b->link.next is null && b->link.prev is null,
-                "the removed hook must not still reference the list"
-            );
-        }
-        finally
-        {
-            NativeMemory.Free(a);
-            NativeMemory.Free(b);
-            NativeMemory.Free(c);
+                SpaHookList.Remove(b);
+
+                Assert.IsTrue(a->link.next == &c->link, "a must now point past the removed hook");
+                Assert.IsTrue(c->link.prev == &a->link, "c must now point back past it");
+                Assert.IsTrue(
+                    b->link.next is null && b->link.prev is null,
+                    "the removed hook must not still reference the list"
+                );
+            }
+            finally
+            {
+                NativeMemory.Free(a);
+                NativeMemory.Free(b);
+                NativeMemory.Free(c);
+            }
         }
     }
 
@@ -91,89 +95,97 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
         // Upstream leaves both pointers dangling after an unlink and relies on callers not doing
         // this; nulling them makes the second call a no-op for the list instead of an unlink
         // through stale pointers.
-        spa_hook* a = Alloc();
-        spa_hook* b = Alloc();
-
-        try
+        unsafe
         {
-            Link(a, b);
-            Link(b, a);
+            spa_hook* a = Alloc();
+            spa_hook* b = Alloc();
 
-            Native.spa_hook_remove(b);
-            Native.spa_hook_remove(b);
+            try
+            {
+                Link(a, b);
+                Link(b, a);
 
-            Assert.IsTrue(a->link.next == &a->link, "the survivor must be a list of one");
-            Assert.IsTrue(a->link.prev == &a->link);
-        }
-        finally
-        {
-            NativeMemory.Free(a);
-            NativeMemory.Free(b);
+                SpaHookList.Remove(b);
+                SpaHookList.Remove(b);
+
+                Assert.IsTrue(a->link.next == &a->link, "the survivor must be a list of one");
+                Assert.IsTrue(a->link.prev == &a->link);
+            }
+            finally
+            {
+                NativeMemory.Free(a);
+                NativeMemory.Free(b);
+            }
         }
     }
 
     [TestMethod]
     public void AHookThatWasNeverAttached_IsRemovedWithoutDereferencingAnything()
     {
-        spa_hook* hook = Alloc();
-
-        try
+        unsafe
         {
-            Native.spa_hook_remove(hook);
+            spa_hook* hook = Alloc();
 
-            Assert.IsTrue(hook->link.next is null);
-            Assert.IsTrue(hook->link.prev is null);
-        }
-        finally
-        {
-            NativeMemory.Free(hook);
+            try
+            {
+                SpaHookList.Remove(hook);
+
+                Assert.IsTrue(hook->link.next is null);
+                Assert.IsTrue(hook->link.prev is null);
+            }
+            finally
+            {
+                NativeMemory.Free(hook);
+            }
         }
     }
 
     [TestMethod]
-    public void RemovingANullHook_IsANoOp() => Native.spa_hook_remove(null);
-
-    private static spa_hook* Alloc() =>
-        (spa_hook*)NativeMemory.AllocZeroed((nuint)sizeof(spa_hook));
-
-    private static void Link(spa_hook* from, spa_hook* to)
+    public void RemovingANullHook_IsANoOp()
     {
-        from->link.next = &to->link;
-        to->link.prev = &from->link;
+        unsafe
+        {
+            SpaHookList.Remove(hook: null);
+        }
     }
 
     // ------------------------------------------------------------------ descriptor duplication
-
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     public void DuplicatingAPlaneDescriptor_GivesADistinctOneThatOutlivesTheOriginal()
     {
         // A frame's descriptors are borrowed for the handler's duration. Planes of a planar format
         // may be backed by different ones, so an importer taking ownership of each needs a copy of
         // each; the frame's own DuplicateFd covers only the first.
-        string path = Path.Combine(Path.GetTempPath(), $"pwnet-dup-{Environment.ProcessId}");
+        string path = Path.Combine(
+            Path.GetTempPath(),
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-dup-{Environment.ProcessId}")
+        );
         File.WriteAllText(path, "x");
 
         try
         {
             using SafeFileHandle file = File.OpenHandle(path);
-            long fd = file.DangerousGetHandle();
+            int fd = (int)file.DangerousGetHandle();
 
             var plane = new VideoPlane(fd, Offset: 0, Stride: 4, Size: 1);
-            using SafeDescriptorHandle copy = plane.DuplicateFd();
+            using SafeFileHandle copy = plane.DuplicateFd();
 
             Assert.IsFalse(copy.IsInvalid, "dup of a live descriptor failed");
             Assert.AreNotEqual(
-                (int)fd,
-                copy.Descriptor,
+                fd,
+                (int)copy.DangerousGetHandle(),
                 "dup returned the descriptor it was given"
             );
 
             file.Dispose();
-            Assert.IsTrue(
-                Fcntl(copy.Descriptor, FGetFd) >= 0,
-                "the copy did not outlive the original"
-            );
+            unsafe
+            {
+                Assert.IsGreaterThanOrEqualTo(
+                    0,
+                    Fcntl((int)copy.DangerousGetHandle(), FGetFd),
+                    "the copy did not outlive the original"
+                );
+            }
         }
         finally
         {
@@ -186,7 +198,7 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
     {
         // Host-memory frames carry -1, and a caller looping over planes should not have to
         // special-case them before asking.
-        using SafeDescriptorHandle none = new VideoPlane(-1, 0, 0, 0).DuplicateFd();
+        using SafeFileHandle none = new VideoPlane(-1, 0, 0, 0).DuplicateFd();
         Assert.IsTrue(none.IsInvalid);
     }
 
@@ -199,21 +211,25 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
     }
 
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     public void DuplicatingAClosedDescriptor_ReportsTheKernelRefusal()
     {
-        string path = Path.Combine(Path.GetTempPath(), $"pwnet-dupdead-{Environment.ProcessId}");
+        string path = Path.Combine(
+            Path.GetTempPath(),
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-dupdead-{Environment.ProcessId}")
+        );
         File.WriteAllText(path, "x");
 
         long fd;
         using (SafeFileHandle file = File.OpenHandle(path))
+        {
             fd = file.DangerousGetHandle();
+        }
 
         // Closed when the handle above disposes, so dup fails EBADF rather than returning.
         try
         {
             IOException thrown = Assert.ThrowsExactly<IOException>(() => Descriptors.Duplicate(fd));
-            StringAssert.Contains(thrown.Message, "dup of descriptor");
+            Assert.Contains("dup of descriptor", thrown.Message);
         }
         finally
         {
@@ -228,7 +244,6 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
     /// targets, which is the point of checking it here rather than against a daemon.
     /// </summary>
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     public void IsListeningSocket_TellsListeningSocketsFromEverythingElse()
     {
         string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -247,6 +262,7 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
                 "a listening socket must read as one, or the constants are wrong for this architecture"
             );
         }
+
         File.Delete(path);
 
         using (
@@ -287,11 +303,21 @@ public sealed unsafe class NativeHelperTests : PipeWireTestBase
         );
     }
 
-    private const int FGetFd = 1;
+    private static unsafe spa_hook* Alloc() =>
+        (spa_hook*)NativeMemory.AllocZeroed((nuint)sizeof(spa_hook));
+
+    private static unsafe void Link(spa_hook* from, spa_hook* to)
+    {
+        unsafe
+        {
+            from->link.next = &to->link;
+            to->link.prev = &from->link;
+        }
+    }
 
     [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
-    private static extern int Fcntl(int fd, int cmd);
+    private static extern unsafe int Fcntl(int fd, int cmd);
 
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
-    private static extern int Close(int fd);
+    private static extern unsafe int Close(int fd);
 }

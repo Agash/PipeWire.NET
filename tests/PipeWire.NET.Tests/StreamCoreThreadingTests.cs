@@ -1,5 +1,5 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
+using PipeWire.NET.Interop;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -8,13 +8,14 @@ namespace PipeWire.NET.Tests;
 /// The threading premise every stream built on <c>PipeWireStreamCore</c> rests on.
 /// </summary>
 /// <remarks>
-/// The video output's free-index stack and plane-layout table, and the capture's retained-frame
-/// slots, are plain collections because <c>process</c> runs on the same loop thread as
+/// The video output's free-index stack and plane-layout table, and the capture's latest
+/// frame, are plain collections because <c>process</c> runs on the same loop thread as
 /// <c>add_buffer</c> and <c>remove_buffer</c>. <c>PW_STREAM_FLAG_RT_PROCESS</c> would move
 /// <c>process</c> to the data loop and turn every one of them into a race, so the core refuses it.
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class StreamCoreThreadingTests
 {
     [TestMethod]

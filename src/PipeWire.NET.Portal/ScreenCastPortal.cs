@@ -16,7 +16,7 @@ namespace PipeWire.NET.Portal;
 /// await using ScreenCastPortal portal = await ScreenCastPortal.ConnectAsync();
 /// await using ScreenCastSession session = await portal.StartAsync(new() { Sources = ScreenCastSources.Monitor });
 /// using SafeHandle remote = await session.OpenPipeWireRemoteAsync();
-/// await context.StartOnFdAsync(remote);
+/// await context.StartAsync(remote);
 /// // connect a PipeWireVideoCapture to session.Streams[0].NodeId
 /// </code>
 /// </example>
@@ -47,13 +47,13 @@ public sealed partial class ScreenCastPortal : IAsyncDisposable
         AvailableCursorModes = cursorModes;
     }
 
-    /// <summary>The version of the portal's ScreenCast interface.</summary>
+    /// <summary>Gets the version of the portal's ScreenCast interface.</summary>
     public uint Version { get; }
 
-    /// <summary>The kinds of source the portal can share.</summary>
+    /// <summary>Gets the kinds of source the portal can share.</summary>
     public ScreenCastSources AvailableSources { get; }
 
-    /// <summary>The cursor modes the portal supports.</summary>
+    /// <summary>Gets the cursor modes the portal supports.</summary>
     public ScreenCastCursorModes AvailableCursorModes { get; }
 
     /// <summary>Connects to the portal on the session bus, on a connection of its own.</summary>

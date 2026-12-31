@@ -1,7 +1,5 @@
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Interop;
 
 namespace PipeWire.NET.Tests;
@@ -18,7 +16,8 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
-public sealed unsafe class NativeAbiTests : PipeWireTestBase
+[OSCondition(OperatingSystems.Linux)]
+public sealed class NativeAbiTests : PipeWireTestBase
 {
     [TestMethod]
     public void EventTables_StartWithTheirVersionField()
@@ -69,14 +68,17 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         // A version field followed by pointers means the first pointer sits at the platform's
         // pointer alignment, not at four bytes. Getting that wrong shifts every callback by one
         // slot, which dispatches the wrong function rather than failing.
-        Assert.AreEqual(
-            sizeof(nint),
-            (int)Marshal.OffsetOf<pw_metadata_methods>(nameof(pw_metadata_methods.add_listener))
-        );
-        Assert.AreEqual(
-            sizeof(nint),
-            (int)Marshal.OffsetOf<pw_profiler_events>(nameof(pw_profiler_events.profile))
-        );
+        unsafe
+        {
+            Assert.AreEqual(
+                sizeof(nint),
+                (int)Marshal.OffsetOf<pw_metadata_methods>(nameof(pw_metadata_methods.add_listener))
+            );
+            Assert.AreEqual(
+                sizeof(nint),
+                (int)Marshal.OffsetOf<pw_profiler_events>(nameof(pw_profiler_events.profile))
+            );
+        }
     }
 
     [TestMethod]
@@ -85,13 +87,13 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         // Capture reads chunk->offset and chunk->size out of these to build a span over the
         // producer's memory. A drift here reads the wrong bytes as a frame.
         Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.type)));
-        Assert.IsTrue(
+        Assert.IsLessThan(
+            (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.data)),
             (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.maxsize))
-                < (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.data))
         );
-        Assert.IsTrue(
+        Assert.IsLessThan(
+            (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.chunk)),
             (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.data))
-                < (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.chunk))
         );
 
         Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_chunk>(nameof(spa_chunk.offset)));
@@ -108,11 +110,14 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_buffer>(nameof(spa_buffer.n_metas)));
         Assert.AreEqual(4, (int)Marshal.OffsetOf<spa_buffer>(nameof(spa_buffer.n_datas)));
         Assert.AreEqual(8, (int)Marshal.OffsetOf<spa_buffer>(nameof(spa_buffer.metas)));
-        Assert.AreEqual(
-            8 + sizeof(nint),
-            (int)Marshal.OffsetOf<spa_buffer>(nameof(spa_buffer.datas))
-        );
-        Assert.AreEqual(8 + (2 * sizeof(nint)), sizeof(spa_buffer));
+        unsafe
+        {
+            Assert.AreEqual(
+                8 + sizeof(nint),
+                (int)Marshal.OffsetOf<spa_buffer>(nameof(spa_buffer.datas))
+            );
+            Assert.AreEqual(8 + (2 * sizeof(nint)), sizeof(spa_buffer));
+        }
     }
 
     [TestMethod]
@@ -121,10 +126,13 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         // The dmabuf producer stores its pool index in user_data and reads it back on every
         // publish, so an offset drift hands the app a different buffer's surface.
         Assert.AreEqual(0, (int)Marshal.OffsetOf<pw_buffer>(nameof(pw_buffer.buffer)));
-        Assert.AreEqual(
-            sizeof(nint),
-            (int)Marshal.OffsetOf<pw_buffer>(nameof(pw_buffer.user_data))
-        );
+        unsafe
+        {
+            Assert.AreEqual(
+                sizeof(nint),
+                (int)Marshal.OffsetOf<pw_buffer>(nameof(pw_buffer.user_data))
+            );
+        }
     }
 
     [TestMethod]
@@ -156,7 +164,13 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         Assert.AreEqual(16, (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.mapoffset)));
         Assert.AreEqual(20, (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.maxsize)));
         Assert.AreEqual(24, (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.data)));
-        Assert.AreEqual(24 + sizeof(nint), (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.chunk)));
+        unsafe
+        {
+            Assert.AreEqual(
+                24 + sizeof(nint),
+                (int)Marshal.OffsetOf<spa_data>(nameof(spa_data.chunk))
+            );
+        }
     }
 
     [TestMethod]
@@ -165,13 +179,13 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         // Each info struct arrives by pointer in a callback and is read field by field. The
         // change_mask in particular decides whether the rest is even valid.
         Assert.AreEqual(0, (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.id)));
-        Assert.IsTrue(
+        Assert.IsLessThan(
+            (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.props)),
             (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.change_mask))
-                < (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.props))
         );
-        Assert.IsTrue(
+        Assert.IsLessThan(
+            (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.@params)),
             (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.props))
-                < (int)Marshal.OffsetOf<pw_node_info>(nameof(pw_node_info.@params))
         );
 
         Assert.AreEqual(0, (int)Marshal.OffsetOf<pw_port_info>(nameof(pw_port_info.id)));
@@ -200,7 +214,11 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
     public void SpaPodHeader_IsTwoUnsignedIntsInSizeThenType()
     {
         // The whole parser assumes this: eight bytes of header, size first.
-        Assert.AreEqual(8, sizeof(spa_pod));
+        unsafe
+        {
+            Assert.AreEqual(8, sizeof(spa_pod));
+        }
+
         Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_pod>(nameof(spa_pod.size)));
         Assert.AreEqual(4, (int)Marshal.OffsetOf<spa_pod>(nameof(spa_pod.type)));
     }
@@ -211,12 +229,15 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         // Property dictionaries are built by handing the daemon pointers into a caller-owned
         // buffer. If this were anything but two pointers, every created object would carry
         // properties read from the wrong addresses.
-        Assert.AreEqual(2 * sizeof(nint), sizeof(spa_dict_item));
-        Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_dict_item>(nameof(spa_dict_item.key)));
-        Assert.AreEqual(
-            sizeof(nint),
-            (int)Marshal.OffsetOf<spa_dict_item>(nameof(spa_dict_item.value))
-        );
+        unsafe
+        {
+            Assert.AreEqual(2 * sizeof(nint), sizeof(spa_dict_item));
+            Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_dict_item>(nameof(spa_dict_item.key)));
+            Assert.AreEqual(
+                sizeof(nint),
+                (int)Marshal.OffsetOf<spa_dict_item>(nameof(spa_dict_item.value))
+            );
+        }
     }
 
     [TestMethod]
@@ -225,7 +246,10 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
         // spa_hook_remove is reimplemented in managed code because the C version is a static inline
         // that exports no symbol. It walks hook->link, so the link has to be where C thinks it is.
         Assert.AreEqual(0, (int)Marshal.OffsetOf<spa_hook>(nameof(spa_hook.link)));
-        Assert.AreEqual(2 * sizeof(nint), sizeof(spa_list));
+        unsafe
+        {
+            Assert.AreEqual(2 * sizeof(nint), sizeof(spa_list));
+        }
     }
 
     [TestMethod]
@@ -233,10 +257,10 @@ public sealed unsafe class NativeAbiTests : PipeWireTestBase
     {
         // Not a struct, but the same class of assumption: bit 30 marks a queued request and the
         // low bits carry its sequence. Every round-trip correlates on this.
-        Assert.IsTrue(Native.SPA_RESULT_IS_ASYNC(NativeConstants.SPA_ASYNC_BIT | 7));
-        Assert.AreEqual(7, Native.SPA_RESULT_ASYNC_SEQ(NativeConstants.SPA_ASYNC_BIT | 7));
+        Assert.IsTrue(SpaResult.IsPending(NativeConstants.SPA_ASYNC_BIT | 7));
+        Assert.AreEqual(7, SpaResult.Sequence(NativeConstants.SPA_ASYNC_BIT | 7));
 
-        Assert.IsFalse(Native.SPA_RESULT_IS_ASYNC(0));
-        Assert.IsFalse(Native.SPA_RESULT_IS_ASYNC(-13));
+        Assert.IsFalse(SpaResult.IsPending(0));
+        Assert.IsFalse(SpaResult.IsPending(-13));
     }
 }

@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -13,6 +13,7 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class MetadataReconcilerTests : PipeWireTestBase
 {
     private const uint Subject = 0;
@@ -20,38 +21,6 @@ public sealed class MetadataReconcilerTests : PipeWireTestBase
     private const string Type = "Spa:String";
 
     private readonly TestClock _clock = new();
-
-    private MetadataReconciler NewReconciler(TimeSpan? window = null)
-    {
-        _clock.Reset();
-        return new MetadataReconciler(window ?? TimeSpan.FromSeconds(5), _clock);
-    }
-
-    private void Advance(TimeSpan by) => _clock.Advance(by);
-
-    /// <summary>A clock the test moves by hand, so the expiry window is exercised without waiting.</summary>
-    private sealed class TestClock : TimeProvider
-    {
-        private long _now;
-
-        public override long TimestampFrequency => 1_000_000;
-
-        public override long GetTimestamp() => _now;
-
-        public void Reset() => _now = 0;
-
-        public void Advance(TimeSpan by) => _now += (long)(TimestampFrequency * by.TotalSeconds);
-    }
-
-    private static void Write(MetadataReconciler r, string? value) =>
-        r.NoteWrite(Subject, Key, Type, value);
-
-    /// <summary>True when the echo reaches the cache at all, raised or not.</summary>
-    private static bool Echo(MetadataReconciler r, string? value) =>
-        r.Classify(Subject, Key, Type, value) != MetadataReconciler.EchoAction.Drop;
-
-    private static MetadataReconciler.EchoAction Classify(MetadataReconciler r, string? value) =>
-        r.Classify(Subject, Key, Type, value);
 
     [TestMethod]
     public void AnEchoOfTheOnlyWrite_IsAppliedButNotRaisedTwice()
@@ -191,8 +160,13 @@ public sealed class MetadataReconcilerTests : PipeWireTestBase
 
         for (int i = 0; i < 1000; i++)
         {
-            MetadataReconciler.PendingWrite w = r.NoteWrite(Subject, $"key-{i}", Type, "v");
-            r.Forget(Subject, $"key-{i}", w);
+            MetadataReconciler.PendingWrite w = r.NoteWrite(
+                Subject,
+                string.Create(CultureInfo.InvariantCulture, $"key-{i}"),
+                Type,
+                "v"
+            );
+            r.Forget(Subject, string.Create(CultureInfo.InvariantCulture, $"key-{i}"), w);
         }
 
         Assert.AreEqual(0, r.TrackedKeys, "settled keys must not be retained");
@@ -205,10 +179,13 @@ public sealed class MetadataReconcilerTests : PipeWireTestBase
         // deleted entry back.
         MetadataReconciler r = NewReconciler();
         for (int i = 0; i < 10; i++)
-            Write(r, $"value-{i}");
-        Write(r, null);
+        {
+            Write(r, string.Create(CultureInfo.InvariantCulture, $"value-{i}"));
+        }
 
-        Assert.IsTrue(Echo(r, null), "the removal itself is the newest write");
+        Write(r, value: null);
+
+        Assert.IsTrue(Echo(r, value: null), "the removal itself is the newest write");
         Assert.IsFalse(Echo(r, "value-9"), "a late echo must not undo the removal");
     }
 
@@ -225,26 +202,30 @@ public sealed class MetadataReconcilerTests : PipeWireTestBase
         {
             if (random.Next(2) == 0)
             {
-                string value = $"v{random.Next(50)}";
+                string value = string.Create(CultureInfo.InvariantCulture, $"v{random.Next(50)}");
                 written.Add(value);
                 Write(r, value);
             }
             else
             {
-                string value = $"v{random.Next(80)}";
+                string value = string.Create(CultureInfo.InvariantCulture, $"v{random.Next(80)}");
                 bool applied = Echo(r, value);
 
                 if (!written.Contains(value))
+                {
                     Assert.IsTrue(applied, $"step {step}: value '{value}' was never written here");
+                }
             }
 
             if (random.Next(20) == 0)
+            {
                 Advance(TimeSpan.FromSeconds(1));
+            }
         }
     }
 
     [TestMethod]
-    public void WritesRacingTheBucketBeingRemoved_AreNeverLost()
+    public async Task WritesRacingTheBucketBeingRemoved_AreNeverLost()
     {
         // NoteWrite takes the bucket from the dictionary and locks it in two steps. A Forget in
         // between empties the key and removes the bucket, so without a re-check the write lands in
@@ -257,34 +238,49 @@ public sealed class MetadataReconcilerTests : PipeWireTestBase
             .. Enumerable
                 .Range(0, 8)
                 .Select(w =>
-                    Task.Run(() =>
-                    {
-                        for (int i = 0; i < 4000; i++)
+                    Task.Run(
+                        () =>
                         {
-                            string k = $"key-{i % 4}";
-                            MetadataReconciler.PendingWrite pending = reconciler.NoteWrite(
-                                Subject,
-                                k,
-                                Type,
-                                $"v{w}"
-                            );
-
-                            // The write must be visible to the classifier the instant it is recorded.
-                            if (
-                                reconciler.Classify(Subject, k, Type, $"v{w}")
-                                == MetadataReconciler.EchoAction.ApplyAndRaise
-                            )
-                                faults.Enqueue(
-                                    $"worker {w} step {i}: its own write was not recorded"
+                            for (int i = 0; i < 4000; i++)
+                            {
+                                string k = string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"key-{i % 4}"
+                                );
+                                MetadataReconciler.PendingWrite pending = reconciler.NoteWrite(
+                                    Subject,
+                                    k,
+                                    Type,
+                                    string.Create(CultureInfo.InvariantCulture, $"v{w}")
                                 );
 
-                            reconciler.Forget(Subject, k, pending);
-                        }
-                    })
+                                // The write must be visible to the classifier the instant it is recorded.
+                                if (
+                                    reconciler.Classify(
+                                        Subject,
+                                        k,
+                                        Type,
+                                        string.Create(CultureInfo.InvariantCulture, $"v{w}")
+                                    ) == MetadataReconciler.EchoAction.ApplyAndRaise
+                                )
+                                {
+                                    faults.Enqueue(
+                                        string.Create(
+                                            CultureInfo.InvariantCulture,
+                                            $"worker {w} step {i}: its own write was not recorded"
+                                        )
+                                    );
+                                }
+
+                                reconciler.Forget(Subject, k, pending);
+                            }
+                        },
+                        TestContext.CancellationToken
+                    )
                 ),
         ];
 
-        Task.WaitAll(workers);
+        await Task.WhenAll(workers);
         Assert.IsTrue(faults.IsEmpty, faults.TryDequeue(out string? first) ? first : string.Empty);
     }
 
@@ -391,5 +387,37 @@ public sealed class MetadataReconcilerTests : PipeWireTestBase
 
         Assert.AreEqual(MetadataReconciler.EchoAction.AlreadyKnown, Classify(r, "A"));
         Assert.AreEqual(1, r.TrackedKeys);
+    }
+
+    private static void Write(MetadataReconciler r, string? value) =>
+        r.NoteWrite(Subject, Key, Type, value);
+
+    /// <summary>True when the echo reaches the cache at all, raised or not.</summary>
+    private static bool Echo(MetadataReconciler r, string? value) =>
+        r.Classify(Subject, Key, Type, value) != MetadataReconciler.EchoAction.Drop;
+
+    private static MetadataReconciler.EchoAction Classify(MetadataReconciler r, string? value) =>
+        r.Classify(Subject, Key, Type, value);
+
+    private MetadataReconciler NewReconciler(TimeSpan? window = null)
+    {
+        _clock.Reset();
+        return new MetadataReconciler(window ?? TimeSpan.FromSeconds(5), _clock);
+    }
+
+    private void Advance(TimeSpan by) => _clock.Advance(by);
+
+    /// <summary>A clock the test moves by hand, so the expiry window is exercised without waiting.</summary>
+    private sealed class TestClock : TimeProvider
+    {
+        private long _now;
+
+        public override long TimestampFrequency => 1_000_000;
+
+        public override long GetTimestamp() => _now;
+
+        public void Reset() => _now = 0;
+
+        public void Advance(TimeSpan by) => _now += (long)(TimestampFrequency * by.TotalSeconds);
     }
 }

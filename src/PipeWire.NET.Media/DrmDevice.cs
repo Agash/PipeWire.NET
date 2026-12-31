@@ -1,7 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
 
 namespace PipeWire.NET.Media;
 
@@ -25,7 +24,9 @@ namespace PipeWire.NET.Media;
 [SupportedOSPlatform("linux")]
 public readonly record struct DrmDevice
 {
-    /// <summary>A device with the given <c>dev_t</c>.</summary>
+    // SAFETY: the functions take and give numbers only.
+
+    /// <summary>Initializes a new instance of the <see cref="DrmDevice"/> struct. A device with the given <c>dev_t</c>.</summary>
     /// <param name="id">The device number.</param>
     /// <param name="renderNodePath">Where its render node is, when known.</param>
     public DrmDevice(ulong id, string? renderNodePath = null)
@@ -34,21 +35,44 @@ public readonly record struct DrmDevice
         RenderNodePath = renderNodePath;
     }
 
-    /// <summary>The device number (<c>dev_t</c>).</summary>
+    /// <summary>Gets the device number (<c>dev_t</c>).</summary>
     public ulong Id { get; }
 
-    /// <summary>The render node's path, such as <c>/dev/dri/renderD128</c>, when known.</summary>
+    /// <summary>Gets the render node's path, such as <c>/dev/dri/renderD128</c>, when known.</summary>
     public string? RenderNodePath { get; }
 
-    /// <summary>The major number (<c>major(dev_t)</c>).</summary>
-    public uint Major => NativeLibc.gnu_dev_major((nuint)Id);
+    /// <summary>Gets the major number (<c>major(dev_t)</c>).</summary>
+    public uint Major
+    {
+        get
+        {
+            unsafe
+            {
+                return NativeLibc.gnu_dev_major((nuint)Id);
+            }
+        }
+    }
 
-    /// <summary>The minor number (<c>minor(dev_t)</c>).</summary>
-    public uint Minor => NativeLibc.gnu_dev_minor((nuint)Id);
+    /// <summary>Gets the minor number (<c>minor(dev_t)</c>).</summary>
+    public uint Minor
+    {
+        get
+        {
+            unsafe
+            {
+                return NativeLibc.gnu_dev_minor((nuint)Id);
+            }
+        }
+    }
 
     /// <summary>The device with the given major and minor numbers (<c>makedev</c>).</summary>
-    public static DrmDevice FromNumbers(uint major, uint minor) =>
-        new(NativeLibc.gnu_dev_makedev(major, minor));
+    public static DrmDevice FromNumbers(uint major, uint minor)
+    {
+        unsafe
+        {
+            return new(NativeLibc.gnu_dev_makedev(major, minor));
+        }
+    }
 
     /// <summary>The device behind a render node.</summary>
     /// <param name="path">The render node, such as <c>/dev/dri/renderD128</c>.</param>
@@ -60,7 +84,9 @@ public readonly record struct DrmDevice
 
         string name = Path.GetFileName(path);
         if (!name.StartsWith("renderD", StringComparison.Ordinal))
+        {
             throw new ArgumentException($"{path} is not a DRM render node.", nameof(path));
+        }
 
         string numbers = File.ReadAllText($"/sys/class/drm/{name}/dev").Trim();
         int colon = numbers.IndexOf(':', StringComparison.Ordinal);
@@ -83,16 +109,21 @@ public readonly record struct DrmDevice
             throw new IOException($"the kernel describes {name} as '{numbers}', not major:minor.");
         }
 
-        return new DrmDevice(NativeLibc.gnu_dev_makedev(major, minor), path);
+        unsafe
+        {
+            return new DrmDevice(NativeLibc.gnu_dev_makedev(major, minor), path);
+        }
     }
 
     /// <summary>Every render node on this machine, in order of minor number.</summary>
     public static ImmutableArray<DrmDevice> EnumerateRenderNodes()
     {
         if (!Directory.Exists("/dev/dri"))
+        {
             return [];
+        }
 
-        var found = ImmutableArray.CreateBuilder<DrmDevice>();
+        ImmutableArray<DrmDevice>.Builder found = ImmutableArray.CreateBuilder<DrmDevice>();
         foreach (string path in Directory.EnumerateFiles("/dev/dri", "renderD*"))
         {
             try
@@ -118,7 +149,5 @@ public readonly record struct DrmDevice
 
     /// <inheritdoc/>
     public override string ToString() =>
-        RenderNodePath is null
-            ? string.Create(CultureInfo.InvariantCulture, $"{Major}:{Minor}")
-            : string.Create(CultureInfo.InvariantCulture, $"{Major}:{Minor} ({RenderNodePath})");
+        RenderNodePath is null ? $"{Major}:{Minor}" : $"{Major}:{Minor} ({RenderNodePath})";
 }

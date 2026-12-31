@@ -1,5 +1,5 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -29,7 +29,9 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class LocalV4l2Tests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(60);
+
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// A v4l2 camera reaches the graph, and frames captured from it carry real pixels.
@@ -43,15 +45,16 @@ public sealed class LocalV4l2Tests
     [TestMethod]
     public async Task AV4l2Camera_IsEnumeratedAndCapturedFrom()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using VirtualCamera camera = await VirtualCamera.StartAsync(cts.Token);
 
-        await using var ctx = new PipeWireContext("pwnet-v4l2", ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
-
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
+            "pwnet-v4l2",
+            cts.Token
+        );
+        PipeWireContext ctx = ctxSession.Context;
+        PipeWireRegistry reg = ctxSession.Registry;
 
         // The session manager's v4l2 monitor creates the node; it is named after the card.
         PipeWireNode? cam = null;
@@ -66,11 +69,7 @@ public sealed class LocalV4l2Tests
                                 VirtualCamera.CardLabel,
                                 StringComparison.OrdinalIgnoreCase
                             ) ?? false
-                        )
-                        || (
-                            n.NodeName?.Contains("v4l2", StringComparison.OrdinalIgnoreCase)
-                            ?? false
-                        )
+                        ) || (n.Name?.Contains("v4l2", StringComparison.OrdinalIgnoreCase) ?? false)
                     )
                 ),
             cts.Token
@@ -85,8 +84,8 @@ public sealed class LocalV4l2Tests
         }
 
         var frames = new Tally();
-        var nonBlank = 0;
-        var geometry = (W: 0, H: 0);
+        int nonBlank = 0;
+        (int W, int H) geometry = (W: 0, H: 0);
 
         await using var capture = new PipeWireVideoCapture(ctx, "pwnet-v4l2-sink");
         capture.FrameReady += (_, f) =>
@@ -95,7 +94,9 @@ public sealed class LocalV4l2Tests
             geometry = (f.Width, f.Height);
 
             if (f.Pixels.IsEmpty)
+            {
                 return;
+            }
 
             foreach (byte b in f.Pixels)
             {
@@ -107,19 +108,23 @@ public sealed class LocalV4l2Tests
             }
         };
 
-        capture.Connect(PipeWireTarget.Id(cam!.NodeId));
+        capture.Connect(
+            PipeWireTarget.Id(cam.Id),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
         _ = await frames.AtLeast(10).Within(TimeSpan.FromSeconds(3), cts.Token);
 
-        Assert.IsTrue(frames.Value > 0, "the camera node was linked but delivered no frames");
+        Assert.IsGreaterThan(0, frames.Value, "the camera node was linked but delivered no frames");
 
         Assert.IsTrue(
             geometry.W > 0 && geometry.H > 0,
             $"frames arrived with a degenerate geometry {geometry.W}x{geometry.H}"
         );
 
-        Assert.IsTrue(
-            Volatile.Read(ref nonBlank) > 0,
+        Assert.IsGreaterThan(
+            0,
+            Volatile.Read(ref nonBlank),
             "every frame from the camera was entirely zero, so the capture negotiated a format and "
                 + "then received nothing"
         );
@@ -136,7 +141,7 @@ public sealed class LocalV4l2Tests
     [TestMethod]
     public async Task TheV4l2MonitorFactory_CanBeExportedDirectly()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-v4l2-export",
@@ -144,35 +149,31 @@ public sealed class LocalV4l2Tests
         );
         await ctx.StartAsync(cts.Token);
 
-        PipeWireDeviceProvider device;
+        await using var device = new PipeWirePluginProvider(
+            ctx,
+            "api.v4l2.enum.udev",
+            PipeWirePluginInterface.Device,
+            // Named outright: a client's context.spa-libs has no api.v4l2.* entry.
+            "v4l2/libspa-v4l2"
+        );
         try
         {
-            // The library is named outright: a client's context.spa-libs map has no api.v4l2.* entry,
-            // so resolving by factory name alone fails even though libspa-v4l2 is installed.
-            device = PipeWireDeviceProvider.FromSpaFactory(
-                ctx,
-                "api.v4l2.enum.udev",
-                libraryName: "v4l2/libspa-v4l2"
-            );
+            await device.PublishAsync(cts.Token);
         }
-        catch (InvalidOperationException ex)
+        catch (PipeWireInteropException ex)
         {
             Assert.Inconclusive($"the v4l2 SPA monitor factory is unavailable: {ex.Message}");
-            return;
         }
 
-        using (device)
-        {
-            // Exporting a monitor does not itself create a node - it enumerates hardware and the
-            // graph creates nodes for what it finds. Surviving the export is the contract here.
-            await Task.Delay(500, cts.Token);
+        // Exporting a monitor does not itself create a node - it enumerates hardware and the
+        // graph creates nodes for what it finds. Surviving the export is the contract here.
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, cts.Token);
 
-            Assert.IsFalse(ctx.IsDisposed, "exporting the v4l2 monitor tore down the context");
+        Assert.IsFalse(ctx.IsDisposed, "exporting the v4l2 monitor tore down the context");
 
-            // The connection is still usable afterwards, which a bad export would not leave it.
-            await using var reg = new PipeWireRegistry(ctx);
-            await reg.WaitForInitialEnumerationAsync(cts.Token);
-            Assert.IsTrue(reg.Current.Nodes.Any(), "the graph was unreachable after the export");
-        }
+        // The connection is still usable afterwards, which a bad export would not leave it.
+        await using var reg = new PipeWireRegistry(ctx);
+        await reg.ReadyAsync(cts.Token);
+        Assert.IsTrue(reg.Current.Nodes.Any(), "the graph was unreachable after the export");
     }
 }

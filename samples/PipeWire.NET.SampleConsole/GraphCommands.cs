@@ -1,6 +1,7 @@
+#pragma warning disable CA2016 // A message is written to its end, whatever was cancelled.
+#pragma warning disable CA1303 // The texts of a sample are English only.
 using System.Globalization;
 using System.Runtime.Versioning;
-using PipeWire.NET;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.SampleConsole;
@@ -12,13 +13,13 @@ internal static class GraphCommands
 {
     public static async Task<int> ListAsync(CancellationToken cancellationToken)
     {
-        await using var session = await Session
+        await using Session session = await Session
             .ConnectAsync("sample-list", cancellationToken)
             .ConfigureAwait(false);
         PipeWireGraphSnapshot graph = session.Registry.Current;
 
         Console.WriteLine(
-            $"Graph version {graph.Version}: "
+            string.Create(CultureInfo.InvariantCulture, $"Graph version {graph.Version}: ")
                 + $"{graph.Nodes.Length} nodes, {graph.Ports.Length} ports, "
                 + $"{graph.Links.Length} links, {graph.Devices.Length} devices, "
                 + $"{graph.Clients.Length} clients."
@@ -28,15 +29,18 @@ internal static class GraphCommands
         foreach (PipeWireNode node in graph.Nodes)
         {
             int ports = 0;
-            foreach (PipeWirePort _ in graph.GetPortsForNode(node.NodeId))
+            foreach (PipeWirePort _ in graph.GetPortsForNode(node.Id))
+            {
                 ports++;
+            }
 
-            Console.WriteLine(
-                $"  [{node.NodeId, 4}] {node.Description ?? node.NodeName ?? "<no name>"}"
-            );
+            Console.WriteLine($"  [{node.Id, 4}] {node.Description ?? node.Name ?? "<no name>"}");
             Console.WriteLine(
                 $"           class={node.MediaClass ?? "?"} "
-                    + $"media={node.Media} flow={node.Flow} ports={ports}"
+                    + string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"media={node.Media} flow={node.Flow} ports={ports}"
+                    )
             );
         }
 
@@ -44,10 +48,12 @@ internal static class GraphCommands
         {
             Console.WriteLine("Devices:");
             foreach (PipeWireDevice device in graph.Devices)
+            {
                 Console.WriteLine(
-                    $"  [{device.Id, 4}] {device.Description ?? device.DeviceName} "
+                    $"  [{device.Id, 4}] {device.Description ?? device.Name} "
                         + $"({device.Api ?? "?"})"
                 );
+            }
         }
 
         if (graph.Links.Length > 0)
@@ -57,15 +63,17 @@ internal static class GraphCommands
             {
                 (PipeWirePort? output, PipeWirePort? input) = graph.GetEndpoints(link);
                 Console.WriteLine(
-                    $"  [{link.LinkId, 4}] "
-                        + $"{output?.NodeId}:{output?.PortName ?? "?"} -> "
-                        + $"{input?.NodeId}:{input?.PortName ?? "?"}"
+                    $"  [{link.Id, 4}] "
+                        + $"{output?.NodeId}:{output?.Name ?? "?"} -> "
+                        + $"{input?.NodeId}:{input?.Name ?? "?"}"
                 );
             }
         }
 
         foreach (PipeWireMetadata metadata in graph.Metadata)
-            Console.WriteLine($"Metadata [{metadata.Id}] {metadata.MetadataName ?? "?"}");
+        {
+            Console.WriteLine($"Metadata [{metadata.Id}] {metadata.Name ?? "?"}");
+        }
 
         return 0;
     }
@@ -76,7 +84,7 @@ internal static class GraphCommands
         // a graph that can no longer change.
         using var lost = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-        await using var session = await Session
+        await using Session session = await Session
             .ConnectAsync("sample-monitor", lost, cancellationToken)
             .ConfigureAwait(false);
 
@@ -92,15 +100,11 @@ internal static class GraphCommands
         PipeWireNodeProxy? proxy = null;
         if (watched is not null)
         {
-            proxy = session.Registry.BindNode(watched.NodeId);
-            proxy.Removed += () =>
-                Console.WriteLine(
-                    $"  the daemon destroyed node {watched.NodeId} ('{watched.NodeName}')"
-                );
+            proxy = await session.Registry.BindAsync(watched, cancellationToken);
+            proxy.Removed += (_, _) =>
+                Console.WriteLine($"  the daemon destroyed node {watched.Id} ('{watched.Name}')");
 
-            Console.WriteLine(
-                $"Also watching node {watched.NodeId} ('{watched.NodeName}') for removal."
-            );
+            Console.WriteLine($"Also watching node {watched.Id} ('{watched.Name}') for removal.");
         }
 
         try
@@ -112,7 +116,10 @@ internal static class GraphCommands
             )
             {
                 Console.WriteLine(
-                    $"[{graph.Version}] nodes={graph.Nodes.Length} "
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"[{graph.Version}] nodes={graph.Nodes.Length} "
+                    )
                         + $"ports={graph.Ports.Length} links={graph.Links.Length} "
                         + $"devices={graph.Devices.Length} clients={graph.Clients.Length}"
                 );
@@ -127,7 +134,10 @@ internal static class GraphCommands
             if (proxy is not null)
             {
                 if (proxy.IsRemoved)
+                {
                     Console.WriteLine("  the watched node is gone.");
+                }
+
                 await proxy.DisposeAsync().ConfigureAwait(false);
             }
         }
@@ -137,7 +147,7 @@ internal static class GraphCommands
 
     public static async Task<int> VolumeAsync(string[] args, CancellationToken cancellationToken)
     {
-        string? target = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : null;
+        string? target = args is [var first, ..] && first is not ['-', ..] ? first : null;
         string? setRaw = Program.OptionValue(args, "--set");
         bool mute = Program.HasFlag(args, "--mute");
         bool unmute = Program.HasFlag(args, "--unmute");
@@ -157,18 +167,22 @@ internal static class GraphCommands
                 || setLevel > 1
             )
             {
-                Console.Error.WriteLine($"--set takes a volume from 0 to 1, not '{setRaw}'.");
+                await Console.Error.WriteLineAsync(
+                    $"--set takes a volume from 0 to 1, not '{setRaw}'."
+                );
                 return 2;
             }
         }
 
         if (mute && unmute)
         {
-            Console.Error.WriteLine("--mute and --unmute together make no sense; pick one.");
+            await Console.Error.WriteLineAsync(
+                "--mute and --unmute together make no sense; pick one."
+            );
             return 2;
         }
 
-        await using var session = await Session
+        await using Session session = await Session
             .ConnectAsync("sample-volume", cancellationToken)
             .ConfigureAwait(false);
 
@@ -177,7 +191,7 @@ internal static class GraphCommands
             : FindNode(session, target);
         if (node is null)
         {
-            Console.Error.WriteLine(
+            await Console.Error.WriteLineAsync(
                 target is null
                     ? "No default sink in this session; name a node explicitly."
                     : $"No node matches '{target}'."
@@ -185,10 +199,12 @@ internal static class GraphCommands
             return Program.NothingToDo;
         }
 
-        Console.WriteLine($"Node [{node.NodeId}] {node.Description ?? node.NodeName}:");
+        Console.WriteLine($"Node [{node.Id}] {node.Description ?? node.Name}:");
 
-        await using PipeWireNodeProxy control = session.Registry.BindNode(node.NodeId);
-        await control.ReadyAsync(cancellationToken).ConfigureAwait(false);
+        await using PipeWireNodeProxy control = await session.Registry.BindAsync(
+            node,
+            cancellationToken
+        );
 
         float? before = await control.GetVolumeAsync(cancellationToken).ConfigureAwait(false);
         bool? mutedBefore = await control.GetMutedAsync(cancellationToken).ConfigureAwait(false);
@@ -213,31 +229,48 @@ internal static class GraphCommands
 
     public static async Task<int> DefaultsAsync(CancellationToken cancellationToken)
     {
-        await using var session = await Session
+        await using Session session = await Session
             .ConnectAsync("sample-defaults", cancellationToken)
             .ConfigureAwait(false);
 
-        PipeWireMetadataProxy? store = session.Registry.BindMetadata("default");
-        if (store is null)
+        PipeWireMetadataProxy? defaults = await session.Registry.BindMetadataAsync(
+            "default",
+            cancellationToken
+        );
+        if (defaults is null)
         {
-            Console.Error.WriteLine(
+            await Console.Error.WriteLineAsync(
                 "No 'default' metadata store; this session has no session manager."
             );
             return Program.NothingToDo;
         }
 
-        await using (store)
+        await using (defaults)
         {
-            await store.ReadyAsync(cancellationToken).ConfigureAwait(false);
-            Console.WriteLine($"Default sink:   {store.DefaultAudioSink?.NameValue ?? "<none>"}");
-            Console.WriteLine($"Default source: {store.DefaultAudioSource?.NameValue ?? "<none>"}");
-            Console.WriteLine($"Clock rate:     {Render(store.ClockRate)} Hz");
-            Console.WriteLine($"Clock quantum:  {Render(store.ClockQuantum)}");
+            var devices = new PipeWireDefaultDevices(defaults);
+            Console.WriteLine($"Default sink:   {devices.AudioSink ?? "<none>"}");
+            Console.WriteLine($"Default source: {devices.AudioSource ?? "<none>"}");
+        }
+
+        PipeWireMetadataProxy? settings = await session.Registry.BindMetadataAsync(
+            "settings",
+            cancellationToken
+        );
+        if (settings is null)
+        {
+            return 0;
+        }
+
+        await using (settings)
+        {
+            var clock = new PipeWireClockSettings(settings);
+            Console.WriteLine($"Clock rate:     {Render(clock.Rate)} Hz");
+            Console.WriteLine($"Clock quantum:  {Render(clock.Quantum)}");
             Console.WriteLine(
-                $"Quantum range:  {Render(store.ClockMinQuantum)}..{Render(store.ClockMaxQuantum)}"
+                $"Quantum range:  {Render(clock.MinQuantum)}..{Render(clock.MaxQuantum)}"
             );
-            Console.WriteLine($"Forced rate:    {Render(store.ClockForcedRate)}");
-            Console.WriteLine($"Forced quantum: {Render(store.ClockForcedQuantum)}");
+            Console.WriteLine($"Forced rate:    {Render(clock.ForcedRate)}");
+            Console.WriteLine($"Forced quantum: {Render(clock.ForcedQuantum)}");
         }
 
         return 0;
@@ -249,16 +282,22 @@ internal static class GraphCommands
         CancellationToken cancellationToken
     )
     {
-        PipeWireMetadataProxy? store = session.Registry.BindMetadata("default");
+        PipeWireMetadataProxy? store = await session.Registry.BindMetadataAsync(
+            "default",
+            cancellationToken
+        );
         if (store is null)
+        {
             return null;
+        }
 
         await using (store)
         {
-            await store.ReadyAsync(cancellationToken).ConfigureAwait(false);
-            string? name = store.DefaultAudioSink?.NameValue;
+            string? name = new PipeWireDefaultDevices(store).AudioSink;
             if (name is null)
+            {
                 return null;
+            }
 
             return FindNode(session, name);
         }
@@ -271,8 +310,10 @@ internal static class GraphCommands
         {
             foreach (PipeWireNode node in session.Registry.Nodes)
             {
-                if (node.NodeId == id)
+                if (node.Id == id)
+                {
                     return node;
+                }
             }
 
             return null;
@@ -282,7 +323,7 @@ internal static class GraphCommands
         int matches = 0;
         foreach (PipeWireNode node in session.Registry.Nodes)
         {
-            string haystack = $"{node.NodeName} {node.Description}";
+            string haystack = $"{node.Name} {node.Description}";
             if (haystack.Contains(target, StringComparison.OrdinalIgnoreCase))
             {
                 first ??= node;
@@ -291,7 +332,15 @@ internal static class GraphCommands
         }
 
         if (matches > 1)
-            Console.WriteLine($"  '{target}' matches {matches} nodes; using [{first!.NodeId}].");
+        {
+            // ! Checked above: there is at least one match.
+            Console.WriteLine(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  '{target}' matches {matches} nodes; using [{first!.Id}]."
+                )
+            );
+        }
 
         return first;
     }
@@ -299,8 +348,15 @@ internal static class GraphCommands
     private static string Render(float? value) =>
         value.HasValue ? value.Value.ToString("F2", CultureInfo.InvariantCulture) : "<unknown>";
 
-    private static string Render(bool? value) =>
-        value.HasValue ? (value.Value ? "yes" : "no") : "<unknown>";
+    private static string Render(bool? value)
+    {
+        if (value.HasValue)
+        {
+            return value.Value ? "yes" : "no";
+        }
+
+        return "<unknown>";
+    }
 
     private static string Render(int? value) =>
         value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : "<unset>";

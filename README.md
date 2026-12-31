@@ -26,10 +26,10 @@ await using var ctx = new PipeWireContext();
 await ctx.StartAsync();
 
 await using var registry = new PipeWireRegistry(ctx);
-await registry.WaitForInitialEnumerationAsync();
+await registry.ReadyAsync();
 
 foreach (PipeWireNode node in registry.Nodes)
-    Console.WriteLine($"[{node.NodeId}] {node.Description} ({node.MediaClass})");
+    Console.WriteLine($"[{node.Id}] {node.Description} ({node.MediaClass})");
 ```
 
 A `PipeWireContext` is one connection and one event loop thread; a `PipeWireRegistry` keeps a live
@@ -70,7 +70,7 @@ sudo dnf install pipewire wireplumber          # Fedora
 sudo pacman -S pipewire wireplumber            # Arch
 ```
 
-Both packages are Native AOT compatible, and CI publishes and runs the sample as AOT on every build.
+The packages are Native AOT compatible, and CI publishes and runs the sample as AOT on every build.
 
 ## Reading the graph
 
@@ -81,7 +81,7 @@ it for point queries, or consume `WatchAsync` for one snapshot per change.
 await foreach (PipeWireGraphSnapshot graph in registry.WatchAsync(cancellationToken))
 {
     foreach (PipeWireNode node in graph.Nodes)
-        Console.WriteLine($"[{graph.Version}] [{node.NodeId}] {node.Description}");
+        Console.WriteLine($"[{graph.Version}] [{node.Id}] {node.Description}");
 }
 ```
 
@@ -90,7 +90,7 @@ To wait for something to appear, `WaitForAsync` returns it once a snapshot has i
 
 ```csharp
 PipeWireNode mic = await registry.WaitForAsync(
-    g => g.Nodes.FirstOrDefault(n => n.NodeName == "alsa_input.usb-mic"),
+    g => g.Nodes.FirstOrDefault(n => n.Name == "alsa_input.usb-mic"),
     cancellationToken);
 ```
 
@@ -109,7 +109,7 @@ await using ScreenCastSession session = await portal.StartAsync(new() { Sources 
 using SafeHandle remote = await session.OpenPipeWireRemoteAsync();
 
 await using var ctx = new PipeWireContext();
-await ctx.StartOnFdAsync(remote, cancellationToken);
+await ctx.StartAsync(remote, cancellationToken);
 // session.Streams[0].NodeId is the node to capture
 ```
 
@@ -119,12 +119,10 @@ as any `SafeHandle`.
 ## Acting on one object
 
 Bind a proxy to act on one object: volumes and mutes on nodes, profiles and routes on devices,
-permissions on clients, defaults and clock on metadata. A proxy is used with `await using` and
-reports readiness through `ReadyAsync`.
+permissions on clients, defaults and clock on metadata.
 
 ```csharp
-await using PipeWireNodeProxy node = registry.BindNode(nodeId);
-await node.ReadyAsync(cancellationToken);
+await using PipeWireNodeProxy node = await registry.BindAsync(speaker, cancellationToken);
 
 float? volume = await node.GetVolumeAsync(cancellationToken);
 bool? muted = await node.GetMutedAsync(cancellationToken);
@@ -134,29 +132,36 @@ await node.SetVolumeAsync(0.5f, cancellationToken);
 await node.SetMutedAsync(false, cancellationToken);
 ```
 
-Device routes and profiles work the same way through `registry.BindDevice`:
+Device routes and profiles work the same way through a bound device:
 
 ```csharp
-await using PipeWireDeviceProxy device = registry.BindDevice(deviceId);
-await device.ReadyAsync(cancellationToken);
+await using PipeWireDeviceProxy device = await registry.BindAsync(card, cancellationToken);
 
-foreach (SpaObject route in await device.EnumerateRoutesAsync(cancellationToken))
-    Console.WriteLine(route);
+foreach (PipeWireRoute route in await device.EnumerateRoutesAsync(cancellationToken))
+    Console.WriteLine($"{route.Description}: {route.Availability}");
 ```
 
-The session defaults - default sink and source, graph clock rate and quantum - live in the `default`
-metadata store, which is absent on a session with no session manager running:
+The session manager keeps the default devices in the `default` metadata store, and the daemon keeps the graph's clock
+in `settings`. A session without a session manager has no `default` store:
 
 ```csharp
-PipeWireMetadataProxy? store = registry.BindMetadata("default");
+PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cancellationToken);
 if (store is not null)
 {
     await using (store)
     {
-        await store.ReadyAsync(cancellationToken);
-        Console.WriteLine($"sink: {store.DefaultAudioSink?.NameValue}");
-        Console.WriteLine($"source: {store.DefaultAudioSource?.NameValue}");
-        Console.WriteLine($"clock: {store.ClockRate} Hz / quantum {store.ClockQuantum}");
+        var devices = new PipeWireDefaultDevices(store);
+        Console.WriteLine($"sink: {devices.AudioSink}, source: {devices.AudioSource}");
+    }
+}
+
+PipeWireMetadataProxy? settings = await registry.BindMetadataAsync("settings", cancellationToken);
+if (settings is not null)
+{
+    await using (settings)
+    {
+        var clock = new PipeWireClockSettings(settings);
+        Console.WriteLine($"{clock.Rate} Hz, {clock.Quantum} samples a cycle");
     }
 }
 ```
@@ -165,13 +170,12 @@ if (store is not null)
 
 ```csharp
 // Output port first, input port second.
-PipeWireLink link = await registry.CreateLink(outputPortId, inputPortId)
-    .ExecuteAsync(cancellationToken);
+PipeWireLink link = await registry.CreateLinkAsync(output, input, cancellationToken: cancellationToken);
 
-await registry.RemoveLinkAsync(link, cancellationToken);
+await registry.DestroyAsync(link, cancellationToken);
 ```
 
-`WithPassive()` makes a link follow the graph without forcing the nodes active. Most applications
+`LinkOptions.IsPassive` makes a link follow the graph without forcing the nodes active. Most applications
 never call this: routing is the session manager's job, as
 [docs/pipewire-concepts.md](docs/pipewire-concepts.md) explains.
 
@@ -190,10 +194,10 @@ capture.Connect();
 
 ```csharp
 await using var output = new PipeWireAudioOutput(ctx, "sample_synth");
-output.FillSamples += (_, samples, sampleRate, channels, format) =>
+output.FillSamples = buffer =>
 {
     // The byte count written; 0 publishes silence.
-    return WriteTone(samples, sampleRate, channels);
+    return WriteTone(buffer.Samples, buffer.SampleRate, buffer.Channels);
 };
 
 output.Connect();
@@ -211,18 +215,18 @@ camera.Connect();   // auto-selects the default video source
 
 ```csharp
 await using var screen = new PipeWireVideoOutput(ctx, "sample_screen", 1280, 720);
-screen.FillFrame += (_, pixels, stride, width, height, format) =>
+screen.FillFrame = buffer =>
 {
-    Render(pixels, stride, width, height);
+    Render(buffer.Pixels, buffer.Stride, buffer.Width, buffer.Height);
     return true;          // false publishes nothing this cycle
 };
 
 screen.Connect();
 ```
 
-Frames are `ref struct`s delivered on the loop thread and valid only for the handler; `Clone` what
-must outlive it. They carry the pixels or samples, the negotiated format, the backing memory and
-four timestamps. Fill callbacks write straight into the daemon's buffer, so there is no intermediate
+Frames are `ref struct`s delivered on the loop thread and valid only for the handler. `Hold` keeps a
+video frame's buffer longer, `Copy` copies it. A frame carries the pixels or samples, the negotiated
+format, the backing memory and its timing. Fill callbacks write straight into the daemon's buffer, so there is no intermediate
 copy, and capture can take DMA-BUF buffers for GPU sources.
 
 [docs/streaming.md](docs/streaming.md) covers timestamps and A/V sync, DMA-BUF, explicit sync and
@@ -261,7 +265,7 @@ if (SpaPod.TryParse(bytes, out SpaValue? value) && value is SpaInt rate)
 
 ## Sample app
 
-`samples/PipeWire.NET.SampleConsole` is a small CLI over both packages, and the quickest way to see
+`samples/PipeWire.NET.SampleConsole` is a small CLI over the packages, and the quickest way to see
 whether your machine is set up.
 
 ```sh
@@ -308,29 +312,24 @@ bindings cover.
 
 ## How it is built
 
-The low-level bindings in `src/PipeWire.NET/generated/` are produced by
-[ClangSharpPInvokeGenerator](https://github.com/dotnet/ClangSharp) from the installed PipeWire
-headers and committed, so consumers never run the generator. Four passes produce them: the ABI
-(`pipewire.rsp`) and one per library whose macros are needed (`pipewire-constants.rsp`, `libc.rsp`,
-`libdrm.rsp`). The hand-written types on top - context, registry, proxies, providers, streams,
-filters, the SPA pod codec - are ordinary C#.
+[ClangSharp](https://github.com/dotnet/ClangSharp) produces the low-level bindings in
+`src/PipeWire.NET/generated/` from the headers of one PipeWire release, which `generate/inputs.json` pins.
+They are committed, so a build never runs the generator. The types on top (context, registry, proxies,
+providers, streams, filters and the SPA pod codec) are ordinary C#.
 
-To regenerate after a PipeWire version bump, on Linux with `libpipewire-0.3-dev` and `libclang-dev`:
+After changing the pinned release or the generator, on Linux with clang 23:
 
 ```sh
-dotnet tool install --global ClangSharpPInvokeGenerator --version 23.1.5
-bash generate/generate.sh
+dotnet tool restore
+dotnet run generate/Generate.cs
 ```
 
-CI regenerates on every build and fails if the committed output drifts.
+CI regenerates them and fails if the committed files differ.
 
 ### PipeWire version policy
 
-The bindings are generated from the headers of one specific release, recorded in
-`generate/HEADER-VERSION` and enforced by the generator. That release is what the committed bindings
-describe and what `build/verify-linux.sh` runs against on a desktop machine. CI runs the PipeWire its
-Ubuntu runner ships (1.6.2 on Ubuntu 26.04), and checks the bindings only when that is the pinned
-release.
+`dotnet run eng/Verify.cs` runs every test on a desktop machine with the pinned release. CI runs the
+PipeWire of its Ubuntu runner (1.6.2 on Ubuntu 26.04).
 
 Older daemons are not rejected and should mostly work: the library binds a small, long-stable part
 of the protocol. What an older daemon can lack is usually a whole interface, and binding one that is
@@ -340,8 +339,8 @@ supported, open an issue with the version.
 ## Testing
 
 ```sh
-dotnet test --filter "TestCategory!=Integration"     # pure logic, runs anywhere
-dotnet test --filter "TestCategory=Integration"      # needs a running daemon
+dotnet test --solution PipeWire.NET.slnx --filter "TestCategory!=Integration"     # pure logic, runs anywhere
+dotnet test --solution PipeWire.NET.slnx --filter "TestCategory=Integration"      # needs a running daemon
 ```
 
 Integration tests run against a live daemon, some of them driving real producers through GStreamer.

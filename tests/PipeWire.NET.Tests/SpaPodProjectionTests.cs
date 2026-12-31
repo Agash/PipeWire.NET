@@ -1,12 +1,9 @@
-using System.Collections.Immutable;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
 /// <summary>
-/// Narrowing a served parameter to what a filter allows - the projection half of
-/// <c>spa_pod_filter</c>.
+/// What of a served parameter a filter leaves, as <c>spa_pod_filter</c> has it.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -15,36 +12,10 @@ namespace PipeWire.NET.Tests;
 /// them cannot produce, and the failure appears much later as a stream that connects and then
 /// carries nothing.
 /// </para>
-/// <para>
-/// The companion to <c>SpaPodFilter</c>, which answers only whether a candidate survives. A boolean
-/// is enough to decide whether to offer a parameter; it is not enough to say what to offer.
-/// </para>
 /// </remarks>
 [TestClass]
 public sealed class SpaPodProjectionTests
 {
-    private static SpaObject Format(params (SpaKey Key, SpaValue Value)[] properties) =>
-        new(
-            SpaType.ObjectFormat,
-            SpaParamType.EnumFormat,
-            [.. properties.Select(p => new SpaPodProperty(p.Key, 0, p.Value))]
-        );
-
-    private static SpaChoice Enum(params int[] values) =>
-        new(
-            SpaChoiceType.Enum,
-            SpaType.Int,
-            [new SpaInt(values[0]), .. values.Select(v => (SpaValue)new SpaInt(v))]
-        );
-
-    private static SpaChoice Range(int def, int min, int max) =>
-        new(SpaChoiceType.Range, SpaType.Int, [new SpaInt(def), new SpaInt(min), new SpaInt(max)]);
-
-    private static SpaValue? ValueOf(SpaObject? o, SpaKey key) => o?.Find(key)?.Value;
-
-    private static int[] Members(SpaChoice c) =>
-        [.. c.Alternatives.Skip(1).OfType<SpaInt>().Select(i => i.Value).Distinct()];
-
     /// <summary>Two enumerations narrow to the members they share.</summary>
     /// <remarks>
     /// The case that makes a boolean matcher insufficient: both sides "match", but the answer is
@@ -65,9 +36,10 @@ public sealed class SpaPodProjectionTests
         var choice = ValueOf(got, SpaFormat.AudioRate) as SpaChoice;
         Assert.IsNotNull(choice, "the narrowed rate is not a choice");
 
-        CollectionAssert.AreEquivalent(
-            new[] { 48000, 96000 },
-            Members(choice!),
+        Assert.AreSequenceEqual(
+            [48000, 96000],
+            Members(choice),
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder,
             "the intersection kept the wrong members"
         );
     }
@@ -91,7 +63,7 @@ public sealed class SpaPodProjectionTests
         Assert.IsNotNull(choice);
         Assert.AreEqual(
             new SpaInt(48000),
-            choice!.Alternatives[0],
+            choice.Alternatives[0],
             "the candidate's preference led instead of the filter's"
         );
     }
@@ -124,9 +96,10 @@ public sealed class SpaPodProjectionTests
             choice,
             "a survivor copied more than once stays an enumeration, as upstream leaves it"
         );
-        CollectionAssert.AreEquivalent(
-            new[] { 48000 },
-            Members(choice!),
+        Assert.AreSequenceEqual(
+            [48000],
+            Members(choice),
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder,
             "the only surviving value should be 48000"
         );
     }
@@ -145,8 +118,12 @@ public sealed class SpaPodProjectionTests
         var choice = ValueOf(got, SpaFormat.AudioRate) as SpaChoice;
         Assert.IsNotNull(choice);
 
-        int[] kept = [.. choice!.Alternatives.Skip(1).OfType<SpaInt>().Select(i => i.Value)];
-        CollectionAssert.AreEquivalent(new[] { 44100, 48000 }, kept);
+        int[] kept = [.. choice.Alternatives.Skip(1).OfType<SpaInt>().Select(i => i.Value)];
+        Assert.AreSequenceEqual(
+            [44100, 48000],
+            kept,
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder
+        );
     }
 
     /// <summary>Two ranges narrow to their overlap.</summary>
@@ -165,7 +142,7 @@ public sealed class SpaPodProjectionTests
 
         Assert.AreEqual(
             new SpaInt(44100),
-            choice!.Alternatives[1],
+            choice.Alternatives[1],
             "the low end should be the higher minimum"
         );
         Assert.AreEqual(
@@ -213,49 +190,13 @@ public sealed class SpaPodProjectionTests
         );
     }
 
-    /// <summary>The projection never contradicts the matcher.</summary>
-    /// <remarks>
-    /// The two encode the same rules and are used together - the matcher to decide whether to
-    /// answer, the projection to say what. If they ever disagreed, a node would either offer a
-    /// parameter it then could not narrow, or narrow one it had already refused.
-    /// </remarks>
-    [TestMethod]
-    public void TheProjectionAndTheMatcher_NeverDisagree()
-    {
-        SpaChoice[] shapes =
-        [
-            Enum(44100, 48000),
-            Enum(48000, 96000),
-            Enum(8000),
-            Range(48000, 44100, 96000),
-            Range(44100, 8000, 44100),
-        ];
-
-        foreach (SpaChoice a in shapes)
-        {
-            foreach (SpaChoice b in shapes)
-            {
-                SpaObject mine = Format((SpaFormat.AudioRate, a));
-                SpaObject theirs = Format((SpaFormat.AudioRate, b));
-
-                bool matches = SpaPodFilter.Matches(mine, theirs);
-                bool projects = SpaPodProjection.Project(mine, theirs) is not null;
-
-                Assert.AreEqual(
-                    matches,
-                    projects,
-                    $"matcher said {matches} and projection said {projects} for {a.Kind} vs {b.Kind}"
-                );
-            }
-        }
-    }
-
     /// <summary>Range against range: the overlap, defaulting to the filter's value if it lands in it.</summary>
     /// <remarks>filter.h 185-223: the filter's default, else the candidate's, else the overlap's minimum.</remarks>
     [TestMethod]
     public void TwoRanges_DefaultToTheFiltersValue_ThenTheCandidates_ThenTheMinimum()
     {
-        SpaChoice Overlap(SpaChoice mine, SpaChoice theirs) =>
+        // ! A missing value fails the test here.
+        static SpaChoice Overlap(SpaChoice mine, SpaChoice theirs) =>
             (SpaChoice)
                 ValueOf(
                     SpaPodProjection.Project(
@@ -302,7 +243,7 @@ public sealed class SpaPodProjectionTests
         Assert.IsNotNull(got);
         Assert.AreEqual(
             SpaChoiceType.Range,
-            got!.Kind,
+            got.Kind,
             "upstream marks the overlap of range and step as a plain range (filter.h 223)"
         );
         Assert.AreEqual(new SpaInt(32), got.Alternatives[1]);
@@ -331,7 +272,7 @@ public sealed class SpaPodProjectionTests
             SpaFormat.AudioRate
         );
         Assert.IsNotNull(and, "flags against flags is the supported pairing");
-        Assert.AreEqual(new SpaInt(0b0010), and!.Alternatives[0], "flags intersect by AND");
+        Assert.AreEqual(new SpaInt(0b0010), and.Alternatives[0], "flags intersect by AND");
     }
 
     /// <summary>A property only the filter has is carried into the answer, unless marked drop.</summary>
@@ -346,7 +287,11 @@ public sealed class SpaPodProjectionTests
             [
                 new SpaPodProperty(SpaFormat.AudioRate, SpaPodPropFlags.None, new SpaInt(48000)),
                 new SpaPodProperty(SpaFormat.AudioChannels, SpaPodPropFlags.None, new SpaInt(2)),
-                new SpaPodProperty(SpaFormat.AudioFormat, SpaPodPropFlags.Drop, new SpaId(283)),
+                new SpaPodProperty(
+                    SpaFormat.AudioFormat,
+                    SpaPodPropFlags.Drop,
+                    new SpaId(SpaIdValue.FromRaw(283))
+                ),
             ]
         );
 
@@ -359,7 +304,7 @@ public sealed class SpaPodProjectionTests
             "the filter-only property should be carried in"
         );
         Assert.IsNull(
-            got!.Find(SpaFormat.AudioFormat),
+            got.Find(SpaFormat.AudioFormat),
             "a filter-only property marked drop should be left out"
         );
     }
@@ -385,6 +330,7 @@ public sealed class SpaPodProjectionTests
             [new SpaPodProperty(SpaFormat.AudioRate, SpaPodPropFlags.Mandatory, new SpaInt(48000))]
         );
 
+        // ! The object was built with this property.
         Assert.AreEqual(
             SpaPodPropFlags.Mandatory,
             SpaPodProjection.Project(mine, theirs)!.Find(SpaFormat.AudioRate)!.Flags,
@@ -421,13 +367,35 @@ public sealed class SpaPodProjectionTests
             )
         );
 
-        var got = ValueOf(SpaPodProjection.Project(mine, theirs), SpaFormat.AudioRate);
+        SpaValue? got = ValueOf(SpaPodProjection.Project(mine, theirs), SpaFormat.AudioRate);
         Assert.IsNotNull(got, "the swap still intersects; it only changes which side leads");
-        SpaValue lead = got is SpaChoice c ? c.Alternatives[0] : got!;
+        SpaValue lead = got is SpaChoice c ? c.Alternatives[0] : got;
         Assert.AreEqual(
             new SpaInt(96000),
             lead,
             "with the filter's default invalid, the candidate's order should lead"
         );
     }
+
+    private static SpaObject Format(params (SpaKey Key, SpaValue Value)[] properties) =>
+        new(
+            SpaType.ObjectFormat,
+            SpaParamType.EnumFormat,
+            [.. properties.Select(p => new SpaPodProperty(p.Key, SpaPodPropFlags.None, p.Value))]
+        );
+
+    private static SpaChoice Enum(params int[] values) =>
+        new(
+            SpaChoiceType.Enum,
+            SpaType.Int,
+            [new SpaInt(values[0]), .. values.Select(v => (SpaValue)new SpaInt(v))]
+        );
+
+    private static SpaChoice Range(int def, int min, int max) =>
+        new(SpaChoiceType.Range, SpaType.Int, [new SpaInt(def), new SpaInt(min), new SpaInt(max)]);
+
+    private static SpaValue? ValueOf(SpaObject? o, SpaKey key) => o?.Find(key)?.Value;
+
+    private static int[] Members(SpaChoice c) =>
+        [.. c.Alternatives.Skip(1).OfType<SpaInt>().Select(i => i.Value).Distinct()];
 }

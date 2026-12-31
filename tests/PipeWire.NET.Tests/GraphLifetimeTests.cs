@@ -1,6 +1,6 @@
-using System.Collections.Immutable;
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -22,202 +22,183 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class GraphLifetimeTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
-
-    private static async Task<(PipeWireContext Context, PipeWireRegistry Registry)> ConnectAsync(
-        string name,
-        CancellationToken cancellationToken
-    )
-    {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return (context, registry);
-    }
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(20);
 
     [TestMethod]
     public async Task WhenANodeGoesAway_ItsPortsLeaveTheGraphToo()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // The observer outlives the owner, so it sees the whole removal sequence.
-        (PipeWireContext observerContext, PipeWireRegistry observer) = await ConnectAsync(
+        await using GraphSession observerSession = await GraphSession.ConnectAsync(
             "pwnet-observer",
             cts.Token
         );
+        PipeWireRegistry observer = observerSession.Registry;
+        uint nodeId;
+        uint[] portIds;
 
-        await using (observerContext)
-        await using (observer)
         {
-            uint nodeId;
-            uint[] portIds;
-
-            (PipeWireContext ownerContext, PipeWireRegistry owner) = await ConnectAsync(
+            await using GraphSession ownerSession = await GraphSession.ConnectAsync(
                 "pwnet-owner",
                 cts.Token
             );
-            await using (ownerContext)
-            {
-                PipeWireNode node = await owner.CreateVirtualSinkAsync(
-                    "Cascade",
-                    "pwnet_cascade",
-                    cts.Token
-                );
-                nodeId = node.NodeId;
-
-                PipeWireGraphSnapshot seen = await observer.WaitUntilAsync(
-                    g => g.GetPortsForNode(nodeId).Length == 4,
-                    cts.Token
-                );
-                portIds = [.. seen.GetPortsForNode(nodeId).Select(p => p.PortId)];
-
-                await owner.DisposeAsync();
-            }
-
-            PipeWireGraphSnapshot after = await observer.WaitUntilAsync(
-                g => g.GetNode(nodeId) is null,
+            PipeWireRegistry owner = ownerSession.Registry;
+            PipeWireNode node = await owner.CreateVirtualSinkAsync(
+                "Cascade",
+                new() { Name = "pwnet_cascade" },
                 cts.Token
             );
+            nodeId = node.Id;
 
-            Assert.AreEqual(
-                0,
-                after.GetPortsForNode(nodeId).Length,
-                "the node's ports must not outlive it in the adjacency index"
+            PipeWireGraphSnapshot seen = await observer.WaitUntilAsync(
+                g => g.GetPortsForNode(nodeId).Length == 4,
+                cts.Token
             );
-            foreach (uint portId in portIds)
-                Assert.IsNull(after.GetPort(portId), $"port {portId} is still in the graph");
+            portIds = [.. seen.GetPortsForNode(nodeId).Select(p => p.Id)];
+
+            await owner.DisposeAsync();
+        }
+
+        PipeWireGraphSnapshot after = await observer.WaitUntilAsync(
+            g => g.GetNode(nodeId) is null,
+            cts.Token
+        );
+
+        Assert.IsEmpty(
+            after.GetPortsForNode(nodeId),
+            "the node's ports must not outlive it in the adjacency index"
+        );
+        foreach (uint portId in portIds)
+        {
+            Assert.IsNull(after.GetPort(portId), $"port {portId} is still in the graph");
         }
     }
 
     [TestMethod]
     public async Task DisposingTheOwningRegistryTwice_DestroysEachProxyOnce()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-dispose",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "D",
+            new() { Name = "pwnet_dispose_node" },
+            cts.Token
+        );
 
-        await using (context)
-        {
-            PipeWireNode node = await registry.CreateVirtualSinkAsync(
-                "D",
-                "pwnet_dispose_node",
-                cts.Token
-            );
+        // A second pw_proxy_destroy trips an assertion in PipeWire and aborts the process, so
+        // surviving this is necessary - but survival alone would also hold if disposal did
+        // nothing, so a second connection has to confirm the node actually went away.
+        await registry.DisposeAsync();
+        await registry.DisposeAsync();
 
-            // A second pw_proxy_destroy trips an assertion in PipeWire and aborts the process, so
-            // surviving this is necessary - but survival alone would also hold if disposal did
-            // nothing, so a second connection has to confirm the node actually went away.
-            await registry.DisposeAsync();
-            await registry.DisposeAsync();
-
-            (PipeWireContext watcherContext, PipeWireRegistry watcher) = await ConnectAsync(
-                "pwnet-dispose-watch",
-                cts.Token
-            );
-            await using (watcherContext)
-            await using (watcher)
-            {
-                PipeWireGraphSnapshot after = await watcher.WaitUntilAsync(
-                    g => g.GetNode(node.NodeId) is null,
-                    cts.Token
-                );
-                Assert.IsNull(
-                    after.GetNode(node.NodeId),
-                    "disposing the owner must destroy the node it created"
-                );
-            }
-        }
+        await using GraphSession watcherSession = await GraphSession.ConnectAsync(
+            "pwnet-dispose-watch",
+            cts.Token
+        );
+        PipeWireRegistry watcher = watcherSession.Registry;
+        PipeWireGraphSnapshot after = await watcher.WaitUntilAsync(
+            g => g.GetNode(node.Id) is null,
+            cts.Token
+        );
+        Assert.IsNull(
+            after.GetNode(node.Id),
+            "disposing the owner must destroy the node it created"
+        );
     }
 
     [TestMethod]
     public async Task ADestroyedNodesProxyIsReleasedByTheRemovalPath()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-release",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode a = await registry.CreateVirtualSinkAsync(
+            "L1",
+            new() { Name = "pwnet_rel_a" },
+            cts.Token
+        );
+        PipeWireNode b = await registry.CreateVirtualSinkAsync(
+            "L2",
+            new() { Name = "pwnet_rel_b" },
+            cts.Token
+        );
 
-        await using (context)
-        await using (registry)
-        {
-            PipeWireNode a = await registry.CreateVirtualSinkAsync("L1", "pwnet_rel_a", cts.Token);
-            PipeWireNode b = await registry.CreateVirtualSinkAsync("L2", "pwnet_rel_b", cts.Token);
+        PipeWireGraphSnapshot ready = await registry.WaitUntilAsync(
+            g => g.GetPortsForNode(a.Id).Length == 4 && g.GetPortsForNode(b.Id).Length == 4,
+            cts.Token
+        );
 
-            PipeWireGraphSnapshot ready = await registry.WaitUntilAsync(
-                g =>
-                    g.GetPortsForNode(a.NodeId).Length == 4
-                    && g.GetPortsForNode(b.NodeId).Length == 4,
-                cts.Token
-            );
+        PipeWireLink link = await registry.CreateLinkAsync(
+            ready.GetPortsForNode(a.Id, SpaDirection.Output).First(),
+            ready.GetPortsForNode(b.Id, SpaDirection.Input).First(),
+            cancellationToken: cts.Token
+        );
 
-            PipeWireLink link = await registry.CreateLinkAsync(
-                ready.GetPortsForNode(a.NodeId, PipeWirePortDirection.Out).First(),
-                ready.GetPortsForNode(b.NodeId, PipeWirePortDirection.In).First(),
-                cts.Token
-            );
+        // Removal arrives as global_remove, which hands the proxy to the handle; disposal then
+        // must not destroy it a second time.
+        Assert.IsNotNull(registry.Current.GetLink(link.Id), "the link must exist before removal");
 
-            // Removal arrives as global_remove, which hands the proxy to the handle; disposal then
-            // must not destroy it a second time.
-            Assert.IsNotNull(
-                registry.Current.GetLink(link.LinkId),
-                "the link must exist before removal"
-            );
+        await registry.DestroyAsync(link, cts.Token);
+        PipeWireGraphSnapshot after = await registry.WaitUntilAsync(
+            g => g.GetLink(link.Id) is null,
+            cts.Token
+        );
 
-            await registry.RemoveLinkAsync(link, cts.Token);
-            PipeWireGraphSnapshot after = await registry.WaitUntilAsync(
-                g => g.GetLink(link.LinkId) is null,
-                cts.Token
-            );
-
-            Assert.IsNull(after.GetLink(link.LinkId));
-            Assert.AreEqual(
-                0,
-                after.GetOutputLinksForPort(link.OutputPortId).Length,
-                "the removed link must leave the adjacency index too"
-            );
-        }
+        Assert.IsNull(after.GetLink(link.Id));
+        Assert.IsEmpty(
+            after.GetOutputLinksForPort(link.OutputPortId),
+            "the removed link must leave the adjacency index too"
+        );
     }
 
     [TestMethod]
     public async Task WatchAsync_NeverGoesBackwardsAndEndsAtTheCurrentGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-watch",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        var seen = new List<long>();
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "W",
+            new() { Name = "pwnet_watch" },
+            cts.Token
+        );
 
-        await using (context)
-        await using (registry)
+        await foreach (PipeWireGraphSnapshot graph in registry.WatchAsync(cts.Token))
         {
-            var seen = new List<long>();
-            PipeWireNode node = await registry.CreateVirtualSinkAsync(
-                "W",
-                "pwnet_watch",
-                cts.Token
-            );
+            seen.Add(graph.Version);
 
-            await foreach (PipeWireGraphSnapshot graph in registry.WatchAsync(cts.Token))
+            // A dropped snapshot is allowed; an out-of-order one is not.
+            if (seen.Count > 1)
             {
-                seen.Add(graph.Version);
-
-                // A dropped snapshot is allowed; an out-of-order one is not.
-                if (seen.Count > 1)
-                    Assert.IsTrue(
-                        seen[^1] > seen[^2],
+                Assert.IsGreaterThan(
+                    seen[^2],
+                    seen[^1],
+                    string.Create(
+                        CultureInfo.InvariantCulture,
                         $"version went {seen[^2]} -> {seen[^1]}; the stream must only move forward"
-                    );
-
-                if (graph.GetPortsForNode(node.NodeId).Length == 4)
-                    break;
+                    )
+                );
             }
 
-            Assert.IsTrue(seen.Count > 0);
+            if (graph.GetPortsForNode(node.Id).Length == 4)
+            {
+                break;
+            }
         }
+
+        Assert.IsNotEmpty(seen);
     }
 
     [TestMethod]
@@ -226,61 +207,58 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
         // The watch has no cancellation token of its own here, so disposal is the only thing
         // that can end it. Without the Finish hook the consumer would wait on the channel
         // for ever, holding the test host with it.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-watchend",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        await using IAsyncEnumerator<PipeWireGraphSnapshot> watcher = registry
+            .WatchAsync(TestContext.CancellationToken)
+            .GetAsyncEnumerator(TestContext.CancellationToken);
 
-        await using (context)
-        {
-            await using var watcher = registry.WatchAsync().GetAsyncEnumerator();
+        Assert.IsTrue(await watcher.MoveNextAsync(), "the watch yielded nothing at all");
 
-            Assert.IsTrue(await watcher.MoveNextAsync(), "the watch yielded nothing at all");
+        await registry.DisposeAsync();
 
-            registry.Dispose();
-
-            Assert.IsFalse(await watcher.MoveNextAsync(), "the watch survived the registry");
-            await watcher.DisposeAsync();
-        }
+        Assert.IsFalse(await watcher.MoveNextAsync(), "the watch survived the registry");
+        await watcher.DisposeAsync();
     }
 
     [TestMethod]
     public async Task ACreatedNodeCarriesUsablePermissions()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-perms",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "P",
+            new() { Name = "pwnet_perms" },
+            cts.Token
+        );
 
-        await using (context)
-        await using (registry)
+        Assert.AreNotEqual(
+            PipeWirePermissions.None,
+            node.Permissions,
+            "the registry must decode the permission bits the daemon reports"
+        );
+        Assert.IsTrue(node.Permissions.HasFlag(PipeWirePermissions.Read));
+        Assert.IsTrue(node.CanInvokeMethods, "a node this client created is its own to drive");
+
+        PipeWireGraphSnapshot graph = await registry.WaitUntilAsync(
+            g => g.GetPortsForNode(node.Id).Length == 4,
+            cts.Token
+        );
+
+        foreach (PipeWirePort port in graph.GetPortsForNode(node.Id))
         {
-            PipeWireNode node = await registry.CreateVirtualSinkAsync(
-                "P",
-                "pwnet_perms",
-                cts.Token
+            Assert.IsTrue(
+                port.Permissions.HasFlag(PipeWirePermissions.Read),
+                $"port {port.Id} came back unreadable"
             );
-
-            Assert.AreNotEqual(
-                PipeWirePermissions.None,
-                node.Permissions,
-                "the registry must decode the permission bits the daemon reports"
-            );
-            Assert.IsTrue(node.Permissions.HasFlag(PipeWirePermissions.Read));
-            Assert.IsTrue(node.CanInvokeMethods, "a node this client created is its own to drive");
-
-            PipeWireGraphSnapshot graph = await registry.WaitUntilAsync(
-                g => g.GetPortsForNode(node.NodeId).Length == 4,
-                cts.Token
-            );
-
-            foreach (PipeWirePort port in graph.GetPortsForNode(node.NodeId))
-                Assert.IsTrue(
-                    port.Permissions.HasFlag(PipeWirePermissions.Read),
-                    $"port {port.PortId} came back unreadable"
-                );
         }
     }
 
@@ -292,65 +270,66 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
         // lingering nodes and a link, a served device, a served store with a key in it -
         // tears each one down through its own API, and then requires the graph to be free
         // of all of them. Anything left behind is a disposal path that does not work.
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60), TimeProvider.System);
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
             "pwnet-cleanup",
             cts.Token
         );
+        PipeWireContext context = contextSession.Context;
+        PipeWireRegistry registry = contextSession.Registry;
 
-        string tag = $"pwnet_cleanup_{Environment.ProcessId}_{Random.Shared.Next():x}";
+        string tag = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet_cleanup_{Environment.ProcessId}_{Random.Shared.Next():x}"
+        );
 
-        await using (context)
-        await using (registry)
         {
-            PipeWireNode a = await registry
-                .CreateVirtualSink("Cleanup A")
-                .WithName(tag + "_a")
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
-            PipeWireNode b = await registry
-                .CreateVirtualSink("Cleanup B")
-                .WithName(tag + "_b")
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
+            PipeWireNode a = await registry.CreateVirtualSinkAsync(
+                "Cleanup A",
+                new() { Name = tag + "_a", Lingers = true },
+                cts.Token
+            );
+            PipeWireNode b = await registry.CreateVirtualSinkAsync(
+                "Cleanup B",
+                new() { Name = tag + "_b", Lingers = true },
+                cts.Token
+            );
 
             PipeWirePort output = await WaitForPortAsync(
                 registry,
-                a.NodeId,
-                PipeWirePortDirection.Out,
+                a.Id,
+                SpaDirection.Output,
                 cts.Token
             );
             PipeWirePort input = await WaitForPortAsync(
                 registry,
-                b.NodeId,
-                PipeWirePortDirection.In,
+                b.Id,
+                SpaDirection.Input,
                 cts.Token
             );
-            PipeWireLink link = await registry
-                .CreateLink(output, input)
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
+            PipeWireLink link = await registry.CreateLinkAsync(
+                output,
+                input,
+                new() { Lingers = true },
+                cts.Token
+            );
 
-            using PipeWireDeviceProvider device = PipeWireDeviceProvider.Create(
+            await using var device = new PipeWireDeviceProvider(
                 context,
                 tag + "_device",
                 "A device this test withdraws"
             );
-            using PipeWireMetadataProvider served = PipeWireMetadataProvider.Create(
-                context,
-                tag + "_meta"
-            );
-            await served.ReadyAsync(cts.Token);
+            await device.PublishAsync(cts.Token);
+            await using var served = new PipeWireMetadataProvider(context, tag + "_meta");
+            await served.PublishAsync(cts.Token);
 
             // Bound from a second connection, which is what stores are for: binding a store
             // this same connection serves wedges the session, so no test does that here.
-            await using var reader = new PipeWireContext(
+            await using GraphSession readerSession = await GraphSession.ConnectAsync(
                 "pwnet-cleanup-read",
-                ConsoleTestLoggerFactory.Instance
+                cts.Token
             );
-            await reader.StartAsync(cts.Token);
-            await using var readerRegistry = new PipeWireRegistry(reader);
-            await readerRegistry.WaitForInitialEnumerationAsync(cts.Token);
+            PipeWireRegistry readerRegistry = readerSession.Registry;
 
             PipeWireMetadataProxy? store = await readerRegistry.BindMetadataWhenPresentAsync(
                 tag + "_meta",
@@ -359,32 +338,32 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
             );
 
             if (store is null)
+            {
                 Assert.Inconclusive("the served store never appeared in the graph.");
+            }
 
             await using (store)
             {
-                await store!.ReadyAsync(cts.Token);
+                await store.ReadyAsync(cts.Token);
                 await store.SetAsync(tag + ".k", "v", cancellationToken: cts.Token);
 
                 // Sanity: everything built is visible before anything is torn down.
                 PipeWireGraphSnapshot built = registry.Current;
-                Assert.IsNotNull(built.GetNode(a.NodeId));
-                Assert.IsNotNull(built.GetNode(b.NodeId));
-                Assert.IsNotNull(built.GetLink(link.LinkId));
-                Assert.IsNotNull(
-                    built.Devices.FirstOrDefault(d => d.DeviceName == tag + "_device")
-                );
+                Assert.IsNotNull(built.GetNode(a.Id));
+                Assert.IsNotNull(built.GetNode(b.Id));
+                Assert.IsNotNull(built.GetLink(link.Id));
+                Assert.IsNotNull(built.Devices.FirstOrDefault(d => d.Name == tag + "_device"));
                 Assert.AreEqual("v", store.Get(tag + ".k"));
 
                 // Tear down through each kind's own API, in dependency order.
-                await store.SetAsync(tag + ".k", null, cancellationToken: cts.Token);
-                await registry.DestroyGlobalAsync(link.LinkId, cts.Token);
-                await registry.DestroyGlobalAsync(a.NodeId, cts.Token);
-                await registry.DestroyGlobalAsync(b.NodeId, cts.Token);
+                await store.SetAsync(tag + ".k", value: null, cancellationToken: cts.Token);
+                await registry.DestroyAsync(link.Id, cts.Token);
+                await registry.DestroyAsync(a.Id, cts.Token);
+                await registry.DestroyAsync(b.Id, cts.Token);
             }
 
-            device.Dispose();
-            served.Dispose();
+            await device.DisposeAsync();
+            await served.DisposeAsync();
 
             // Removals propagate asynchronously; settle, then require absence rather than
             // waiting on it for ever. Time-boxed rather than attempt-counted: on a slow
@@ -397,7 +376,7 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
                     seen =>
                         !LeftoversPresent(seen, tag)
                         && !seen.Links.Any(l =>
-                            l.OutputPortId == output.PortId && l.InputPortId == input.PortId
+                            l.OutputPortId == output.Id && l.InputPortId == input.Id
                         ),
                     cts.Token
                 )
@@ -406,19 +385,17 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
             PipeWireGraphSnapshot final = registry.Current;
             Assert.IsFalse(LeftoversPresent(final, tag), DescribeLeftovers(final, tag));
             Assert.IsFalse(
-                final.Links.Any(l =>
-                    l.OutputPortId == output.PortId && l.InputPortId == input.PortId
-                ),
+                final.Links.Any(l => l.OutputPortId == output.Id && l.InputPortId == input.Id),
                 "a link through our ports survived their nodes"
             );
-            Assert.IsTrue(final.Nodes.Length > 0, "the session stopped answering");
+            Assert.IsNotEmpty(final.Nodes, "the session stopped answering");
         }
     }
 
     private static async Task<PipeWirePort> WaitForPortAsync(
         PipeWireRegistry registry,
         uint nodeId,
-        PipeWirePortDirection direction,
+        SpaDirection direction,
         CancellationToken cancellationToken
     )
     {
@@ -430,7 +407,7 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
         try
         {
             return await registry.WaitForAsync(
-                g => g.GetPortsForNode(nodeId).FirstOrDefault(p => p.PortDirection == direction),
+                g => g.GetPortsForNode(nodeId).FirstOrDefault(p => p.Direction == direction),
                 cancellationToken
             );
         }
@@ -442,34 +419,47 @@ public sealed class GraphLifetimeTests : PipeWireTestBase
     }
 
     private static bool LeftoversPresent(PipeWireGraphSnapshot graph, string tag) =>
-        graph.Nodes.Any(n =>
-            n.NodeName is not null && n.NodeName.Contains(tag, StringComparison.Ordinal)
-        )
+        graph.Nodes.Any(n => n.Name is not null && n.Name.Contains(tag, StringComparison.Ordinal))
         || graph.Devices.Any(d =>
-            d.DeviceName is not null && d.DeviceName.Contains(tag, StringComparison.Ordinal)
+            d.Name is not null && d.Name.Contains(tag, StringComparison.Ordinal)
         )
         || graph.Objects.Any(o =>
             o is PipeWireMetadata metadata
-            && metadata.MetadataName is not null
-            && metadata.MetadataName.Contains(tag, StringComparison.Ordinal)
+            && metadata.Name is not null
+            && metadata.Name.Contains(tag, StringComparison.Ordinal)
         );
 
     private static string DescribeLeftovers(PipeWireGraphSnapshot graph, string tag)
     {
         var left = new List<string>();
         foreach (PipeWireNode n in graph.Nodes)
-            if (n.NodeName is not null && n.NodeName.Contains(tag, StringComparison.Ordinal))
-                left.Add($"node {n.NodeId} '{n.NodeName}'");
+        {
+            if (n.Name is not null && n.Name.Contains(tag, StringComparison.Ordinal))
+            {
+                left.Add($"node {n.Id} '{n.Name}'");
+            }
+        }
+
         foreach (PipeWireDevice d in graph.Devices)
-            if (d.DeviceName is not null && d.DeviceName.Contains(tag, StringComparison.Ordinal))
-                left.Add($"device {d.Id} '{d.DeviceName}'");
-        foreach (IPipeWireObject o in graph.Objects)
+        {
+            if (d.Name is not null && d.Name.Contains(tag, StringComparison.Ordinal))
+            {
+                left.Add($"device {d.Id} '{d.Name}'");
+            }
+        }
+
+        foreach (PipeWireObject o in graph.Objects)
+        {
             if (
                 o is PipeWireMetadata metadata
-                && metadata.MetadataName is not null
-                && metadata.MetadataName.Contains(tag, StringComparison.Ordinal)
+                && metadata.Name is not null
+                && metadata.Name.Contains(tag, StringComparison.Ordinal)
             )
-                left.Add($"metadata {o.Id} '{metadata.MetadataName}'");
+            {
+                left.Add($"metadata {o.Id} '{metadata.Name}'");
+            }
+        }
+
         return $"the graph still holds ours: {string.Join(", ", left)}";
     }
 }

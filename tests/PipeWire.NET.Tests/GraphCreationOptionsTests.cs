@@ -1,6 +1,8 @@
+#pragma warning disable CA1308 // The names compared are lower case.
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
+using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
@@ -15,44 +17,7 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class GraphCreationOptionsTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
-
-    private static async Task<(PipeWireContext Context, PipeWireRegistry Registry)> ConnectAsync(
-        string name,
-        CancellationToken cancellationToken
-    )
-    {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return (context, registry);
-    }
-
-    private static string Unique(string prefix) =>
-        $"{prefix}_{Environment.ProcessId}_{Random.Shared.Next():x}";
-
-    [TestMethod]
-    public async Task TargetingANamelessNode_IsRefusedBeforeTheDaemon()
-    {
-        // target.object names a node; without a name there is nothing to send, and an empty
-        // target is not an error the daemon reports but a node that silently never links.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-targetguard",
-            cts.Token
-        );
-
-        await using (context)
-        await using (registry)
-        {
-            var nameless = new PipeWireNode(0x7FFF0000, null, null, null);
-
-            Assert.ThrowsExactly<ArgumentException>(() =>
-                registry.CreateVirtualSink("Targeted").WithTarget(nameless)
-            );
-        }
-    }
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(20);
 
     [TestMethod]
     public async Task ANodeThatStaysWithItsTarget_CarriesDontReconnect()
@@ -60,215 +25,183 @@ public sealed class GraphCreationOptionsTests : PipeWireTestBase
         // What is verifiable from here is that the key reaches the daemon: whether the node
         // is actually destroyed when its target goes is the session manager's policy (it only
         // applies to linked nodes it manages), not a promise this library can keep by itself.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
             "pwnet-stay",
             cts.Token
         );
-
-        await using (context)
-        await using (registry)
-        {
-            PipeWireNode target = await registry
-                .CreateVirtualSink("StayTarget")
-                .WithName(Unique("pwnet_stay_target"))
-                .ExecuteAsync(cts.Token);
-
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Staying")
-                .WithName(Unique("pwnet_stay"))
-                .WithTarget(target)
-                .WithDontReconnect()
-                .ExecuteAsync(cts.Token);
-
-            try
-            {
-                PwDump dump = await PwDump.CaptureAsync(cts.Token);
-                PwDump.Entry? seen = dump.OfKind("Node").FirstOrDefault(e => e.Id == node.NodeId);
-
-                Assert.IsNotNull(seen, "the node this test made is not in pw-dump's graph");
-                Assert.AreEqual(
-                    "true",
-                    seen!.Prop("node.dont-reconnect")?.ToLowerInvariant(),
-                    "node.dont-reconnect did not reach the daemon"
-                );
-            }
-            finally
-            {
-                await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-                await registry.DestroyGlobalAsync(target.NodeId, cts.Token);
-            }
-        }
-    }
-
-    [TestMethod]
-    public async Task DescribingANode_DoesNotCreateItUntilExecuted()
-    {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-inert",
+        PipeWireRegistry registry = contextSession.Registry;
+        PipeWireNode target = await registry.CreateVirtualSinkAsync(
+            "StayTarget",
+            new() { Name = GraphSession.UniqueName("pwnet_stay_target") },
             cts.Token
         );
 
-        await using (context)
-        await using (registry)
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Staying",
+            new()
+            {
+                Name = GraphSession.UniqueName("pwnet_stay"),
+                Target = target.Name,
+                EndsWithTarget = true,
+            },
+            cts.Token
+        );
+
+        try
         {
-            long before = registry.Current.Version;
+            PwDump dump = await PwDump.CaptureAsync(cts.Token);
+            PwDump.Entry? seen = dump.OfKind("Node").FirstOrDefault(e => e.Id == node.Id);
 
-            PipeWireNodeBuilder pending = registry
-                .CreateVirtualSink("Inert")
-                .WithName("pwnet_inert")
-                .WithLinger();
-
+            Assert.IsNotNull(seen, "the node this test made is not in pw-dump's graph");
             Assert.AreEqual(
-                before,
-                registry.Current.Version,
-                "describing a node must not touch the daemon"
+                "true",
+                seen.Prop("node.dont-reconnect"),
+                ignoreCase: true,
+                "node.dont-reconnect did not reach the daemon"
             );
-
-            PipeWireNode node = await pending.ExecuteAsync(cts.Token);
-            Assert.IsNotNull(registry.Current.GetNode(node.NodeId));
-
-            // Created with linger, so it outlives this client - remove it explicitly.
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+        }
+        finally
+        {
+            await registry.DestroyAsync(node.Id, cts.Token);
+            await registry.DestroyAsync(target.Id, cts.Token);
         }
     }
 
     [TestMethod]
     public async Task ALingeringNode_OutlivesTheClientThatCreatedIt()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        (PipeWireContext observerContext, PipeWireRegistry observer) = await ConnectAsync(
+        await using GraphSession observerSession = await GraphSession.ConnectAsync(
             "pwnet-linger-observer",
             cts.Token
         );
+        PipeWireRegistry observer = observerSession.Registry;
+        uint lingering;
+        uint transient;
 
-        await using (observerContext)
-        await using (observer)
         {
-            uint lingering;
-            uint transient;
-
-            (PipeWireContext ownerContext, PipeWireRegistry owner) = await ConnectAsync(
+            await using GraphSession ownerSession = await GraphSession.ConnectAsync(
                 "pwnet-linger-owner",
                 cts.Token
             );
-            await using (ownerContext)
-            {
-                lingering = (
-                    await owner
-                        .CreateVirtualSink("Lingering")
-                        .WithName("pwnet_lingering")
-                        .WithLinger()
-                        .ExecuteAsync(cts.Token)
-                ).NodeId;
-
-                transient = (
-                    await owner
-                        .CreateVirtualSink("Transient")
-                        .WithName("pwnet_transient")
-                        .ExecuteAsync(cts.Token)
-                ).NodeId;
-
-                await observer.WaitUntilAsync(
-                    g => g.GetNode(lingering) is not null && g.GetNode(transient) is not null,
+            PipeWireRegistry owner = ownerSession.Registry;
+            lingering = (
+                await owner.CreateVirtualSinkAsync(
+                    "Lingering",
+                    new() { Name = "pwnet_lingering", Lingers = true },
                     cts.Token
-                );
+                )
+            ).Id;
 
-                await owner.DisposeAsync();
-            }
+            transient = (
+                await owner.CreateVirtualSinkAsync(
+                    "Transient",
+                    new() { Name = "pwnet_transient" },
+                    cts.Token
+                )
+            ).Id;
 
-            // The transient node leaving is the signal that the disconnect has been processed, so
-            // the lingering node's survival is then a real observation rather than a race.
-            PipeWireGraphSnapshot after = await observer.WaitUntilAsync(
-                g => g.GetNode(transient) is null,
+            await observer.WaitUntilAsync(
+                g => g.GetNode(lingering) is not null && g.GetNode(transient) is not null,
                 cts.Token
             );
 
-            Assert.IsNotNull(
-                after.GetNode(lingering),
-                "object.linger must keep the node alive past its creator's disconnect"
-            );
-
-            await observer.DestroyGlobalAsync(lingering, cts.Token);
-            await observer.WaitUntilAsync(g => g.GetNode(lingering) is null, cts.Token);
+            await owner.DisposeAsync();
         }
+
+        // The transient node leaving is the signal that the disconnect has been processed, so
+        // the lingering node's survival is then a real observation rather than a race.
+        PipeWireGraphSnapshot after = await observer.WaitUntilAsync(
+            g => g.GetNode(transient) is null,
+            cts.Token
+        );
+
+        Assert.IsNotNull(
+            after.GetNode(lingering),
+            "object.linger must keep the node alive past its creator's disconnect"
+        );
+
+        await observer.DestroyAsync(lingering, cts.Token);
+        await observer.WaitUntilAsync(g => g.GetNode(lingering) is null, cts.Token);
     }
 
     [TestMethod]
     public async Task APassiveLink_IsStillAnOrdinaryLinkInTheGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-passive",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode a = await registry.CreateVirtualSinkAsync(
+            "PA",
+            new() { Name = "pwnet_pa" },
+            cts.Token
+        );
+        PipeWireNode b = await registry.CreateVirtualSinkAsync(
+            "PB",
+            new() { Name = "pwnet_pb" },
+            cts.Token
+        );
 
-        await using (context)
-        await using (registry)
-        {
-            PipeWireNode a = await registry.CreateVirtualSinkAsync("PA", "pwnet_pa", cts.Token);
-            PipeWireNode b = await registry.CreateVirtualSinkAsync("PB", "pwnet_pb", cts.Token);
+        PipeWireGraphSnapshot ready = await registry.WaitUntilAsync(
+            g => g.GetPortsForNode(a.Id).Length == 4 && g.GetPortsForNode(b.Id).Length == 4,
+            cts.Token
+        );
 
-            PipeWireGraphSnapshot ready = await registry.WaitUntilAsync(
-                g =>
-                    g.GetPortsForNode(a.NodeId).Length == 4
-                    && g.GetPortsForNode(b.NodeId).Length == 4,
-                cts.Token
-            );
+        PipeWirePort output = ready.GetPortsForNode(a.Id, SpaDirection.Output).First();
+        PipeWirePort input = ready.GetPortsForNode(b.Id, SpaDirection.Input).First();
 
-            PipeWirePort output = ready
-                .GetPortsForNode(a.NodeId, PipeWirePortDirection.Out)
-                .First();
-            PipeWirePort input = ready.GetPortsForNode(b.NodeId, PipeWirePortDirection.In).First();
+        PipeWireLink link = await registry.CreateLinkAsync(
+            output,
+            input,
+            new() { IsPassive = true },
+            cts.Token
+        );
 
-            PipeWireLink link = await registry
-                .CreateLink(output, input)
-                .WithPassive()
-                .ExecuteAsync(cts.Token);
-
-            Assert.IsNotNull(registry.Current.GetLink(link.LinkId));
-            Assert.AreEqual(1, registry.Current.GetOutputLinksForPort(output.PortId).Length);
-        }
+        Assert.IsNotNull(registry.Current.GetLink(link.Id));
+        Assert.HasCount(1, registry.Current.GetOutputLinksForPort(output.Id));
     }
 
     [TestMethod]
     public async Task EveryObjectCarriesTheVersionTheDaemonAnnounced()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-version",
             cts.Token
         );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "V",
+            new() { Name = "pwnet_version" },
+            cts.Token
+        );
+        PipeWireGraphSnapshot graph = await registry.WaitUntilAsync(
+            g => g.GetPortsForNode(node.Id).Length == 4,
+            cts.Token
+        );
 
-        await using (context)
-        await using (registry)
+        // ! The graph held it when this was reached; without it the test fails here.
+        Assert.IsGreaterThan(
+            0L,
+            graph.GetNode(node.Id)!.InterfaceVersion,
+            "the registry must record the version from the global event"
+        );
+
+        foreach (PipeWirePort port in graph.GetPortsForNode(node.Id))
         {
-            PipeWireNode node = await registry.CreateVirtualSinkAsync(
-                "V",
-                "pwnet_version",
-                cts.Token
-            );
-            PipeWireGraphSnapshot graph = await registry.WaitUntilAsync(
-                g => g.GetPortsForNode(node.NodeId).Length == 4,
-                cts.Token
-            );
-
-            Assert.IsTrue(
-                graph.GetNode(node.NodeId)!.InterfaceVersion > 0,
-                "the registry must record the version from the global event"
-            );
-
-            foreach (PipeWirePort port in graph.GetPortsForNode(node.NodeId))
-                Assert.IsTrue(port.InterfaceVersion > 0, $"port {port.PortId} has no version");
+            Assert.IsGreaterThan(0L, port.InterfaceVersion, $"port {port.Id} has no version");
         }
     }
 
     [TestMethod]
     public async Task ALingeringLink_OutlivesTheClientThatMadeIt()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60), TimeProvider.System);
 
         // A link is the object most likely to be created for somebody else to keep using, so its
         // linger behaviour matters at least as much.
@@ -276,66 +209,79 @@ public sealed class GraphCreationOptionsTests : PipeWireTestBase
         uint sourceId;
         uint sinkId;
 
-        (PipeWireContext maker, PipeWireRegistry makerRegistry) = await ConnectAsync(
-            "pwnet-linger-link",
-            cts.Token
-        );
-        await using (maker)
-        await using (makerRegistry)
         {
-            PipeWireNode source = await makerRegistry
-                .CreateVirtualSink("LingerSrc")
-                .WithName($"pwnet_linger_src_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
-            PipeWireNode sink = await makerRegistry
-                .CreateVirtualSink("LingerSink")
-                .WithName($"pwnet_linger_sink_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
+            await using GraphSession makerSession = await GraphSession.ConnectAsync(
+                "pwnet-linger-link",
+                cts.Token
+            );
+            PipeWireContext maker = makerSession.Context;
+            PipeWireRegistry makerRegistry = makerSession.Registry;
+            PipeWireNode source = await makerRegistry.CreateVirtualSinkAsync(
+                "LingerSrc",
+                new()
+                {
+                    Name = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"pwnet_linger_src_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                    ),
+                    Lingers = true,
+                },
+                cts.Token
+            );
+            PipeWireNode sink = await makerRegistry.CreateVirtualSinkAsync(
+                "LingerSink",
+                new()
+                {
+                    Name = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"pwnet_linger_sink_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                    ),
+                    Lingers = true,
+                },
+                cts.Token
+            );
 
-            sourceId = source.NodeId;
-            sinkId = sink.NodeId;
+            sourceId = source.Id;
+            sinkId = sink.Id;
 
             PipeWirePort output = await PortAsync(
                 makerRegistry,
                 sourceId,
-                PipeWirePortDirection.Out,
+                SpaDirection.Output,
                 cts.Token
             );
             PipeWirePort input = await PortAsync(
                 makerRegistry,
                 sinkId,
-                PipeWirePortDirection.In,
+                SpaDirection.Input,
                 cts.Token
             );
 
-            PipeWireLink link = await makerRegistry
-                .CreateLink(output, input)
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
-            linkId = link.LinkId;
+            PipeWireLink link = await makerRegistry.CreateLinkAsync(
+                output,
+                input,
+                new() { Lingers = true },
+                cts.Token
+            );
+            linkId = link.Id;
         }
 
         // The maker is gone. A second client must still see the link, and be able to remove it.
-        (PipeWireContext other, PipeWireRegistry otherRegistry) = await ConnectAsync(
+        await using GraphSession otherSession = await GraphSession.ConnectAsync(
             "pwnet-linger-peer",
             cts.Token
         );
-        await using (other)
-        await using (otherRegistry)
-        {
-            await otherRegistry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry otherRegistry = otherSession.Registry;
+        await otherRegistry.ReadyAsync(cts.Token);
 
-            Assert.IsNotNull(
-                otherRegistry.Current.GetLink(linkId),
-                "a lingering link did not outlive the client that created it"
-            );
+        Assert.IsNotNull(
+            otherRegistry.Current.GetLink(linkId),
+            "a lingering link did not outlive the client that created it"
+        );
 
-            await otherRegistry.DestroyGlobalAsync(linkId, cts.Token);
-            await otherRegistry.DestroyGlobalAsync(sourceId, cts.Token);
-            await otherRegistry.DestroyGlobalAsync(sinkId, cts.Token);
-        }
+        await otherRegistry.DestroyAsync(linkId, cts.Token);
+        await otherRegistry.DestroyAsync(sourceId, cts.Token);
+        await otherRegistry.DestroyAsync(sinkId, cts.Token);
     }
 
     [TestMethod]
@@ -343,37 +289,32 @@ public sealed class GraphCreationOptionsTests : PipeWireTestBase
     {
         // media.class decides the direction. The proof is the ports: a sink publishes inputs,
         // a source publishes outputs, and the daemon decides that from the class we send.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-source-class",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNode source = await registry
-                .CreateVirtualSink("VirtualMic")
-                .WithName($"pwnet_vmic_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithMediaClass("Audio/Source")
-                .ExecuteAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode source = await registry.CreateVirtualSourceAsync(
+            "VirtualMic",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_vmic_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+            },
+            cts.Token
+        );
 
-            PipeWirePort output = await PortAsync(
-                registry,
-                source.NodeId,
-                PipeWirePortDirection.Out,
-                cts.Token
-            );
-            Assert.AreEqual(PipeWirePortDirection.Out, output.PortDirection);
+        PipeWirePort output = await PortAsync(registry, source.Id, SpaDirection.Output, cts.Token);
+        Assert.AreEqual(SpaDirection.Output, output.Direction);
 
-            PipeWireNode read = registry.Current.GetNode(source.NodeId)!;
-            Assert.AreEqual(
-                "Audio/Source",
-                read.MediaClass,
-                "the daemon did not take the media class"
-            );
+        // ! The graph held it when this was reached; without it the test fails here.
+        PipeWireNode read = registry.Current.GetNode(source.Id)!;
+        Assert.AreEqual("Audio/Source", read.MediaClass, "the daemon did not take the media class");
 
-            await registry.DestroyGlobalAsync(source.NodeId, cts.Token);
-        }
+        await registry.DestroyAsync(source.Id, cts.Token);
     }
 
     [TestMethod]
@@ -381,47 +322,303 @@ public sealed class GraphCreationOptionsTests : PipeWireTestBase
     {
         // audio.position decides how many ports exist and what they are called. Counting the ports
         // is what shows the map reached the daemon rather than being accepted and ignored.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-channel-map",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode mono = await registry.CreateVirtualSinkAsync(
+            "MonoSink",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_mono_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+                Channels = [SpaAudioChannel.Mono],
+            },
+            cts.Token
+        );
+
+        PipeWireNode surround = await registry.CreateVirtualSinkAsync(
+            "SurroundSink",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_surround_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+                Channels =
+                [
+                    SpaAudioChannel.FrontLeft,
+                    SpaAudioChannel.FrontRight,
+                    SpaAudioChannel.FrontCenter,
+                    SpaAudioChannel.LowFrequency,
+                    SpaAudioChannel.SideLeft,
+                    SpaAudioChannel.SideRight,
+                ],
+            },
+            cts.Token
+        );
+
+        int monoIn = await CountPortsAsync(registry, mono.Id, SpaDirection.Input, 1, cts.Token);
+        int surroundIn = await CountPortsAsync(
+            registry,
+            surround.Id,
+            SpaDirection.Input,
+            6,
+            cts.Token
+        );
+
+        Assert.AreEqual(1, monoIn, "a mono node published a port count that is not one");
+        Assert.AreEqual(6, surroundIn, "a six-channel map did not produce six input ports");
+
+        await registry.DestroyAsync(mono.Id, cts.Token);
+        await registry.DestroyAsync(surround.Id, cts.Token);
+    }
+
+    [TestMethod]
+    public async Task ArbitraryCreationProperties_ReachTheDaemon()
+    {
+        // The set of useful keys is PipeWire's, not this library's, and it grows every release. A
+        // caller has to be able to send one nobody here thought of, so the check is that a property
+        // with no named method on the builder still comes back on the created object.
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-props",
+            cts.Token
+        );
+        PipeWireRegistry registry = session.Registry;
+        string nick = $"pwnet nick {Random.Shared.Next():x}";
+
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Props",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_props_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+                Properties = new Dictionary<string, string>
+                {
+                    ["node.nick"] = nick,
+                    ["node.virtual"] = "true",
+                },
+            },
+            cts.Token
+        );
+
+        // ! The graph held it when this was reached; without it the test fails here.
+        PipeWireNode read = registry.Current.GetNode(node.Id)!;
+        Assert.AreEqual(nick, read.Nick, "a property with no named builder method was dropped");
+
+        await registry.DestroyAsync(node.Id, cts.Token);
+    }
+
+    [TestMethod]
+    public async Task ACallerProperty_OverridesTheLibrarysDefault()
+    {
+        // The defaults are written first and the caller's after, because spa_dict keeps the last
+        // value for a repeated key. If that order ever inverts, the named helpers stop working and
+        // so does every caller override, which is worth pinning rather than assuming.
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-override",
+            cts.Token
+        );
+        PipeWireRegistry registry = session.Registry;
+        // media.class is one the library sets itself, reached here through the general form
+        // rather than the named helper, so this covers both.
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Override",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_override_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+                Properties = new Dictionary<string, string> { ["media.class"] = "Audio/Source" },
+            },
+            cts.Token
+        );
+
+        // ! The graph held it when this was reached; without it the test fails here.
+        PipeWireNode read = registry.Current.GetNode(node.Id)!;
+        Assert.AreEqual(
+            "Audio/Source",
+            read.MediaClass,
+            "the library's default won over the caller's property"
+        );
+
+        await registry.DestroyAsync(node.Id, cts.Token);
+    }
+
+    [TestMethod]
+    public async Task ManyCreationProperties_AreAllSent()
+    {
+        // The property list is sized into a stack buffer that falls back to a rented array, and the
+        // item slots are counted separately. Enough properties to pass both thresholds is what
+        // proves the sizing is driven by the caller rather than by a fixed guess.
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-manyprops",
+            cts.Token
+        );
+        PipeWireRegistry registry = session.Registry;
+        // Past the eight the library sets itself, and long enough to overflow the stack scratch.
+        var properties = Enumerable
+            .Range(0, 24)
+            .ToDictionary(
+                i => string.Create(CultureInfo.InvariantCulture, $"pwnet.probe.{i}"),
+                _ => new string('v', 64)
+            );
+
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "ManyProps",
+            new() { Name = GraphSession.UniqueName("pwnet_many"), Properties = properties },
+            cts.Token
+        );
+
+        Assert.IsNotNull(
+            registry.Current.GetNode(node.Id),
+            "a node with many properties did not reach the graph"
+        );
+
+        await registry.DestroyAsync(node.Id, cts.Token);
+    }
+
+    [TestMethod]
+    public async Task ACreationPropertyWithNoKey_IsRefused()
+    {
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-props-guard",
+            cts.Token
+        );
+        PipeWireRegistry registry = session.Registry;
+        foreach (
+            (string key, string? value) in new[]
+            {
+                ("", "v"),
+                ("k", null),
+                ("factory.name", "other"),
+            }
+        )
         {
-            PipeWireNode mono = await registry
-                .CreateVirtualSink("MonoSink")
-                .WithName($"pwnet_mono_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithChannelPositions("[ MONO ]")
-                .ExecuteAsync(cts.Token);
-
-            PipeWireNode surround = await registry
-                .CreateVirtualSink("SurroundSink")
-                .WithName($"pwnet_surround_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithChannelPositions("[ FL FR FC LFE SL SR ]")
-                .ExecuteAsync(cts.Token);
-
-            int monoIn = await CountPortsAsync(
-                registry,
-                mono.NodeId,
-                PipeWirePortDirection.In,
-                1,
-                cts.Token
+            // ! Asserted above.
+            await Assert.ThrowsExactlyAsync<ArgumentException>(() =>
+                registry.CreateVirtualSinkAsync(
+                    "Guard",
+                    new() { Properties = new Dictionary<string, string> { [key] = value! } },
+                    cts.Token
+                )
             );
-            int surroundIn = await CountPortsAsync(
-                registry,
-                surround.NodeId,
-                PipeWirePortDirection.In,
-                6,
-                cts.Token
-            );
-
-            Assert.AreEqual(1, monoIn, "a mono node published a port count that is not one");
-            Assert.AreEqual(6, surroundIn, "a six-channel map did not produce six input ports");
-
-            await registry.DestroyGlobalAsync(mono.NodeId, cts.Token);
-            await registry.DestroyGlobalAsync(surround.NodeId, cts.Token);
         }
+    }
+
+    [TestMethod]
+    public async Task DestroyAll_WithALingeringNode_DestroysItToo()
+    {
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-linger-batch",
+            cts.Token
+        );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode lingering = await registry.CreateVirtualSinkAsync(
+            "Lingers",
+            new()
+            {
+                Name = GraphSession.UniqueName("pwnet_linger_batch"),
+                Properties = new Dictionary<string, string> { ["object.linger"] = "true" },
+            },
+            cts.Token
+        );
+        PipeWireNode owned = await registry.CreateVirtualSinkAsync(
+            "Owned",
+            new() { Name = GraphSession.UniqueName("pwnet_owned_batch") },
+            cts.Token
+        );
+        Assert.AreSequenceEqual(
+            [lingering.Id],
+            [.. registry.LingeringIds],
+            "it lingers however the property was set"
+        );
+
+        await Task.WhenAll(
+            registry.DestroyAsync(lingering, cts.Token),
+            registry.DestroyAsync(owned, cts.Token)
+        );
+        await registry.WaitUntilAsync(
+            g => !lingering.IsStillIn(g) && !owned.IsStillIn(g),
+            cts.Token
+        );
+
+        Assert.IsEmpty(registry.LingeringIds);
+        Assert.AreEqual(0, registry.OwnedProxyCount, "no proxy is left behind");
+    }
+
+    [TestMethod]
+    public async Task Destroy_AnObjectWhoseIdWasGivenAway_LeavesTheOtherAlone()
+    {
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-stale-destroy",
+            cts.Token
+        );
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Current",
+            new() { Name = GraphSession.UniqueName("pwnet_stale") },
+            cts.Token
+        );
+        PipeWireNode stale = Announced.Node(node.Id, ("object.serial", "1"));
+
+        PipeWireException refused = await Assert.ThrowsExactlyAsync<PipeWireException>(() =>
+            registry.DestroyAsync(stale, cts.Token)
+        );
+
+        Assert.AreEqual(-2, refused.Result, "ENOENT");
+        Assert.IsTrue(node.IsStillIn(registry.Current));
+        await registry.DestroyAsync(node, cts.Token);
+    }
+
+    [TestMethod]
+    public async Task LingeringIds_ListsWhatWasLeftBehindUntilDestroyed()
+    {
+        // Leaving lingering objects behind is not a leak, but forgetting them is: the listing is
+        // what a later session destroys explicitly instead of rediscovering ids by name.
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
+            "pwnet-linger-list",
+            cts.Token
+        );
+        PipeWireRegistry registry = contextSession.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Listed",
+            new() { Name = GraphSession.UniqueName("pwnet_linger_listed"), Lingers = true },
+            cts.Token
+        );
+
+        Assert.Contains(
+            node.Id,
+            registry.LingeringIds,
+            "a node created lingering must be listed until destroyed"
+        );
+
+        await registry.DestroyAsync(node.Id, cts.Token);
+
+        PipeWireGraphSnapshot gone = await registry.WaitUntilAsync(
+            g => g.GetNode(node.Id) is null,
+            cts.Token
+        );
+        Assert.IsNotNull(gone);
+        Assert.DoesNotContain(
+            node.Id,
+            registry.LingeringIds,
+            "a destroyed node must leave the listing with its removal"
+        );
     }
 
     /// <summary>Waits for a node to settle on its port count, then reports it.</summary>
@@ -433,13 +630,13 @@ public sealed class GraphCreationOptionsTests : PipeWireTestBase
     private static async Task<int> CountPortsAsync(
         PipeWireRegistry registry,
         uint nodeId,
-        PipeWirePortDirection direction,
+        SpaDirection direction,
         int expected,
         CancellationToken cancellationToken
     )
     {
         int Count(PipeWireGraphSnapshot g) =>
-            g.GetPortsForNode(nodeId).Count(p => p.PortDirection == direction);
+            g.GetPortsForNode(nodeId).Count(p => p.Direction == direction);
 
         _ = await registry
             .WaitUntilAsync(g => Count(g) >= expected, cancellationToken)
@@ -447,243 +644,24 @@ public sealed class GraphCreationOptionsTests : PipeWireTestBase
         return Count(registry.Current);
     }
 
-    [TestMethod]
-    public async Task ALinkMadeFromPortIds_IsTheSameAsOneMadeFromPortRecords()
-    {
-        // A caller holding ids, from a saved routing file or another process, had to search the
-        // graph for the port records before it could link anything, which is the same lookup
-        // written again at every call site. The id overload does it once, and keeps the direction
-        // check on this side so a mistake is an ArgumentException rather than a daemon refusal.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-link-by-id",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNode source = await registry
-                .CreateVirtualSink("LinkById")
-                .WithName($"pwnet_lbi_src_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .ExecuteAsync(cts.Token);
-            PipeWireNode sink = await registry
-                .CreateVirtualSink("LinkById")
-                .WithName($"pwnet_lbi_sink_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .ExecuteAsync(cts.Token);
-
-            PipeWirePort output = await PortAsync(
-                registry,
-                source.NodeId,
-                PipeWirePortDirection.Out,
-                cts.Token
-            );
-            PipeWirePort input = await PortAsync(
-                registry,
-                sink.NodeId,
-                PipeWirePortDirection.In,
-                cts.Token
-            );
-
-            PipeWireLink link = await registry
-                .CreateLink(output.PortId, input.PortId)
-                .ExecuteAsync(cts.Token);
-
-            Assert.AreEqual(output.PortId, link.OutputPortId);
-            Assert.AreEqual(input.PortId, link.InputPortId);
-            Assert.IsNotNull(registry.Current.GetLink(link.LinkId));
-
-            // The wrong way round is caught here, not by the daemon.
-            Assert.ThrowsExactly<ArgumentException>(() =>
-                registry.CreateLink(input.PortId, output.PortId)
-            );
-
-            // And an id nothing has ever used.
-            Assert.ThrowsExactly<ArgumentException>(() =>
-                registry.CreateLink(0x7FFF_0000, input.PortId)
-            );
-            Assert.ThrowsExactly<ArgumentException>(() =>
-                registry.CreateLink(output.PortId, 0x7FFF_0000)
-            );
-
-            await registry.DestroyGlobalAsync(link.LinkId, cts.Token);
-            await registry.DestroyGlobalAsync(source.NodeId, cts.Token);
-            await registry.DestroyGlobalAsync(sink.NodeId, cts.Token);
-        }
-    }
-
-    [TestMethod]
-    public async Task ArbitraryCreationProperties_ReachTheDaemon()
-    {
-        // The set of useful keys is PipeWire's, not this library's, and it grows every release. A
-        // caller has to be able to send one nobody here thought of, so the check is that a property
-        // with no named method on the builder still comes back on the created object.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-props",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            string nick = $"pwnet nick {Random.Shared.Next():x}";
-
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Props")
-                .WithName($"pwnet_props_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithProperty("node.nick", nick)
-                .WithProperty("node.virtual", "true")
-                .ExecuteAsync(cts.Token);
-
-            PipeWireNode read = registry.Current.GetNode(node.NodeId)!;
-            Assert.AreEqual(
-                nick,
-                read.NodeNick,
-                "a property with no named builder method was dropped"
-            );
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-        }
-    }
-
-    [TestMethod]
-    public async Task ACallerProperty_OverridesTheLibrarysDefault()
-    {
-        // The defaults are written first and the caller's after, because spa_dict keeps the last
-        // value for a repeated key. If that order ever inverts, the named helpers stop working and
-        // so does every caller override, which is worth pinning rather than assuming.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-override",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            // media.class is one the library sets itself, reached here through the general form
-            // rather than the named helper, so this covers both.
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Override")
-                .WithName($"pwnet_override_{Environment.ProcessId}_{Random.Shared.Next():x}")
-                .WithProperty("media.class", "Audio/Source")
-                .ExecuteAsync(cts.Token);
-
-            PipeWireNode read = registry.Current.GetNode(node.NodeId)!;
-            Assert.AreEqual(
-                "Audio/Source",
-                read.MediaClass,
-                "the library's default won over the caller's property"
-            );
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-        }
-    }
-
-    [TestMethod]
-    public async Task ManyCreationProperties_AreAllSent()
-    {
-        // The property list is sized into a stack buffer that falls back to a rented array, and the
-        // item slots are counted separately. Enough properties to pass both thresholds is what
-        // proves the sizing is driven by the caller rather than by a fixed guess.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-manyprops",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNodeBuilder creation = registry
-                .CreateVirtualSink("ManyProps")
-                .WithName($"pwnet_many_{Environment.ProcessId}_{Random.Shared.Next():x}");
-
-            // Past the eight the library sets itself, and long enough to overflow the stack scratch.
-            for (int i = 0; i < 24; i++)
-                creation = creation.WithProperty($"pwnet.probe.{i}", new string('v', 64));
-
-            PipeWireNode node = await creation.ExecuteAsync(cts.Token);
-
-            Assert.IsNotNull(
-                registry.Current.GetNode(node.NodeId),
-                "a node with many properties did not reach the graph"
-            );
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-        }
-    }
-
-    [TestMethod]
-    public async Task ACreationPropertyWithNoKey_IsRefused()
-    {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-props-guard",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNodeBuilder creation = registry.CreateVirtualSink("Guard");
-
-            Assert.ThrowsExactly<ArgumentException>(() => creation.WithProperty("", "v"));
-            Assert.ThrowsExactly<ArgumentNullException>(() => creation.WithProperty("k", null!));
-        }
-    }
-
-    [TestMethod]
-    public async Task LingeringIds_ListsWhatWasLeftBehindUntilDestroyed()
-    {
-        // Leaving lingering objects behind is not a leak, but forgetting them is: the listing is
-        // what a later session destroys explicitly instead of rediscovering ids by name.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext context, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-linger-list",
-            cts.Token
-        );
-
-        await using (context)
-        await using (registry)
-        {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Listed")
-                .WithName(Unique("pwnet_linger_listed"))
-                .WithLinger()
-                .ExecuteAsync(cts.Token);
-
-            Assert.IsTrue(
-                registry.LingeringIds.Contains(node.NodeId),
-                "a node created lingering must be listed until destroyed"
-            );
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-
-            PipeWireGraphSnapshot gone = await registry.WaitUntilAsync(
-                g => g.GetNode(node.NodeId) is null,
-                cts.Token
-            );
-            Assert.IsNotNull(gone);
-            Assert.IsFalse(
-                registry.LingeringIds.Contains(node.NodeId),
-                "a destroyed node must leave the listing with its removal"
-            );
-        }
-    }
-
     private static async Task<PipeWirePort> PortAsync(
         PipeWireRegistry registry,
         uint nodeId,
-        PipeWirePortDirection direction,
+        SpaDirection direction,
         CancellationToken cancellationToken
     )
     {
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await registry.WaitForInitialEnumerationAsync(cancellationToken);
+            await registry.ReadyAsync(cancellationToken);
 
             foreach (PipeWirePort port in registry.Current.GetPortsForNode(nodeId))
             {
-                if (port.PortDirection == direction)
+                if (port.Direction == direction)
+                {
                     return port;
+                }
             }
         }
     }

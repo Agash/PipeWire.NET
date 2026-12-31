@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -19,9 +19,7 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class MetadataProviderTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
-    private static string Unique() => $"pwnet-own-{Environment.ProcessId}-{Random.Shared.Next():x}";
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
     [TestMethod]
     public async Task AKeyWithAnEmbeddedNul_IsRefusedBeforeItCanDesyncTheStore()
@@ -29,7 +27,7 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         // Native strings end at the first NUL while the managed cache keys on the whole string.
         // Writing one would file an entry here the daemon records under a truncated key, and the
         // two would never reconcile - so the write is refused rather than half-applied.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-provider-nul",
@@ -39,11 +37,12 @@ public sealed class MetadataProviderTests : PipeWireTestBase
 
         // Not exported: this one only checks argument validation, and a served store that is made and
         // unmade while a device is rebuilding can leave the daemon unable to answer anyone.
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(
+        await using var provider = new PipeWireMetadataProvider(
             ctx,
-            Unique(),
+            GraphSession.UniqueName("pwnet-own"),
             export: false
         );
+        await provider.PublishAsync(cts.Token);
 
         Assert.ThrowsExactly<ArgumentException>(() => provider.Set("a\0b", "v"));
         Assert.ThrowsExactly<ArgumentException>(() => provider.Set("k", "a\0b"));
@@ -53,21 +52,22 @@ public sealed class MetadataProviderTests : PipeWireTestBase
     [TestMethod]
     public async Task AStoreWeServe_LeavesTheSessionResponsive()
     {
-        CliTool cli = CliTool.Require("pw-cli");
-        using var cts = new CancellationTokenSource(Budget);
+        var cli = CliTool.Require("pw-cli");
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-provider",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
-        using (PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(ctx, Unique()))
+        await using (
+            var provider = new PipeWireMetadataProvider(ctx, GraphSession.UniqueName("pwnet-own"))
+        )
         {
             // Export is a request, not a transaction: settle before treating the store as served.
-            await provider.ReadyAsync(cts.Token);
+            await provider.PublishAsync(cts.Token);
             provider.Set("k", "v");
 
             // The failure this exists for: the daemon stops answering every client, not just us.
@@ -78,7 +78,7 @@ public sealed class MetadataProviderTests : PipeWireTestBase
             );
             Assert.AreEqual(0, exit, "the daemon stopped answering while we served a store");
 
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
+            await registry.ReadyAsync(cts.Token);
         }
 
         (int after, _, _) = await cli.RunAsync(["info", "0"], cts.Token, TimeSpan.FromSeconds(5));
@@ -88,7 +88,7 @@ public sealed class MetadataProviderTests : PipeWireTestBase
     [TestMethod]
     public async Task AStoreWeServe_ReportsEveryChangeItAccepts()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-provider-events",
@@ -98,26 +98,29 @@ public sealed class MetadataProviderTests : PipeWireTestBase
 
         // Not exported: these assertions are all in-process, and a served store that is made and
         // unmade while a device is rebuilding can leave the daemon unable to answer anyone.
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(
+        await using var provider = new PipeWireMetadataProvider(
             ctx,
-            Unique(),
+            GraphSession.UniqueName("pwnet-own"),
             export: false
         );
+        await provider.PublishAsync(cts.Token);
 
         var seen = new List<PipeWireMetadataEntry>();
         provider.EntryChanged += (_, e) =>
         {
             lock (seen)
+            {
                 seen.Add(e);
+            }
         };
 
         provider.Set("a", "1");
         provider.Set("a", "2");
-        provider.Set("a", null);
+        provider.Set("a", value: null);
 
         lock (seen)
         {
-            Assert.AreEqual(3, seen.Count, "each accepted change must be reported once");
+            Assert.HasCount(3, seen, "each accepted change must be reported once");
             Assert.AreEqual("1", seen[0].Value);
             Assert.AreEqual("2", seen[1].Value);
             Assert.IsNull(seen[2].Value, "a removal is reported as a null value");
@@ -133,7 +136,7 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         // One set per entry drops the loop lock between each, so a reader can catch the store
         // half-cleared. A null key is the implementation's own clear form: it empties the subject
         // and emits one notification without letting go of the lock.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-provider-clear",
@@ -143,24 +146,25 @@ public sealed class MetadataProviderTests : PipeWireTestBase
 
         // Not exported: these assertions are all in-process, and a served store that is made and
         // unmade while a device is rebuilding can leave the daemon unable to answer anyone.
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(
+        await using var provider = new PipeWireMetadataProvider(
             ctx,
-            Unique(),
+            GraphSession.UniqueName("pwnet-own"),
             export: false
         );
+        await provider.PublishAsync(cts.Token);
 
         provider.Set("a", "1");
         provider.Set("b", "2");
         provider.Set("c", "3", subject: 7);
         provider.Set("d", "4", subject: 7);
-        Assert.AreEqual(4, provider.Entries.Count);
+        Assert.HasCount(4, provider.Entries);
 
         int notifications = 0;
         provider.EntryChanged += (_, _) => Interlocked.Increment(ref notifications);
 
         provider.Clear();
 
-        Assert.AreEqual(0, provider.Entries.Count, "the store still holds entries after a clear");
+        Assert.IsEmpty(provider.Entries, "the store still holds entries after a clear");
         Assert.IsNull(provider.Get("a"));
         Assert.IsNull(provider.Get("c", subject: 7));
 
@@ -172,7 +176,7 @@ public sealed class MetadataProviderTests : PipeWireTestBase
     [TestMethod]
     public async Task ClearingAnEmptyStore_IsNotAnError()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-provider-clear-empty",
@@ -182,14 +186,15 @@ public sealed class MetadataProviderTests : PipeWireTestBase
 
         // Not exported: these assertions are all in-process, and a served store that is made and
         // unmade while a device is rebuilding can leave the daemon unable to answer anyone.
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(
+        await using var provider = new PipeWireMetadataProvider(
             ctx,
-            Unique(),
+            GraphSession.UniqueName("pwnet-own"),
             export: false
         );
+        await provider.PublishAsync(cts.Token);
 
         provider.Clear();
-        Assert.AreEqual(0, provider.Entries.Count);
+        Assert.IsEmpty(provider.Entries);
     }
 
     [TestMethod]
@@ -198,35 +203,31 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         // Exporting is what publishes the global; without it the store works locally and
         // nothing else ever sees it. Disposing then using it is refused like any other use
         // after disposal.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-provider-local",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
-        string name = Unique();
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(
-            ctx,
-            name,
-            export: false
-        );
+        string name = GraphSession.UniqueName("pwnet-own");
+        await using var provider = new PipeWireMetadataProvider(ctx, name, export: false);
+        await provider.PublishAsync(cts.Token);
 
         provider.Set("k", "v");
         Assert.AreEqual("v", provider.Get("k"));
 
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
         Assert.IsNull(
             registry.Current.Objects.FirstOrDefault(o =>
-                o is PipeWireMetadata metadata && metadata.MetadataName == name
+                o is PipeWireMetadata metadata && metadata.Name == name
             ),
             "an unexported store is visible in the graph"
         );
 
-        provider.Dispose();
+        await provider.DisposeAsync();
         Assert.ThrowsExactly<ObjectDisposedException>(() => provider.Set("k", "v"));
     }
 
@@ -237,26 +238,23 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         // consuming over one connection wedges the session, so no test does that here.
         // Clearing the session's shared store would take every client's defaults with it, so
         // the store cleared here is one this same test serves instead.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-provider-clearbind",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = ctxSession.Context;
 
-        string name = Unique();
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(ctx, name);
+        string name = GraphSession.UniqueName("pwnet-own");
+        await using var provider = new PipeWireMetadataProvider(ctx, name);
+        await provider.PublishAsync(cts.Token);
 
-        await using var reader = new PipeWireContext(
+        await using GraphSession readerSession = await GraphSession.ConnectAsync(
             "pwnet-provider-clearread",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await reader.StartAsync(cts.Token);
-        await using var readerRegistry = new PipeWireRegistry(reader);
-        await readerRegistry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry readerRegistry = readerSession.Registry;
 
         PipeWireMetadataProxy? store = await readerRegistry.BindMetadataWhenPresentAsync(
             name,
@@ -265,11 +263,13 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         );
 
         if (store is null)
+        {
             Assert.Inconclusive("the served store never appeared in the graph.");
+        }
 
         await using (store)
         {
-            await store!.ReadyAsync(cts.Token);
+            await store.ReadyAsync(cts.Token);
             await store.SetAsync("k", "v", cancellationToken: cts.Token);
             Assert.AreEqual("v", store.Get("k"));
             await WaitForProviderValueAsync(provider, "k", "v", cts.Token);
@@ -278,13 +278,13 @@ public sealed class MetadataProviderTests : PipeWireTestBase
             // clear method: the daemon passes both to the store that serves it.
             await store.SetAsync("j", "w", cancellationToken: cts.Token);
             await WaitForProviderValueAsync(provider, "j", "w", cts.Token);
-            await store.SetAsync("j", null, cancellationToken: cts.Token);
-            await WaitForProviderValueAsync(provider, "j", null, cts.Token);
+            await store.SetAsync("j", value: null, cancellationToken: cts.Token);
+            await WaitForProviderValueAsync(provider, "j", expected: null, cts.Token);
 
             await store.ClearAsync(cts.Token);
 
             Assert.IsNull(store.Get("k"), "the store still holds entries after a clear");
-            await WaitForProviderValueAsync(provider, "k", null, cts.Token);
+            await WaitForProviderValueAsync(provider, "k", expected: null, cts.Token);
             Assert.IsEmpty(provider.Entries, "the serving store kept entries a client cleared");
         }
     }
@@ -295,7 +295,7 @@ public sealed class MetadataProviderTests : PipeWireTestBase
     [TestMethod]
     public async Task AClientBindingTheStore_IsReportedOnceItHasTheContents()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-provider-bound",
@@ -303,39 +303,41 @@ public sealed class MetadataProviderTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        string name = Unique();
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(ctx, name);
-        await provider.ReadyAsync(cts.Token);
+        string name = GraphSession.UniqueName("pwnet-own");
+        await using var provider = new PipeWireMetadataProvider(ctx, name);
+        await provider.PublishAsync(cts.Token);
         provider.Set("held", "before the bind");
         // On a live session other clients bind every new store too, so only a bind that raised the
         // count past the one read here is waited for.
         int before = provider.BindCount;
         var bound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        provider.ClientBound += p =>
+        provider.ClientBound += (_, _) =>
         {
-            if (p.BindCount > before)
+            if (provider.BindCount > before)
+            {
                 bound.TrySetResult();
+            }
         };
 
-        await using var reader = new PipeWireContext(
+        await using GraphSession readerSession = await GraphSession.ConnectAsync(
             "pwnet-provider-boundread",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await reader.StartAsync(cts.Token);
-        await using var readerRegistry = new PipeWireRegistry(reader);
-        await readerRegistry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry readerRegistry = readerSession.Registry;
         PipeWireMetadataProxy? store = await readerRegistry.BindMetadataWhenPresentAsync(
             name,
             TimeSpan.FromSeconds(20),
             cts.Token
         );
         if (store is null)
+        {
             Assert.Inconclusive("the served store never appeared in the graph.");
+        }
 
         await using (store)
         {
             await bound
-                .Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token)
+                .Task.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token)
                 .OrFail("the store was bound but never reported it");
             Assert.IsGreaterThan(before, provider.BindCount);
 
@@ -348,6 +350,51 @@ public sealed class MetadataProviderTests : PipeWireTestBase
                 "the bind was not sent the contents"
             );
         }
+    }
+
+    /// <summary>
+    /// Binding a store through the connection that serves it is refused rather than hanging it.
+    /// </summary>
+    /// <remarks>
+    /// module-metadata answers a bind by marking the binding client busy - the daemon stops reading
+    /// its socket - until the exporter answers a ping. When the exporter is the same connection, that
+    /// answer is never read and the connection hangs, every later request included. The registry
+    /// knows which stores its own context serves and refuses those.
+    /// </remarks>
+    [TestMethod]
+    public async Task BindingAStoreThroughTheConnectionThatServesIt_IsRefusedRatherThanHanging()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30), TimeProvider.System);
+
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            "pwnet-provider-selfbind",
+            cts.Token
+        );
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
+
+        string name = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-selfbind.{Environment.ProcessId}.{Random.Shared.Next():x}"
+        );
+        await using var provider = new PipeWireMetadataProvider(ctx, name);
+        await provider.PublishAsync(cts.Token);
+
+        PipeWireMetadata? store = await registry
+            .WaitForAsync(g => g.GetMetadata(name), cts.Token)
+            .OrDefaultWithin(TimeSpan.FromSeconds(5), cts.Token);
+
+        Assert.IsNotNull(store, "the served store never reached the registry");
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            registry.BindMetadataAsync(name, cts.Token)
+        );
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            registry.BindAsync(store, cts.Token)
+        );
+
+        // Refused before anything reached the daemon, so the connection is still answering.
+        await Interop.CoreSync.RoundTripAsync(ctx, cts.Token);
     }
 
     /// <summary>
@@ -374,44 +421,5 @@ public sealed class MetadataProviderTests : PipeWireTestBase
             provider.Get(key),
             $"the serving process never held '{expected ?? "<null>"}` for '{key}'"
         );
-    }
-
-    /// <summary>
-    /// Binding a store through the connection that serves it is refused rather than hanging it.
-    /// </summary>
-    /// <remarks>
-    /// module-metadata answers a bind by marking the binding client busy - the daemon stops reading
-    /// its socket - until the exporter answers a ping. When the exporter is the same connection, that
-    /// answer is never read and the connection hangs, every later request included. The registry
-    /// knows which stores its own context serves and refuses those.
-    /// </remarks>
-    [TestMethod]
-    public async Task BindingAStoreThroughTheConnectionThatServesIt_IsRefusedRatherThanHanging()
-    {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-
-        await using var ctx = new PipeWireContext(
-            "pwnet-provider-selfbind",
-            ConsoleTestLoggerFactory.Instance
-        );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
-
-        string name = $"pwnet-selfbind.{Environment.ProcessId}.{Random.Shared.Next():x}";
-        using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(ctx, name);
-        await provider.ReadyAsync(cts.Token);
-
-        PipeWireMetadata? store = await registry
-            .WaitForAsync(g => g.GetMetadata(name), cts.Token)
-            .OrDefaultWithin(TimeSpan.FromSeconds(5), cts.Token);
-
-        Assert.IsNotNull(store, "the served store never reached the registry");
-
-        Assert.ThrowsExactly<InvalidOperationException>(() => registry.BindMetadata(name));
-        Assert.ThrowsExactly<InvalidOperationException>(() => registry.BindMetadata(store.Id));
-
-        // Refused before anything reached the daemon, so the connection is still answering.
-        await Interop.CoreSync.RoundTripAsync(ctx, cts.Token);
     }
 }

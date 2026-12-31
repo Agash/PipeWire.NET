@@ -1,8 +1,8 @@
+#pragma warning disable MA0009 // The texts are our own files and the output of tools the test starts.
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -22,156 +22,141 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class ToolOracleTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
-
-    private static async Task<(PipeWireContext Context, PipeWireRegistry Registry)> ConnectAsync(
-        string name,
-        CancellationToken cancellationToken
-    )
-    {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return (context, registry);
-    }
-
-    private static string Unique(string prefix) =>
-        $"{prefix}_{Environment.ProcessId}_{Random.Shared.Next():x}";
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(60);
 
     [TestMethod]
     public async Task OurGraph_AgreesWithPwDumpOnEveryObjectKind()
     {
         CliTool.Require("pw-dump");
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-oracle-dump",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Oracle",
+            new() { Name = GraphSession.UniqueName("pwnet_oracle") },
+            cts.Token
+        );
+
+        // Both views are taken after the same barrier, so neither is a moving target - and the
+        // comparison is by id, which is the only thing both sides agree to call an object.
+        await registry.ReadyAsync(cts.Token);
+        PwDump dump = await PwDump.CaptureAsync(cts.Token);
+        PipeWireGraphSnapshot ours = registry.Current;
+
+        await AssertWeSeeAllAsync(
+            "Node",
+            d => d.IdsOfKind("Node"),
+            g => g.Nodes.Select(n => n.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        await AssertWeSeeAllAsync(
+            "Port",
+            d => d.IdsOfKind("Port"),
+            g => g.Ports.Select(p => p.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        await AssertWeSeeAllAsync(
+            "Link",
+            d => d.IdsOfKind("Link"),
+            g => g.Links.Select(l => l.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        await AssertWeSeeAllAsync(
+            "Device",
+            d => d.IdsOfKind("Device"),
+            g => g.Devices.Select(x => x.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        // Clients are compared as a superset: pw-dump connects to produce the dump, so its own
+        // client is in its output and cannot be in a snapshot taken before it ran.
+        // The other direction, which is racy by construction: our snapshot is taken after the
+        // dump, so a client that connected in between is legitimately ours alone. What is not
+        // legitimate is holding a client that two independent dumps both lack while we still
+        // report it, which is an object we invented or failed to retire.
+        HashSet<uint> theirClients = [.. dump.IdsOfKind("Client")];
+        List<uint> weLack = [.. ours.Clients.Select(c => c.Id).Except(theirClients)];
+
+        if (weLack.Count > 0)
         {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("Oracle")
-                .WithName(Unique("pwnet_oracle"))
-                .ExecuteAsync(cts.Token);
+            PwDump second = await PwDump.CaptureAsync(cts.Token);
+            HashSet<uint> theirsNow = [.. second.IdsOfKind("Client")];
+            HashSet<uint> oursNow = [.. registry.Current.Clients.Select(c => c.Id)];
 
-            // Both views are taken after the same barrier, so neither is a moving target - and the
-            // comparison is by id, which is the only thing both sides agree to call an object.
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
-            PwDump dump = await PwDump.CaptureAsync(cts.Token);
-            PipeWireGraphSnapshot ours = registry.Current;
+            List<uint> phantom =
+            [
+                .. weLack.Where(id => !theirsNow.Contains(id) && oursNow.Contains(id)),
+            ];
 
-            await AssertWeSeeAllAsync(
-                "Node",
-                d => d.IdsOfKind("Node"),
-                g => g.Nodes.Select(n => n.NodeId),
-                dump,
-                registry,
-                cts.Token
+            Assert.IsEmpty(
+                phantom,
+                $"Client: we still report ids no dump has [{string.Join(",", phantom)}]"
             );
-            await AssertWeSeeAllAsync(
-                "Port",
-                d => d.IdsOfKind("Port"),
-                g => g.Ports.Select(p => p.PortId),
-                dump,
-                registry,
-                cts.Token
-            );
-            await AssertWeSeeAllAsync(
-                "Link",
-                d => d.IdsOfKind("Link"),
-                g => g.Links.Select(l => l.LinkId),
-                dump,
-                registry,
-                cts.Token
-            );
-            await AssertWeSeeAllAsync(
-                "Device",
-                d => d.IdsOfKind("Device"),
-                g => g.Devices.Select(x => x.Id),
-                dump,
-                registry,
-                cts.Token
-            );
-            // Clients are compared as a superset: pw-dump connects to produce the dump, so its own
-            // client is in its output and cannot be in a snapshot taken before it ran.
-            // The other direction, which is racy by construction: our snapshot is taken after the
-            // dump, so a client that connected in between is legitimately ours alone. What is not
-            // legitimate is holding a client that two independent dumps both lack while we still
-            // report it, which is an object we invented or failed to retire.
-            HashSet<uint> theirClients = dump.IdsOfKind("Client").ToHashSet();
-            List<uint> weLack = [.. ours.Clients.Select(c => c.Id).Except(theirClients)];
-
-            if (weLack.Count > 0)
-            {
-                PwDump second = await PwDump.CaptureAsync(cts.Token);
-                HashSet<uint> theirsNow = second.IdsOfKind("Client").ToHashSet();
-                HashSet<uint> oursNow = registry.Current.Clients.Select(c => c.Id).ToHashSet();
-
-                List<uint> phantom =
-                [
-                    .. weLack.Where(id => !theirsNow.Contains(id) && oursNow.Contains(id)),
-                ];
-
-                Assert.IsTrue(
-                    phantom.Count == 0,
-                    $"Client: we still report ids no dump has [{string.Join(",", phantom)}]"
-                );
-            }
-            await AssertWeSeeAllAsync(
-                "Client",
-                d =>
-                    d.OfKind("Client")
-                        .Where(e =>
-                            !string.Equals(
-                                e.Prop("application.name"),
-                                "pw-dump",
-                                StringComparison.Ordinal
-                            )
-                        )
-                        .Select(e => e.Id),
-                g => g.Clients.Select(c => c.Id),
-                dump,
-                registry,
-                cts.Token
-            );
-            await AssertWeSeeAllAsync(
-                "Factory",
-                d => d.IdsOfKind("Factory"),
-                g => g.Factories.Select(f => f.Id),
-                dump,
-                registry,
-                cts.Token
-            );
-            await AssertWeSeeAllAsync(
-                "Module",
-                d => d.IdsOfKind("Module"),
-                g => g.Modules.Select(m => m.Id),
-                dump,
-                registry,
-                cts.Token
-            );
-            await AssertWeSeeAllAsync(
-                "Metadata",
-                d => d.IdsOfKind("Metadata"),
-                g => g.Metadata.Select(m => m.Id),
-                dump,
-                registry,
-                cts.Token
-            );
-
-            // And the properties we parsed for our own node match what pw-dump read independently.
-            PwDump.Entry? theirs = dump.ById(node.NodeId);
-            Assert.IsNotNull(theirs, "pw-dump does not see a node we created");
-            Assert.AreEqual(
-                theirs!.Prop("node.name"),
-                ours.GetNode(node.NodeId)!.NodeName,
-                "we and pw-dump disagree about a node's name"
-            );
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
         }
+
+        await AssertWeSeeAllAsync(
+            "Client",
+            d =>
+                d.OfKind("Client")
+                    .Where(e =>
+                        !string.Equals(
+                            e.Prop("application.name"),
+                            "pw-dump",
+                            StringComparison.Ordinal
+                        )
+                    )
+                    .Select(e => e.Id),
+            g => g.Clients.Select(c => c.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        await AssertWeSeeAllAsync(
+            "Factory",
+            d => d.IdsOfKind("Factory"),
+            g => g.Factories.Select(f => f.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        await AssertWeSeeAllAsync(
+            "Module",
+            d => d.IdsOfKind("Module"),
+            g => g.Modules.Select(m => m.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+        await AssertWeSeeAllAsync(
+            "Metadata",
+            d => d.IdsOfKind("Metadata"),
+            g => g.Metadata.Select(m => m.Id),
+            dump,
+            registry,
+            cts.Token
+        );
+
+        // And the properties we parsed for our own node match what pw-dump read independently.
+        PwDump.Entry? theirs = dump.ById(node.Id);
+        Assert.IsNotNull(theirs, "pw-dump does not see a node we created");
+        // ! Asserted above.
+        Assert.AreEqual(
+            theirs!.Prop("node.name"),
+            ours.GetNode(node.Id)!.Name,
+            "we and pw-dump disagree about a node's name"
+        );
+
+        await registry.DestroyAsync(node.Id, cts.Token);
     }
 
     /// <summary>
@@ -194,62 +179,346 @@ public sealed class ToolOracleTests : PipeWireTestBase
     public async Task ThePropertiesTheGatesClassifyOn_AreWhatPwDumpRead()
     {
         CliTool.Require("pw-dump");
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-oracle-props",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        await registry.ReadyAsync(cts.Token);
+        PwDump dump = await PwDump.CaptureAsync(cts.Token);
+        PipeWireGraphSnapshot ours = registry.Current;
+
+        var disagreements = new List<string>();
+
+        foreach (PwDump.Entry entry in dump.OfKind("Device"))
         {
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
+            PipeWireDevice? mine = ours.Devices.FirstOrDefault(d => d.Id == entry.Id);
+            if (mine is null)
+            {
+                continue; // presence is the other test's business
+            }
+
+            if (!string.Equals(mine.Api, entry.Prop("device.api"), StringComparison.Ordinal))
+            {
+                disagreements.Add(
+                    $"device {entry.Id}: device.api is '{entry.Prop("device.api")}', we say '{mine.Api}'"
+                );
+            }
+
+            if (
+                !string.Equals(mine.MediaClass, entry.Prop("media.class"), StringComparison.Ordinal)
+            )
+            {
+                disagreements.Add(
+                    $"device {entry.Id}: media.class is '{entry.Prop("media.class")}', we say '{mine.MediaClass}'"
+                );
+            }
+        }
+
+        foreach (PwDump.Entry entry in dump.OfKind("Node"))
+        {
+            PipeWireNode? mine = ours.GetNode(entry.Id);
+            if (mine is null)
+            {
+                continue;
+            }
+
+            if (
+                !string.Equals(mine.MediaClass, entry.Prop("media.class"), StringComparison.Ordinal)
+            )
+            {
+                disagreements.Add(
+                    $"node {entry.Id}: media.class is '{entry.Prop("media.class")}', we say '{mine.MediaClass}'"
+                );
+            }
+        }
+
+        Assert.IsEmpty(disagreements, string.Join("; ", disagreements));
+    }
+
+    [TestMethod]
+    public async Task AVolumeWpctlSets_IsReportedByUs()
+    {
+        var wpctl = CliTool.Require("wpctl");
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
+            "pwnet-oracle-wpctl",
+            cts.Token
+        );
+        PipeWireRegistry registry = ctxSession.Registry;
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "WpctlOracle",
+            new() { Name = GraphSession.UniqueName("pwnet_wpctl"), RestoresVolume = false },
+            cts.Token
+        );
+        // ! Filtered or set above.
+        string nodeName = node.Name!;
+
+        await using PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
+
+        // wpctl sets and we read, not the other way round. WirePlumber applies its own policy to
+        // nodes it manages and will overwrite a volume written straight to the node, so asserting
+        // that wpctl reports our value races the session manager. This direction has one
+        // authority: whatever wpctl did, we must see.
+        // wpctl's scale is cubic; PipeWire stores linear amplitude. Setting 0.42 through wpctl
+        // lands 0.42^3 in channelVolumes, and the two agreeing on that is the point.
+        const float Asked = 0.42f;
+        string id = node.Id.ToString(CultureInfo.InvariantCulture);
+        (int exit, _, string stderr) = await wpctl.RunAsync(
+            ["set-volume", id, Asked.ToString(CultureInfo.InvariantCulture)],
+            cts.Token
+        );
+
+        if (exit != 0)
+        {
+            Assert.Inconclusive($"wpctl cannot set this node's volume on this session: {stderr}");
+        }
+
+        // What the session actually holds now, in wpctl's own cubic scale, rather than what
+        // was asked: the session manager may overwrite the write on its way through, and
+        // asserting intent rather than state would race its policy.
+        float cubic = await ReadWpctlVolumeAsync(wpctl, id, cts.Token);
+        float expected = cubic * cubic * cubic;
+
+        static bool Applied(ImmutableArray<float> volumes, float expected) =>
+            !volumes.IsDefaultOrEmpty && volumes.All(v => Math.Abs(v - expected) < 0.005f);
+        bool sawIt = Applied(
+            await control.SettleAsync(
+                SpaParamType.Props,
+                control.GetChannelVolumesAsync,
+                v => Applied(v, expected),
+                TimeSpan.FromSeconds(15),
+                cts.Token
+            ),
+            expected
+        );
+
+        if (!sawIt)
+        {
+            // Ids are reused under churn: if this id no longer names our node, wpctl and this
+            // test talked to different objects and there is nothing to compare.
             PwDump dump = await PwDump.CaptureAsync(cts.Token);
-            PipeWireGraphSnapshot ours = registry.Current;
-
-            var disagreements = new List<string>();
-
-            foreach (PwDump.Entry entry in dump.OfKind("Device"))
+            string? owner = dump.OfKind("Node")
+                .FirstOrDefault(e => e.Id == node.Id)
+                ?.Prop("node.name");
+            if (!string.Equals(owner, nodeName, StringComparison.Ordinal))
             {
-                PipeWireDevice? mine = ours.Devices.FirstOrDefault(d => d.Id == entry.Id);
-                if (mine is null)
-                    continue; // presence is the other test's business
+                Assert.Inconclusive($"node id {node.Id} changed hands mid-test (now '{owner}')");
+            }
+        }
 
-                if (!string.Equals(mine.Api, entry.Prop("device.api"), StringComparison.Ordinal))
-                    disagreements.Add(
-                        $"device {entry.Id}: device.api is '{entry.Prop("device.api")}', we say '{mine.Api}'"
-                    );
+        Assert.IsTrue(
+            sawIt,
+            $"wpctl reports {cubic} (expecting {expected} linear) and we report "
+                + $"[{string.Join(",", await control.GetChannelVolumesAsync(cts.Token))}]"
+        );
 
-                if (
-                    !string.Equals(
-                        mine.MediaClass,
-                        entry.Prop("media.class"),
-                        StringComparison.Ordinal
-                    )
+        await registry.DestroyAsync(node.Id, cts.Token);
+    }
+
+    [TestMethod]
+    public async Task ANativePwCatPlayer_IsSeenAsAStreamAndLinked()
+    {
+        var pwcat = CliTool.Require("pw-cat");
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
+            "pwnet-oracle-pwcat",
+            cts.Token
+        );
+        PipeWireRegistry registry = ctxSession.Registry;
+        // A third media implementation, independent of both GStreamer and this library: pw-cat
+        // is a plain libpipewire client, so it exercises the ordinary stream path.
+        string name = GraphSession.UniqueName("pwnet_pwcat");
+        using Process player = pwcat.Start(
+            "--playback",
+            "--target",
+            "0",
+            "--media-role",
+            "Music",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+            "--format",
+            "s16",
+            "--raw",
+            "--properties",
+            $"node.name={name}",
+            "/dev/zero"
+        );
+
+        try
+        {
+            bool appeared = await registry
+                .WaitUntilAsync(
+                    g => g.Nodes.Any(n => string.Equals(n.Name, name, StringComparison.Ordinal)),
+                    cts.Token
                 )
-                    disagreements.Add(
-                        $"device {entry.Id}: media.class is '{entry.Prop("media.class")}', we say '{mine.MediaClass}'"
-                    );
+                .Within(TimeSpan.FromSeconds(20), cts.Token);
+
+            if (!appeared)
+            {
+                Assert.Inconclusive("pw-cat did not publish a node on this session.");
             }
 
-            foreach (PwDump.Entry entry in dump.OfKind("Node"))
-            {
-                PipeWireNode? mine = ours.GetNode(entry.Id);
-                if (mine is null)
-                    continue;
+            PipeWireNode published = registry.Current.Nodes.First(n =>
+                string.Equals(n.Name, name, StringComparison.Ordinal)
+            );
 
-                if (
-                    !string.Equals(
-                        mine.MediaClass,
-                        entry.Prop("media.class"),
-                        StringComparison.Ordinal
-                    )
-                )
-                    disagreements.Add(
-                        $"node {entry.Id}: media.class is '{entry.Prop("media.class")}', we say '{mine.MediaClass}'"
-                    );
+            // Its ports have to reach us too, not just the node.
+            Assert.IsTrue(
+                await registry
+                    .WaitUntilAsync(g => !g.GetPortsForNode(published.Id).IsEmpty, cts.Token)
+                    .Within(TimeSpan.FromSeconds(15), cts.Token),
+                "a native player's node arrived without its ports"
+            );
+        }
+        finally
+        {
+            try
+            {
+                player.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            { /* gone */
             }
 
-            Assert.IsTrue(disagreements.Count == 0, string.Join("; ", disagreements));
+            _ = await player
+                .WaitForExitAsync(CancellationToken.None)
+                .Within(TimeSpan.FromSeconds(3), CancellationToken.None);
+        }
+    }
+
+    [TestMethod]
+    public async Task PwMon_SeesTheSameAdditionsAndRemovalsWeRaise()
+    {
+        var pwmon = CliTool.Require("pw-mon");
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
+            "pwnet-oracle-pwmon",
+            cts.Token
+        );
+        PipeWireRegistry registry = ctxSession.Registry;
+        var added = new List<uint>();
+        var removed = new List<uint>();
+        void OnAdded(object? sender, PipeWireNode n)
+        {
+            lock (added)
+            {
+                added.Add(n.Id);
+            }
+        }
+
+        void OnRemoved(object? sender, uint id)
+        {
+            lock (removed)
+            {
+                removed.Add(id);
+            }
+        }
+
+        registry.NodeAdded += OnAdded;
+        registry.NodeRemoved += OnRemoved;
+
+        using Process mon = pwmon.Start();
+        var monitorOutput = new System.Text.StringBuilder();
+        using var monitorGrew = new SemaphoreSlim(0);
+        var pump = Task.Run(
+            async () =>
+            {
+                string? line;
+                while ((line = await mon.StandardOutput.ReadLineAsync(cts.Token)) is not null)
+                {
+                    lock (monitorOutput)
+                    {
+                        monitorOutput.AppendLine(line);
+                    }
+
+                    monitorGrew.Release();
+                }
+            },
+            cts.Token
+        );
+
+        try
+        {
+            // Waited for rather than slept through. pw-mon dumps the whole graph before it
+            // starts reporting changes, and how long that takes is the session's size and the
+            // machine's load, neither of which a fixed delay knows about.
+            bool dumped = await Waits.Within(
+                monitorGrew.WaitAsync,
+                TimeSpan.FromSeconds(10),
+                cts.Token
+            );
+
+            if (!dumped)
+            {
+                Assert.Inconclusive("pw-mon printed nothing, so it never started.");
+            }
+
+            PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                "MonOracle",
+                new() { Name = GraphSession.UniqueName("pwnet_mon") },
+                cts.Token
+            );
+
+            await registry.DestroyAsync(node.Id, cts.Token);
+            await registry.ReadyAsync(cts.Token);
+
+            // pw-mon prints both an added and a removed record for the id. Its exact wording is
+            // version-dependent, so the id appearing at all is what is asserted, and it is
+            // polled for rather than assumed to have arrived within a fixed window.
+            bool Mentioned()
+            {
+                string current;
+                lock (monitorOutput)
+                {
+                    current = monitorOutput.ToString();
+                }
+
+                return current.Contains($"id: {node.Id}", StringComparison.Ordinal)
+                    || current.Contains($"id:{node.Id}", StringComparison.Ordinal);
+            }
+
+            bool mentioned = await Waits.Within(
+                async ct =>
+                {
+                    while (!Mentioned())
+                    {
+                        await monitorGrew.WaitAsync(ct);
+                    }
+                },
+                TimeSpan.FromSeconds(10),
+                cts.Token
+            );
+
+            lock (added)
+            {
+                Assert.Contains(node.Id, added, "we never raised NodeAdded");
+            }
+
+            lock (removed)
+            {
+                Assert.Contains(node.Id, removed, "we never raised NodeRemoved");
+            }
+
+            Assert.IsTrue(mentioned, "pw-mon never mentioned an object we created and destroyed");
+        }
+        finally
+        {
+            registry.NodeAdded -= OnAdded;
+            registry.NodeRemoved -= OnRemoved;
+            try
+            {
+                mon.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            { /* gone */
+            }
+
+            _ = await mon.WaitForExitAsync(CancellationToken.None)
+                .Within(TimeSpan.FromSeconds(3), CancellationToken.None);
         }
     }
 
@@ -275,7 +544,7 @@ public sealed class ToolOracleTests : PipeWireTestBase
         CancellationToken cancellationToken
     )
     {
-        HashSet<uint> wanted = theirs(dump).ToHashSet();
+        HashSet<uint> wanted = [.. theirs(dump)];
         List<uint> missing = [];
 
         if (
@@ -292,97 +561,14 @@ public sealed class ToolOracleTests : PipeWireTestBase
         // Still absent. Anything that has left the graph since the first dump was never going to
         // arrive, so the question is only about what is still there.
         PwDump now = await PwDump.CaptureAsync(cancellationToken);
-        HashSet<uint> stillThere = theirs(now).ToHashSet();
+        HashSet<uint> stillThere = [.. theirs(now)];
 
         List<uint> real = [.. missing.Where(stillThere.Contains)];
 
-        Assert.IsTrue(
-            real.Count == 0,
+        Assert.IsEmpty(
+            real,
             $"{kind}: pw-dump reports ids that never reached our graph [{string.Join(",", real)}]"
         );
-    }
-
-    [TestMethod]
-    public async Task AVolumeWpctlSets_IsReportedByUs()
-    {
-        CliTool wpctl = CliTool.Require("wpctl");
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-oracle-wpctl",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("WpctlOracle")
-                .WithName(Unique("pwnet_wpctl"))
-                .WithoutRestoredProps()
-                .ExecuteAsync(cts.Token);
-            string nodeName = node.NodeName!;
-
-            await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-            await control.ReadyAsync(cts.Token);
-
-            // wpctl sets and we read, not the other way round. WirePlumber applies its own policy to
-            // nodes it manages and will overwrite a volume written straight to the node, so asserting
-            // that wpctl reports our value races the session manager. This direction has one
-            // authority: whatever wpctl did, we must see.
-            // wpctl's scale is cubic; PipeWire stores linear amplitude. Setting 0.42 through wpctl
-            // lands 0.42^3 in channelVolumes, and the two agreeing on that is the point.
-            const float Asked = 0.42f;
-            string id = node.NodeId.ToString(CultureInfo.InvariantCulture);
-            (int exit, _, string stderr) = await wpctl.RunAsync(
-                ["set-volume", id, Asked.ToString(CultureInfo.InvariantCulture)],
-                cts.Token
-            );
-
-            if (exit != 0)
-                Assert.Inconclusive(
-                    $"wpctl cannot set this node's volume on this session: {stderr}"
-                );
-
-            // What the session actually holds now, in wpctl's own cubic scale, rather than what
-            // was asked: the session manager may overwrite the write on its way through, and
-            // asserting intent rather than state would race its policy.
-            float cubic = await ReadWpctlVolumeAsync(wpctl, id, cts.Token);
-            float expected = cubic * cubic * cubic;
-
-            static bool Applied(ImmutableArray<float> volumes, float expected) =>
-                !volumes.IsDefaultOrEmpty && volumes.All(v => Math.Abs(v - expected) < 0.005f);
-            bool sawIt = Applied(
-                await control.SettleAsync(
-                    SpaParamType.Props,
-                    ct => control.GetChannelVolumesAsync(ct),
-                    v => Applied(v, expected),
-                    TimeSpan.FromSeconds(15),
-                    cts.Token
-                ),
-                expected
-            );
-
-            if (!sawIt)
-            {
-                // Ids are reused under churn: if this id no longer names our node, wpctl and this
-                // test talked to different objects and there is nothing to compare.
-                PwDump dump = await PwDump.CaptureAsync(cts.Token);
-                string? owner = dump.OfKind("Node")
-                    .FirstOrDefault(e => e.Id == node.NodeId)
-                    ?.Prop("node.name");
-                if (!string.Equals(owner, nodeName, StringComparison.Ordinal))
-                    Assert.Inconclusive(
-                        $"node id {node.NodeId} changed hands mid-test (now '{owner}')"
-                    );
-            }
-
-            Assert.IsTrue(
-                sawIt,
-                $"wpctl reports {cubic} (expecting {expected} linear) and we report "
-                    + $"[{string.Join(",", await control.GetChannelVolumesAsync(cts.Token))}]"
-            );
-
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-        }
     }
 
     private static async Task<float> ReadWpctlVolumeAsync(
@@ -398,7 +584,9 @@ public sealed class ToolOracleTests : PipeWireTestBase
         );
 
         if (exit != 0)
+        {
             Assert.Inconclusive($"wpctl cannot read this node's volume on this session: {stderr}");
+        }
 
         // "Volume: 0.42", with " [MUTED]" after it when muted.
         System.Text.RegularExpressions.Match match = System.Text.RegularExpressions.Regex.Match(
@@ -415,203 +603,10 @@ public sealed class ToolOracleTests : PipeWireTestBase
                 out cubic
             );
         if (!parsed)
+        {
             Assert.Inconclusive($"wpctl reported a volume this cannot parse: {stdout}");
+        }
 
         return cubic;
-    }
-
-    [TestMethod]
-    public async Task ANativePwCatPlayer_IsSeenAsAStreamAndLinked()
-    {
-        CliTool pwcat = CliTool.Require("pw-cat");
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-oracle-pwcat",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            // A third media implementation, independent of both GStreamer and this library: pw-cat
-            // is a plain libpipewire client, so it exercises the ordinary stream path.
-            string name = Unique("pwnet_pwcat");
-            using Process player = pwcat.Start(
-                "--playback",
-                "--target",
-                "0",
-                "--media-role",
-                "Music",
-                "--rate",
-                "48000",
-                "--channels",
-                "2",
-                "--format",
-                "s16",
-                "--raw",
-                "--properties",
-                $"node.name={name}",
-                "/dev/zero"
-            );
-
-            try
-            {
-                bool appeared = await registry
-                    .WaitUntilAsync(
-                        g =>
-                            g.Nodes.Any(n =>
-                                string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                            ),
-                        cts.Token
-                    )
-                    .Within(TimeSpan.FromSeconds(20), cts.Token);
-
-                if (!appeared)
-                    Assert.Inconclusive("pw-cat did not publish a node on this session.");
-
-                PipeWireNode published = registry.Current.Nodes.First(n =>
-                    string.Equals(n.NodeName, name, StringComparison.Ordinal)
-                );
-
-                // Its ports have to reach us too, not just the node.
-                Assert.IsTrue(
-                    await registry
-                        .WaitUntilAsync(
-                            g => !g.GetPortsForNode(published.NodeId).IsEmpty,
-                            cts.Token
-                        )
-                        .Within(TimeSpan.FromSeconds(15), cts.Token),
-                    "a native player's node arrived without its ports"
-                );
-            }
-            finally
-            {
-                try
-                {
-                    player.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException)
-                { /* gone */
-                }
-                player.WaitForExit(3000);
-            }
-        }
-    }
-
-    [TestMethod]
-    public async Task PwMon_SeesTheSameAdditionsAndRemovalsWeRaise()
-    {
-        CliTool pwmon = CliTool.Require("pw-mon");
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
-            "pwnet-oracle-pwmon",
-            cts.Token
-        );
-        await using (ctx)
-        await using (registry)
-        {
-            var added = new List<uint>();
-            var removed = new List<uint>();
-            void OnAdded(PipeWireNode n)
-            {
-                lock (added)
-                    added.Add(n.NodeId);
-            }
-            void OnRemoved(uint id)
-            {
-                lock (removed)
-                    removed.Add(id);
-            }
-
-            registry.NodeAdded += OnAdded;
-            registry.NodeRemoved += OnRemoved;
-
-            using Process mon = pwmon.Start();
-            var monitorOutput = new System.Text.StringBuilder();
-            using var monitorGrew = new SemaphoreSlim(0);
-            Task pump = Task.Run(
-                async () =>
-                {
-                    string? line;
-                    while ((line = await mon.StandardOutput.ReadLineAsync(cts.Token)) is not null)
-                    {
-                        lock (monitorOutput)
-                            monitorOutput.AppendLine(line);
-                        monitorGrew.Release();
-                    }
-                },
-                cts.Token
-            );
-
-            try
-            {
-                // Waited for rather than slept through. pw-mon dumps the whole graph before it
-                // starts reporting changes, and how long that takes is the session's size and the
-                // machine's load, neither of which a fixed delay knows about.
-                bool dumped = await Waits.Within(
-                    ct => monitorGrew.WaitAsync(ct),
-                    TimeSpan.FromSeconds(10),
-                    cts.Token
-                );
-
-                if (!dumped)
-                    Assert.Inconclusive("pw-mon printed nothing, so it never started.");
-
-                PipeWireNode node = await registry
-                    .CreateVirtualSink("MonOracle")
-                    .WithName(Unique("pwnet_mon"))
-                    .ExecuteAsync(cts.Token);
-
-                await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-                await registry.WaitForInitialEnumerationAsync(cts.Token);
-
-                // pw-mon prints both an added and a removed record for the id. Its exact wording is
-                // version-dependent, so the id appearing at all is what is asserted, and it is
-                // polled for rather than assumed to have arrived within a fixed window.
-                bool Mentioned()
-                {
-                    string current;
-                    lock (monitorOutput)
-                        current = monitorOutput.ToString();
-
-                    return (
-                        current.Contains($"id: {node.NodeId}", StringComparison.Ordinal)
-                        || current.Contains($"id:{node.NodeId}", StringComparison.Ordinal)
-                    );
-                }
-
-                bool mentioned = await Waits.Within(
-                    async ct =>
-                    {
-                        while (!Mentioned())
-                            await monitorGrew.WaitAsync(ct);
-                    },
-                    TimeSpan.FromSeconds(10),
-                    cts.Token
-                );
-
-                lock (added)
-                    Assert.IsTrue(added.Contains(node.NodeId), "we never raised NodeAdded");
-                lock (removed)
-                    Assert.IsTrue(removed.Contains(node.NodeId), "we never raised NodeRemoved");
-
-                Assert.IsTrue(
-                    mentioned,
-                    "pw-mon never mentioned an object we created and destroyed"
-                );
-            }
-            finally
-            {
-                registry.NodeAdded -= OnAdded;
-                registry.NodeRemoved -= OnRemoved;
-                try
-                {
-                    mon.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException)
-                { /* gone */
-                }
-                mon.WaitForExit(3000);
-            }
-        }
     }
 }

@@ -1,6 +1,4 @@
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -14,8 +12,9 @@ namespace PipeWire.NET.Graph;
 /// enumerates its port parameters.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed class PipeWireExportedFormat
+public sealed record PipeWireExportedFormat
 {
+    // SAFETY: only the size of a struct is taken.
     private PipeWireExportedFormat(
         int rate,
         int channels,
@@ -30,23 +29,23 @@ public sealed class PipeWireExportedFormat
     }
 
     // The ranges EnumFormat advertises. A settled format outside them is one this node never offered,
-    // so FromPod refuses it rather than trusting the peer's arithmetic.
+    // so From refuses it rather than trusting the peer's arithmetic.
     private const int MaxRate = 384_000;
     private const int MaxChannels = 64;
 
-    /// <summary>Sample rate in frames per second.</summary>
+    /// <summary>Gets the sample rate in frames per second.</summary>
     public int Rate { get; }
 
-    /// <summary>Channel count.</summary>
+    /// <summary>Gets the channel count.</summary>
     public int Channels { get; }
 
-    /// <summary>The sample encoding.</summary>
+    /// <summary>Gets the sample encoding.</summary>
     public SpaAudioFormat SampleFormat { get; }
 
-    /// <summary>Bytes one sample of one channel occupies.</summary>
+    /// <summary>Gets how many bytes one sample of one channel occupies.</summary>
     public int BytesPerSample { get; }
 
-    /// <summary>Bytes one frame occupies across all channels.</summary>
+    /// <summary>Gets how many bytes one frame occupies across all channels.</summary>
     public int BytesPerFrame => BytesPerSample * Channels;
 
     /// <summary>Interleaved 32-bit float audio, which is what the graph carries natively.</summary>
@@ -71,55 +70,31 @@ public sealed class PipeWireExportedFormat
         return new PipeWireExportedFormat(rate, channels, SpaAudioFormat.S16Le, 2);
     }
 
-    /// <summary>
-    /// Writes this format as a <c>SPA_TYPE_OBJECT_Format</c> pod.
-    /// </summary>
-    /// <param name="destination">Where to write it.</param>
-    /// <param name="asEnum">
-    /// <see langword="true"/> for <c>SPA_PARAM_EnumFormat</c> - what the node can do - and
-    /// <see langword="false"/> for <c>SPA_PARAM_Format</c>, what it settled on. The two differ: an
-    /// enumeration answers with choices so a peer has room to agree, a settled format is fixed.
-    /// </param>
-    /// <returns>Bytes written, or 0 when it did not fit.</returns>
-    internal int WriteFormat(Span<byte> destination, bool asEnum)
-    {
-        var b = new SpaPodBuilder(destination);
+    /// <summary>What the node can do: this format first, and what the peer may settle on instead.</summary>
+    /// <remarks>
+    /// Choices, as upstream's export-source answers. A single fixed point fits only a peer that takes exactly that, and
+    /// the graph reports "no more output formats" for a sink that wants stereo or another rate.
+    /// </remarks>
+    internal SpaObject ToOffer() =>
+        ToParameter(
+            SpaParamType.EnumFormat,
+            SpaChoice.OneOf(
+                new SpaId(SampleFormat),
+                new SpaId(SpaAudioFormat.F32Le),
+                new SpaId(SpaAudioFormat.S16Le)
+            ),
+            SpaChoice.Between(new SpaInt(Rate), new SpaInt(1), new SpaInt(MaxRate)),
+            SpaChoice.Between(new SpaInt(Channels), new SpaInt(1), new SpaInt(MaxChannels))
+        );
 
-        b.PushObject(SpaType.ObjectFormat, asEnum ? SpaParamType.EnumFormat : SpaParamType.Format);
-        b.AddId(SpaFormat.MediaType, SpaMediaType.Audio);
-        b.AddId(SpaFormat.MediaSubtype, SpaMediaSubtype.Raw);
-
-        if (asEnum)
-        {
-            // An enumeration is what this node *can* carry, and upstream's export-source answers it
-            // with choices - an enum of sample formats and ranges for rate and channels - not with
-            // one fixed point. The difference decides whether a link forms at all: a fixed offer
-            // only intersects a peer whose filter admits exactly that value, so a sink asking for
-            // stereo, or for a rate this node did not happen to be constructed with, gets an empty
-            // intersection and the graph reports "no more output formats" rather than a mismatch.
-            //
-            // The offered values lead each choice, so they stay the preferred answer, and whatever
-            // the peer settles on comes back through port_set_param and is recorded there.
-            b.AddChoiceEnum(
-                SpaFormat.AudioFormat,
-                SampleFormat,
-                SpaAudioFormat.F32Le,
-                SpaAudioFormat.S16Le
-            );
-            b.AddChoiceRangeInt(SpaFormat.AudioRate, Rate, 1, MaxRate);
-            b.AddChoiceRangeInt(SpaFormat.AudioChannels, Channels, 1, MaxChannels);
-        }
-        else
-        {
-            b.AddId(SpaFormat.AudioFormat, SampleFormat);
-            b.AddInt(SpaFormat.AudioRate, Rate);
-            b.AddInt(SpaFormat.AudioChannels, Channels);
-        }
-
-        b.Pop();
-
-        return b.GetPod().Length;
-    }
+    /// <summary>What the node settled on.</summary>
+    internal SpaObject ToSettled() =>
+        ToParameter(
+            SpaParamType.Format,
+            new SpaId(SampleFormat),
+            new SpaInt(Rate),
+            new SpaInt(Channels)
+        );
 
     /// <summary>
     /// Reads a settled <c>SPA_PARAM_Format</c> pod back into a format, or null if it is not one this
@@ -144,19 +119,16 @@ public sealed class PipeWireExportedFormat
     /// real format the graph ever settles on.
     /// </para>
     /// </remarks>
-    internal static PipeWireExportedFormat? FromPod(ReadOnlySpan<byte> pod)
+    internal static PipeWireExportedFormat? From(SpaObject format)
     {
-        if (!SpaPod.TryParse(pod, out SpaValue? value) || value is not SpaObject format)
-            return null;
-
         if (
             Fixed(format, SpaFormat.MediaType) is not SpaId mediaType
-            || mediaType.Value != (uint)SpaMediaType.Audio
+            || mediaType.Value != SpaMediaType.Audio
         )
             return null;
         if (
             Fixed(format, SpaFormat.MediaSubtype) is not SpaId subtype
-            || subtype.Value != (uint)SpaMediaSubtype.Raw
+            || subtype.Value != SpaMediaSubtype.Raw
         )
             return null;
 
@@ -167,8 +139,8 @@ public sealed class PipeWireExportedFormat
         if (Fixed(format, SpaFormat.AudioChannels) is not SpaInt channels)
             return null;
 
-        // Only what WriteFormat offers. Anything else is a format this node never said it could make.
-        var settled = (SpaAudioFormat)sampleFormat.Value;
+        // Only what ToOffer has. Anything else is a format this node never said it could make.
+        var settled = sampleFormat.Value.As<SpaAudioFormat>();
         int bytesPerSample = settled switch
         {
             SpaAudioFormat.F32Le => 4,
@@ -192,64 +164,68 @@ public sealed class PipeWireExportedFormat
             };
     }
 
-    /// <summary>
-    /// The metadata this port asks buffers to carry, as a <c>SPA_PARAM_Meta</c> pod: a header, which
-    /// is where a producer puts the presentation timestamp.
-    /// </summary>
-    /// <remarks>What upstream's export-source and export-sink answer for <c>SPA_PARAM_Meta</c>.</remarks>
-    internal static unsafe int WriteMetaHeader(Span<byte> destination)
-    {
-        var b = new SpaPodBuilder(destination);
-        b.PushObject(SpaType.ObjectParamMeta, SpaParamType.Meta);
-        b.AddId(SpaParamMeta.Type, SpaMetaType.Header);
-        b.AddInt(SpaParamMeta.Size, sizeof(spa_meta_header));
-        b.Pop();
-        return b.GetPod().Length;
-    }
-
-    /// <summary>
-    /// The io area this port needs, as a <c>SPA_PARAM_IO</c> pod: the buffers area, which is where
-    /// the graph and the node exchange buffer ids each cycle.
-    /// </summary>
+    /// <summary>The io area the port needs: that for buffers, where the graph and the node exchange buffer ids.</summary>
     /// <remarks>What upstream's export examples answer for <c>SPA_PARAM_IO</c> index 0.</remarks>
-    internal static unsafe int WriteIoBuffers(Span<byte> destination)
+    internal static SpaObject BufferArea
     {
-        var b = new SpaPodBuilder(destination);
-        b.PushObject(SpaType.ObjectParamIo, SpaParamType.Io);
-        b.AddId(SpaParamIo.Id, SpaIoType.Buffers);
-        b.AddInt(SpaParamIo.Size, sizeof(spa_io_buffers));
-        b.Pop();
-        return b.GetPod().Length;
+        get
+        {
+            unsafe
+            {
+                return new SpaObject(
+                    SpaType.ObjectParamIo,
+                    SpaParamType.Io,
+                    [
+                        new(SpaParamIo.Id, new SpaId(SpaIoType.Buffers)),
+                        new(SpaParamIo.Size, new SpaInt(sizeof(spa_io_buffers))),
+                    ]
+                );
+            }
+        }
     }
 
-    /// <summary>
-    /// Writes the buffer shape the peer should allocate, as a <c>SPA_PARAM_Buffers</c> pod.
-    /// </summary>
-    /// <param name="destination">Where to write it.</param>
-    /// <returns>Bytes written, or 0 when it did not fit.</returns>
-    /// <remarks>
-    /// The stride is one frame, and the size is a quantum's worth of them. Getting this wrong is not
-    /// a negotiation failure - the peer allocates what it is told, and a node that then writes more
-    /// than it asked for runs off the end of a buffer the graph owns.
-    /// </remarks>
-    internal int WriteBuffers(Span<byte> destination)
+    /// <summary>The buffers the peer should allocate: a stride is one frame, and a size a quantum of them.</summary>
+    /// <remarks>The peer allocates what it is told, and a node that wrote more would run off the end.</remarks>
+    internal SpaObject ToBuffers()
     {
-        const int quantum = 1024;
-
-        var b = new SpaPodBuilder(destination);
-
-        b.PushObject(SpaType.ObjectParamBuffers, SpaParamType.Buffers);
-        b.AddChoiceRangeInt(SpaParamBuffers.Buffers, 2, 1, 32);
-        b.AddInt(SpaParamBuffers.Blocks, 1);
-        b.AddChoiceRangeInt(
-            SpaParamBuffers.Size,
-            quantum * BytesPerFrame,
-            BytesPerFrame,
-            int.MaxValue
+        const int Quantum = 1024;
+        return new SpaObject(
+            SpaType.ObjectParamBuffers,
+            SpaParamType.Buffers,
+            [
+                new(
+                    SpaParamBuffers.Buffers,
+                    SpaChoice.Between(new SpaInt(2), new SpaInt(1), new SpaInt(32))
+                ),
+                new(SpaParamBuffers.Blocks, new SpaInt(1)),
+                new(
+                    SpaParamBuffers.Size,
+                    SpaChoice.Between(
+                        new SpaInt(Quantum * BytesPerFrame),
+                        new SpaInt(BytesPerFrame),
+                        new SpaInt(int.MaxValue)
+                    )
+                ),
+                new(SpaParamBuffers.Stride, new SpaInt(BytesPerFrame)),
+            ]
         );
-        b.AddInt(SpaParamBuffers.Stride, BytesPerFrame);
-        b.Pop();
-
-        return b.GetPod().Length;
     }
+
+    private static SpaObject ToParameter(
+        SpaParamType parameter,
+        SpaValue sampleFormat,
+        SpaValue rate,
+        SpaValue channels
+    ) =>
+        new(
+            SpaType.ObjectFormat,
+            parameter,
+            [
+                new(SpaFormat.MediaType, new SpaId(SpaMediaType.Audio)),
+                new(SpaFormat.MediaSubtype, new SpaId(SpaMediaSubtype.Raw)),
+                new(SpaFormat.AudioFormat, sampleFormat),
+                new(SpaFormat.AudioRate, rate),
+                new(SpaFormat.AudioChannels, channels),
+            ]
+        );
 }

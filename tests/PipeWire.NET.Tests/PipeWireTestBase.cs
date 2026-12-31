@@ -1,0 +1,143 @@
+#pragma warning disable RS0030 // A test finds its own attributes by reflection.
+using System.Globalization;
+
+namespace PipeWire.NET.Tests;
+
+/// <summary>
+/// Base for tests that touch the library, failing any that make it log an unexpected error.
+/// </summary>
+/// <remarks>
+/// The collection is static rather than per-thread: the library logs from the loop thread, so a
+/// scope tied to the thread running the test would never see the entries that matter. Tests in
+/// this assembly run sequentially, which is what makes one shared collection correct.
+/// </remarks>
+public abstract class PipeWireTestBase
+{
+    /// <summary>
+    /// Where an ordered record of the run goes, when one is asked for.
+    /// </summary>
+    /// <remarks>
+    /// Set PWNET_TEST_TRACE to a path and every test appends its name and outcome as it finishes.
+    /// The runner only names a test in its progress output once the test is slow enough to be worth
+    /// mentioning, so there is otherwise no way to say what ran immediately before a failure - which
+    /// is the whole question when one test leaves the session unfit for the next.
+    /// </remarks>
+    private static readonly string? _tracePath = Environment.GetEnvironmentVariable(
+        "PWNET_TEST_TRACE"
+    );
+
+    private static readonly Lock _traceGate = new();
+
+    private long _startedAt;
+
+    /// <summary>Gets or sets the context of the test being run. Set by MSTest.</summary>
+    // ! Set by MSTest before the test runs.
+    public TestContext TestContext { get; set; } = null!;
+
+    [TestInitialize]
+    public void BeginLibraryErrorWatch()
+    {
+        _startedAt = TimeProvider.System.GetTimestamp();
+        ConsoleTestLoggerFactory.StartCollectingErrors();
+
+        // Written before the test runs, so a test that hangs or takes the host down is still named:
+        // the last START without an outcome after it is the one that was running.
+        Trace("START");
+    }
+
+    [TestCleanup]
+    public void EndLibraryErrorWatch()
+    {
+        IReadOnlyList<string> seen = ConsoleTestLoggerFactory.StopCollectingErrors();
+        Trace(TestContext?.CurrentTestOutcome.ToString() ?? "?");
+        if (seen.Count == 0)
+        {
+            return;
+        }
+
+        string[] allowed = [.. Expected()];
+        List<string> unexpected =
+        [
+            .. seen.Where(line => !allowed.Any(a => line.Contains(a, StringComparison.Ordinal))),
+        ];
+
+        if (unexpected.Count > 0)
+        {
+            throw new AssertFailedException(
+                $"the library logged {unexpected.Count} error(s) this test did not declare. "
+                    + "Add [ExpectsLibraryError(\"...\")] if they are the point of the test:"
+                    + Environment.NewLine
+                    + string.Join(Environment.NewLine, unexpected.Distinct())
+            );
+        }
+    }
+
+    private void Trace(string outcome)
+    {
+        if (_tracePath is null)
+        {
+            return;
+        }
+
+        // Best effort by design: a trace that throws would fail tests that are otherwise fine, and
+        // this exists to explain failures rather than to cause them.
+        try
+        {
+            lock (_traceGate)
+            {
+                File.AppendAllText(
+                    _tracePath,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{TimeProvider.System.GetLocalNow():HH:mm:ss.fff} {TimeProvider.System.GetElapsedTime(_startedAt).TotalMilliseconds, 6:F0}ms "
+                    ) + $"{outcome, -7} {TestContext?.TestName}{Environment.NewLine}"
+                );
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private IEnumerable<string> Expected()
+    {
+        Type type = GetType();
+        foreach (
+            ExpectsLibraryErrorAttribute a in type.GetCustomAttributes(
+                    typeof(ExpectsLibraryErrorAttribute),
+                    inherit: true
+                )
+                .Cast<ExpectsLibraryErrorAttribute>()
+        )
+        {
+            yield return a.Substring;
+        }
+
+        // The name MSTest reports carries the data-row suffix for parameterised tests, so the
+        // method is matched on the part before it.
+        string name = TestContext?.TestName ?? string.Empty;
+        int paren = name.IndexOf('(', StringComparison.Ordinal);
+        if (paren > 0)
+        {
+            name = name[..paren];
+        }
+
+        foreach (System.Reflection.MethodInfo m in type.GetMethods())
+        {
+            if (!string.Equals(m.Name, name, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            foreach (
+                ExpectsLibraryErrorAttribute a in m.GetCustomAttributes(
+                        typeof(ExpectsLibraryErrorAttribute),
+                        inherit: true
+                    )
+                    .Cast<ExpectsLibraryErrorAttribute>()
+            )
+            {
+                yield return a.Substring;
+            }
+        }
+    }
+}

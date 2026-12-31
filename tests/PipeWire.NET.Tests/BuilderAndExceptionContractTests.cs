@@ -1,94 +1,56 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
+using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
 /// <summary>
 /// The builder surfaces, asserted on directly, and the exception contract a caller branches on.
 /// </summary>
-/// <remarks>
-/// <para>
-/// The audit put <c>StreamProperties</c>, <c>PipeWireNodeBuilder</c> and
-/// <c>PipeWireLinkBuilder</c> at or near zero strongly-asserted members. They were not unused -
-/// tests build objects with them constantly - but every assertion was made against the resulting
-/// graph rather than against the builder. A <c>With...</c> that silently dropped its argument would
-/// pass all of them, because the property it failed to set was never the property being checked.
-/// </para>
-/// <para>
-/// Same for the exception types: four of them had a constructor listed in the public surface and no
-/// test touching them. A caller branches on <c>Result</c> and <c>IsPermissionDenied</c> to decide
-/// whether a refusal is fatal, and nothing checked those carried what was passed in.
-/// </para>
-/// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class BuilderAndExceptionContractTests
 {
-    // - StreamProperties -
+    // - Stream properties -
 
-    /// <summary>Each builder call lands under the property key PipeWire actually reads.</summary>
-    /// <remarks>
-    /// Checked against the generated key constants rather than literals, since those are what the
-    /// builder writes; the round trip through the daemon is covered separately.
-    /// </remarks>
+    /// <summary>A stream says what it is, and what the application adds wins over it.</summary>
     [TestMethod]
-    public void EveryStreamPropertyBuilder_SetsTheKeyItNames()
+    public void TheStreamProperties_SayWhatTheStreamIsUnlessTheApplicationDoes()
     {
-        IReadOnlyDictionary<string, string> props = new StreamProperties(
+        Dictionary<string, string> video = StreamProperties.For(
+            SpaDirection.Input,
             StreamMediaType.Video,
-            StreamCategory.Capture
-        )
-            .WithRole("Production")
-            .WithTargetObject("some-node")
-            .WithNodeName("my-name")
-            .WithNodeDescription("my description")
-            .With("custom.key", "custom-value")
-            .Values;
+            "my-name",
+            PipeWireTarget.Any,
+            extra: null
+        );
+        Assert.AreEqual("Video", video[PipeWireKeys.MediaType]);
+        Assert.AreEqual("Capture", video[PipeWireKeys.MediaCategory]);
+        Assert.AreEqual("my-name", video[PipeWireKeys.NodeName]);
+        Assert.AreEqual("my-name", video[PipeWireKeys.NodeDescription]);
+        Assert.IsFalse(video.ContainsKey(PipeWireKeys.TargetObject));
 
-        Assert.AreEqual("Production", props[PipeWireKeys.PW_KEY_MEDIA_ROLE]);
-        Assert.AreEqual("some-node", props[PipeWireKeys.PW_KEY_TARGET_OBJECT]);
-        Assert.AreEqual("my-name", props[PipeWireKeys.PW_KEY_NODE_NAME]);
-        Assert.AreEqual("my description", props[PipeWireKeys.PW_KEY_NODE_DESCRIPTION]);
-        Assert.AreEqual("custom-value", props["custom.key"]);
-
-        // The constructor's own two, which nothing asserted either.
-        Assert.AreEqual("Video", props[PipeWireKeys.PW_KEY_MEDIA_TYPE]);
-        Assert.AreEqual("Capture", props[PipeWireKeys.PW_KEY_MEDIA_CATEGORY]);
-    }
-
-    /// <summary>The media type and category are the two the constructor fixes, in both spellings.</summary>
-    [TestMethod]
-    public void TheMediaTypeAndCategory_ReflectTheConstructorsArguments()
-    {
-        IReadOnlyDictionary<string, string> audio = new StreamProperties(
+        // The byte length is what counts in a C string, and it is not the number of characters.
+        string emoji = string.Concat(Enumerable.Repeat("\U0001F3B5", 200));
+        Dictionary<string, string> audio = StreamProperties.For(
+            SpaDirection.Output,
             StreamMediaType.Audio,
-            StreamCategory.Playback
-        ).Values;
-
-        Assert.AreEqual("Audio", audio[PipeWireKeys.PW_KEY_MEDIA_TYPE]);
-        Assert.AreEqual("Playback", audio[PipeWireKeys.PW_KEY_MEDIA_CATEGORY]);
-    }
-
-    /// <summary>A later call replaces an earlier one rather than accumulating duplicates.</summary>
-    /// <remarks>
-    /// A dictionary cannot hold a duplicate key, so the failure this guards against is the opposite:
-    /// a builder that threw on the second call, which would make a caller reusing one instance
-    /// crash rather than override.
-    /// </remarks>
-    [TestMethod]
-    public void SettingAPropertyTwice_KeepsTheLastValue()
-    {
-        IReadOnlyDictionary<string, string> props = new StreamProperties(
-            StreamMediaType.Audio,
-            StreamCategory.Capture
-        )
-            .WithNodeName("first")
-            .WithNodeName("second")
-            .Values;
-
-        Assert.AreEqual("second", props[PipeWireKeys.PW_KEY_NODE_NAME]);
+            "my-name",
+            PipeWireTarget.Any,
+            new Dictionary<string, string>
+            {
+                [PipeWireKeys.MediaRole] = "Production",
+                [PipeWireKeys.NodeDescription] = emoji,
+                ["custom.key"] = "custom value",
+            }
+        );
+        Assert.AreEqual("Audio", audio[PipeWireKeys.MediaType]);
+        Assert.AreEqual("Playback", audio[PipeWireKeys.MediaCategory]);
+        Assert.AreEqual("Production", audio[PipeWireKeys.MediaRole]);
+        Assert.AreEqual(emoji, audio[PipeWireKeys.NodeDescription]);
+        Assert.AreEqual("custom value", audio["custom.key"]);
     }
 
     // - Exceptions -
@@ -104,23 +66,23 @@ public sealed class BuilderAndExceptionContractTests
     [TestMethod]
     public void EveryPipeWireException_CarriesItsResultObjectAndOperation()
     {
-        const int eacces = -13;
-        const uint objectId = 42;
+        const int Eacces = -13;
+        const uint ExpectedId = 42;
 
         foreach (
             PipeWireException ex in new PipeWireException[]
             {
-                new PipeWireConnectFailedException("connect", eacces, objectId, "denied"),
-                new PipeWireConnectionClosedException("closed", eacces, objectId, "denied"),
-                new PipeWireInteropException("interop", eacces, objectId, "denied"),
-                new PipeWireRequestRefusedException("refused", eacces, objectId, "denied"),
+                new PipeWireConnectFailedException("connect", Eacces, ExpectedId, "denied"),
+                new PipeWireConnectionClosedException("closed", Eacces, ExpectedId, "denied"),
+                new PipeWireInteropException("interop", Eacces, ExpectedId, "denied"),
+                new PipeWireRequestRefusedException("refused", Eacces, ExpectedId, "denied"),
             }
         )
         {
             string which = ex.GetType().Name;
 
-            Assert.AreEqual(eacces, ex.Result, $"{which} dropped its result");
-            Assert.AreEqual(objectId, ex.ObjectId, $"{which} dropped its object id");
+            Assert.AreEqual(Eacces, ex.Result, $"{which} dropped its result");
+            Assert.AreEqual(ExpectedId, ex.ObjectId, $"{which} dropped its object id");
             Assert.AreEqual("denied", ex.DaemonMessage, $"{which} dropped the daemon's message");
             Assert.IsTrue(ex.IsPermissionDenied, $"{which} did not classify EACCES as a refusal");
             Assert.IsFalse(ex.IsDisconnected, $"{which} classified EACCES as a disconnection");
@@ -135,20 +97,35 @@ public sealed class BuilderAndExceptionContractTests
     [TestMethod]
     public void TheErrnoClassifiers_SeparateTheCasesACallerActsOnDifferently()
     {
-        const int eacces = -13; // permission denied
-        const int enoent = -2; // no such object
-        const int epipe = -32; // the connection went away
+        const int Eacces = -13; // permission denied
+        const int Enoent = -2; // no such object
+        const int Epipe = -32; // the connection went away
 
-        var refused = new PipeWireRequestRefusedException("op", eacces, null, null);
+        var refused = new PipeWireRequestRefusedException(
+            "op",
+            Eacces,
+            objectId: null,
+            daemonMessage: null
+        );
         Assert.IsTrue(refused.IsPermissionDenied);
         Assert.IsFalse(refused.IsObjectGone);
         Assert.IsFalse(refused.IsDisconnected);
 
-        var gone = new PipeWireRequestRefusedException("op", enoent, null, null);
+        var gone = new PipeWireRequestRefusedException(
+            "op",
+            Enoent,
+            objectId: null,
+            daemonMessage: null
+        );
         Assert.IsTrue(gone.IsObjectGone);
         Assert.IsFalse(gone.IsPermissionDenied);
 
-        var closed = new PipeWireConnectionClosedException("op", epipe, null, null);
+        var closed = new PipeWireConnectionClosedException(
+            "op",
+            Epipe,
+            objectId: null,
+            daemonMessage: null
+        );
         Assert.IsTrue(closed.IsDisconnected);
         Assert.IsFalse(closed.IsPermissionDenied);
     }

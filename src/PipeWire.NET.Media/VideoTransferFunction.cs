@@ -16,6 +16,11 @@ public enum VideoTransferFunction
     Srgb = 3,
 
     /// <summary>BT.2020 12-bit.</summary>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Naming",
+        "CA1707",
+        Justification = "Without it the two numbers would read as one."
+    )]
     Bt2020_12 = 4,
 
     /// <summary>ITU-R BT.601.</summary>

@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -17,12 +17,12 @@ public sealed class HostMemoryFallbackTests : PipeWireTestBase
 {
     private const int Width = 64;
     private const int Height = 32;
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(30);
 
     [TestMethod]
     public async Task ADmaBufOutput_ServesAMemoryConsumerThroughItsFallback()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-fallback",
             ConsoleTestLoggerFactory.Instance
@@ -32,7 +32,10 @@ public sealed class HostMemoryFallbackTests : PipeWireTestBase
         int shared = 0;
         await using var output = new PipeWireVideoOutput(
             ctx,
-            $"pwnet-fallback-src-{Environment.ProcessId}",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-fallback-src-{Environment.ProcessId}"
+            ),
             Width,
             Height,
             [PixelFormat.Bgra]
@@ -40,18 +43,27 @@ public sealed class HostMemoryFallbackTests : PipeWireTestBase
         {
             HostMemoryFallback = true,
         };
-        output.AllocateDmaBuf += (_, _, _, _, _, _, _) =>
+        var outputMemory = new TestAllocator(request =>
         {
             Interlocked.Increment(ref shared);
-            return 0;
-        };
-        output.FillFrame += (_, pixels, stride, w, h, _) =>
+            return null;
+        });
+        output.FillFrame = buffer =>
         {
-            for (int y = 0; y < h; y++)
-                pixels.Slice(y * stride, w * 4).Fill((byte)(0x20 + (y % 7)));
+            for (int y = 0; y < buffer.Height; y++)
+            {
+                buffer
+                    .Pixels.Slice(y * buffer.Stride, buffer.Width * 4)
+                    .Fill((byte)(0x20 + (y % 7)));
+            }
+
             return true;
         };
-        output.ConnectDmaBufWithoutDevice([(long)DrmFormatModifier.Linear]);
+        output.ConnectDmaBufWithoutDevice(
+            outputMemory,
+            [DrmFormatModifier.Linear],
+            cancellationToken: TestContext.CancellationToken
+        );
         uint node = await output.WaitForNodeIdAsync(cts.Token);
 
         TaskCompletionSource<(byte First, byte Last, PipeWireBufferType Type)> seen = new(
@@ -59,14 +71,19 @@ public sealed class HostMemoryFallbackTests : PipeWireTestBase
         );
         await using var capture = new PipeWireVideoCapture(
             ctx,
-            $"pwnet-fallback-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-fallback-sink-{Environment.ProcessId}"
+            )
         );
         capture.FrameReady += (_, frame) =>
         {
             if (frame.Pixels.Length >= frame.Stride * Height)
+            {
                 seen.TrySetResult(
                     (frame.Pixels[0], frame.Pixels[(Height - 1) * frame.Stride], frame.BufferType)
                 );
+            }
         };
         capture.Connect(
             PipeWireTarget.Id(node),
@@ -75,7 +92,8 @@ public sealed class HostMemoryFallbackTests : PipeWireTestBase
                 PreferredFormats = [PixelFormat.Bgra],
                 PreferredWidth = Width,
                 PreferredHeight = Height,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         (byte first, byte last, PipeWireBufferType type) = await seen.Task.WaitAsync(cts.Token);

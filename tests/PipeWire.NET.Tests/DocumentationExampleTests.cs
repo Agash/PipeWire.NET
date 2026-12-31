@@ -1,7 +1,10 @@
+#pragma warning disable MA0045 // Reading a few local files.
+#pragma warning disable CA1308 // The names compared are lower case.
+#pragma warning disable MA0009 // The texts are our own files and the output of tools the test starts.
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace PipeWire.NET.Tests;
 
@@ -39,20 +42,6 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
     /// <summary>What every generated file opens with, before the examples' own usings.</summary>
     private const string Preamble = "#pragma warning disable CS0649, CS8618, IDE0059, CS0219";
 
-    /// <summary>
-    /// The usings an example may rely on without writing them: this library's namespaces, and the
-    /// one System namespace `dotnet new console` does not bring in implicitly.
-    /// </summary>
-    private static readonly string[] Usings =
-    [
-        "System.Runtime.InteropServices",
-        "PipeWire.NET",
-        "PipeWire.NET.Graph",
-        "PipeWire.NET.Media",
-        "PipeWire.NET.Portal",
-        "PipeWire.NET.Spa",
-    ];
-
     /// <summary>Declarations the examples use without introducing them.</summary>
     private const string Harness = """
         internal static class DocExamples
@@ -63,11 +52,11 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             private static CancellationToken cancellationToken;
             private static SafeHandle fd;
             private static int rawFd;
-            private static uint nodeId;
-            private static uint deviceId;
-            private static uint clientId;
-            private static uint outputPortId;
-            private static uint inputPortId;
+            private static PipeWireNode speaker = null!;
+            private static PipeWireDevice card = null!;
+            private static PipeWireClient sandboxed = null!;
+            private static PipeWirePort output = null!;
+            private static PipeWirePort input = null!;
 
             // The application's own code, which an example calls but does not show. Written the
             // shape a reader would write it, not the shape that makes examples compile: Render
@@ -77,42 +66,19 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             private static void Render(Span<byte> pixels, int stride, int width, int height) { }
         """;
 
-    private sealed record Example(string File, int Line, string Code);
-
-    private static List<Example> Collect()
-    {
-        string root = PublicSurfaceTests.RepoRoot();
-        var found = new List<Example>();
-
-        var files = new List<string> { Path.Combine(root, "README.md") };
-        files.AddRange(
-            Directory
-                .EnumerateFiles(Path.Combine(root, "docs"), "*.md")
-                .Order(StringComparer.Ordinal)
-        );
-
-        foreach (string path in files)
-        {
-            string text = File.ReadAllText(path).ReplaceLineEndings("\n");
-
-            foreach (
-                Match m in Regex.Matches(
-                    text,
-                    @"(?<opt><!--\s*no-compile:[^>]*-->\s*\n)?```csharp\n(?<code>.*?)```",
-                    RegexOptions.Singleline
-                )
-            )
-            {
-                if (m.Groups["opt"].Success)
-                    continue;
-
-                int line = text[..m.Index].Count(c => c == '\n') + 1;
-                found.Add(new Example(Path.GetFileName(path), line, m.Groups["code"].Value));
-            }
-        }
-
-        return found;
-    }
+    /// <summary>
+    /// The usings an example may rely on without writing them: this library's namespaces, and the
+    /// one System namespace `dotnet new console` does not bring in implicitly.
+    /// </summary>
+    private static readonly string[] _usings =
+    [
+        "System.Runtime.InteropServices",
+        "PipeWire.NET",
+        "PipeWire.NET.Graph",
+        "PipeWire.NET.Media",
+        "PipeWire.NET.Portal",
+        "PipeWire.NET.Spa",
+    ];
 
     /// <summary>Every link between the README and the guides points at something that exists.</summary>
     /// <remarks>
@@ -133,12 +99,13 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
         {
             string text = File.ReadAllText(path);
             string name = Path.GetFileName(path);
+            // ! A source file lies in a directory.
             string dir = Path.GetDirectoryName(path)!;
 
             HashSet<string> anchors =
             [
                 .. text.Split('\n')
-                    .Where(line => line.StartsWith('#'))
+                    .Where(line => line is ['#', ..])
                     .Select(line => Slug(line.TrimStart('#'))),
             ];
 
@@ -147,46 +114,41 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
                 string target = m.Groups["target"].Value;
 
                 if (target.StartsWith("http", StringComparison.Ordinal))
+                {
                     continue;
+                }
 
-                if (target.StartsWith('#'))
+                if (target is ['#', ..])
                 {
                     if (!anchors.Contains(target[1..]))
+                    {
                         broken.Add($"{name}: {target}");
+                    }
+
                     continue;
                 }
 
                 if (!File.Exists(Path.Combine(dir, target.Split('#')[0])))
+                {
                     broken.Add($"{name}: {target}");
+                }
             }
         }
 
-        Assert.IsTrue(
-            broken.Count == 0,
+        Assert.IsEmpty(
+            broken,
             $"the documentation links to things that do not exist: {string.Join(", ", broken)}"
         );
     }
-
-    /// <summary>A heading as the anchor a link to it has to use.</summary>
-    /// <remarks>Lowercased, punctuation dropped, spaces to hyphens, which is what GitHub does.</remarks>
-    private static string Slug(string heading) =>
-        string.Join(
-            '-',
-            new string([
-                .. heading
-                    .Trim()
-                    .ToLowerInvariant()
-                    .Where(c => char.IsLetterOrDigit(c) || c is ' ' or '-'),
-            ]).Split(' ', StringSplitOptions.RemoveEmptyEntries)
-        );
 
     [TestMethod]
     public void EveryExampleInTheDocumentation_Compiles()
     {
         List<Example> examples = Collect();
 
-        Assert.IsTrue(
-            examples.Count > 5,
+        Assert.IsGreaterThan(
+            5,
+            examples.Count,
             $"only {examples.Count} examples were found, so the fences or the paths moved and this "
                 + "test is checking nothing"
         );
@@ -205,7 +167,7 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
         // An example that opens with its own usings is a complete program as a reader would write
         // it, which is what a quick-start example should look like. They are hoisted rather than
         // rejected: a using is not legal inside the method body each example becomes.
-        var usings = new SortedSet<string>(Usings, StringComparer.Ordinal);
+        var usings = new SortedSet<string>(_usings, StringComparer.Ordinal);
         var bodies = new List<string[]>();
 
         foreach (Example example in examples)
@@ -215,9 +177,13 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             {
                 Match u = Regex.Match(line, @"^\s*using ([\w.]+);\s*$");
                 if (u.Success)
+                {
                     usings.Add(u.Groups[1].Value);
+                }
                 else
+                {
                     lines.Add(line);
+                }
             }
 
             bodies.Add([.. lines]);
@@ -226,19 +192,27 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
         var code = new StringBuilder(Preamble);
         code.AppendLine();
         foreach (string ns in usings)
-            code.AppendLine($"using {ns};");
+        {
+            code.AppendLine(CultureInfo.InvariantCulture, $"using {ns};");
+        }
+
         code.AppendLine();
         code.Append(Harness);
 
-        for (var i = 0; i < examples.Count; i++)
+        for (int i = 0; i < examples.Count; i++)
         {
             Example example = examples[i];
             code.AppendLine();
-            code.AppendLine($"    // {example.File}:{example.Line}");
-            code.AppendLine($"    private static async Task Example{i}()");
+            code.AppendLine(CultureInfo.InvariantCulture, $"    // {example.File}:{example.Line}");
+            code.AppendLine(
+                CultureInfo.InvariantCulture,
+                $"    private static async Task Example{i}()"
+            );
             code.AppendLine("    {");
             foreach (string line in bodies[i])
+            {
                 code.AppendLine(line.Length == 0 ? string.Empty : "        " + line);
+            }
 
             // Every example is awaited into, and some have nothing to await; saying so here keeps
             // the examples themselves free of scaffolding.
@@ -251,7 +225,7 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
         File.WriteAllText(
             Path.Combine(dir, "Examples.cs"),
             code.ToString(),
-            new UTF8Encoding(false)
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)
         );
 
         var paths = new List<string>();
@@ -281,7 +255,9 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             "Microsoft.Extensions.Logging.Abstractions.dll"
         );
         if (File.Exists(logging))
+        {
             paths.Add(logging);
+        }
 
         string references = string.Join(
             '\n',
@@ -313,7 +289,7 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
               </ItemGroup>
             </Project>
             """,
-            new UTF8Encoding(false)
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)
         );
 
         var psi = new ProcessStartInfo("dotnet")
@@ -321,21 +297,26 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             WorkingDirectory = dir,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            UseShellExecute = false,
         };
         foreach (string arg in new[] { "build", "doc-examples.csproj", "--nologo", "-v", "q" })
+        {
             psi.ArgumentList.Add(arg);
+        }
 
-        using Process? build = Process.Start(psi);
+        using var build = Process.Start(psi);
         Assert.IsNotNull(build, "could not start dotnet to compile the examples");
 
-        string output = build!.StandardOutput.ReadToEnd() + build.StandardError.ReadToEnd();
+        string output = build.StandardOutput.ReadToEnd() + build.StandardError.ReadToEnd();
         Assert.IsTrue(
             build.WaitForExit(milliseconds: 300_000),
             "compiling the examples did not finish"
         );
 
         if (build.ExitCode == 0)
+        {
             return;
+        }
 
         // Point at the markdown, not at the generated file nobody will open: each example carries a
         // comment naming its file and line, and the compiler's line numbers are into the generated
@@ -347,7 +328,7 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             Match m in Regex.Matches(output, @"Examples\.cs\((?<line>\d+),\d+\): (?<rest>error .*)")
         )
         {
-            var line = int.Parse(
+            int line = int.Parse(
                 m.Groups["line"].Value,
                 System.Globalization.CultureInfo.InvariantCulture
             );
@@ -355,7 +336,10 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
             for (int i = Math.Min(line, generated.Length) - 1; i >= 0; i--)
             {
                 if (!generated[i].TrimStart().StartsWith("// ", StringComparison.Ordinal))
+                {
                     continue;
+                }
+
                 origin = generated[i].Trim(' ', '/');
                 break;
             }
@@ -368,4 +352,56 @@ public sealed class DocumentationExampleTests : PipeWireTestBase
                 + (reported.Count > 0 ? string.Join('\n', reported.Distinct()) : output)
         );
     }
+
+    private static List<Example> Collect()
+    {
+        string root = PublicSurfaceTests.RepoRoot();
+        var found = new List<Example>();
+
+        var files = new List<string> { Path.Combine(root, "README.md") };
+        files.AddRange(
+            Directory
+                .EnumerateFiles(Path.Combine(root, "docs"), "*.md")
+                .Order(StringComparer.Ordinal)
+        );
+
+        foreach (string path in files)
+        {
+            string text = File.ReadAllText(path).ReplaceLineEndings("\n");
+
+            foreach (
+                Match m in Regex.Matches(
+                    text,
+                    @"(?<opt><!--\s*no-compile:[^>]*-->\s*\n)?```csharp\n(?<code>.*?)```",
+                    RegexOptions.Singleline
+                )
+            )
+            {
+                if (m.Groups["opt"].Success)
+                {
+                    continue;
+                }
+
+                int line = text[..m.Index].Count(c => c == '\n') + 1;
+                found.Add(new Example(Path.GetFileName(path), line, m.Groups["code"].Value));
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>A heading as the anchor a link to it has to use.</summary>
+    /// <remarks>Lowercased, punctuation dropped, spaces to hyphens, which is what GitHub does.</remarks>
+    private static string Slug(string heading) =>
+        string.Join(
+            '-',
+            new string([
+                .. heading
+                    .Trim()
+                    .ToLowerInvariant()
+                    .Where(c => char.IsLetterOrDigit(c) || c is ' ' or '-'),
+            ]).Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        );
+
+    private sealed record Example(string File, int Line, string Code);
 }

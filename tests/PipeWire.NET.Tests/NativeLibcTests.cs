@@ -1,9 +1,9 @@
+#pragma warning disable MA0009 // The texts are our own files and the output of tools the test starts.
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Microsoft.Win32.SafeHandles;
 using PipeWire.NET.Interop;
 using PipeWire.NET.Media;
@@ -41,7 +41,7 @@ public sealed class NativeLibcTests
     public void AnEventfdTimeline_SignalsAndIsTaken()
     {
         int fd = Descriptors.CreateEventfd();
-        Assert.IsTrue(fd >= 0, "eventfd returned no descriptor");
+        Assert.IsGreaterThanOrEqualTo(0, fd, "eventfd returned no descriptor");
 
         try
         {
@@ -82,7 +82,7 @@ public sealed class NativeLibcTests
     /// and this would read 0 instead.
     /// </remarks>
     [TestMethod]
-    public unsafe void AFailedLibcCall_ReportsItsErrno()
+    public void AFailedLibcCall_ReportsItsErrno()
     {
         const int EBADF = 9;
 
@@ -90,9 +90,13 @@ public sealed class NativeLibcTests
         Descriptors.CloseDescriptor(fd);
 
         ulong scratch;
-        nint result = NativeLibc.read(fd, &scratch, 8);
+        unsafe
+        {
+            nint result = NativeLibc.read(fd, &scratch, 8);
 
-        Assert.IsTrue(result < 0, "reading a closed descriptor unexpectedly succeeded");
+            Assert.IsLessThan(0, result, "reading a closed descriptor unexpectedly succeeded");
+        }
+
         Assert.AreEqual(
             EBADF,
             Marshal.GetLastPInvokeError(),
@@ -118,20 +122,24 @@ public sealed class NativeLibcTests
 
         string? header = candidates.FirstOrDefault(File.Exists);
         if (header is null)
+        {
             Assert.Inconclusive("no errno header installed to check against.");
+        }
 
         Match match = Regex.Match(
-            File.ReadAllText(header!),
-            @"^#define\s+EINTR\s+(\d+)",
+            File.ReadAllText(header),
+            @"^#define\s+EINTR\s+(?<value>\d+)",
             RegexOptions.Multiline
         );
 
         if (!match.Success)
+        {
             Assert.Inconclusive($"EINTR is not defined directly in {header}.");
+        }
 
         Assert.AreEqual(
             NativeLibc.EINTR,
-            int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture),
+            int.Parse(match.Groups["value"].Value, CultureInfo.InvariantCulture),
             $"{header} defines a different EINTR than the retry loops compare against"
         );
     }
@@ -155,15 +163,18 @@ public sealed class NativeLibcTests
 
             int copy = (int)duplicate.DangerousGetHandle();
             Assert.AreNotEqual(original, copy, "the duplicate reused the original's number");
-            Assert.IsTrue(copy >= 3, "the duplicate landed on a stdio descriptor");
+            Assert.IsGreaterThanOrEqualTo(3, copy, "the duplicate landed on a stdio descriptor");
 
-            int flags = NativeLibc.fcntl(copy, FGetfd, 0);
-            Assert.IsTrue(flags >= 0, "F_GETFD failed on the duplicate");
-            Assert.AreEqual(
-                FdCloexec,
-                flags & FdCloexec,
-                "the duplicate does not carry close-on-exec, so it leaks into child processes"
-            );
+            unsafe
+            {
+                int flags = NativeLibc.fcntl(copy, FGetfd, 0);
+                Assert.IsGreaterThanOrEqualTo(0, flags, "F_GETFD failed on the duplicate");
+                Assert.AreEqual(
+                    FdCloexec,
+                    flags & FdCloexec,
+                    "the duplicate does not carry close-on-exec, so it leaks into child processes"
+                );
+            }
 
             // Both still name the same object: signalling one is taken through the other.
             Assert.AreEqual(0, Descriptors.SignalEventfd(original));
@@ -210,7 +221,7 @@ public sealed class NativeLibcTests
     public void TheGeneratedTimespec_IsTwoPointerWidthFields()
     {
         Assert.AreEqual(
-            2 * IntPtr.Size,
+            2 * nint.Size,
             Unsafe.SizeOf<PosixTimespec>(),
             "timespec is not two pointer-width fields, so every time conversion is misreading it"
         );
@@ -231,15 +242,19 @@ public sealed class NativeLibcTests
         int fd = Descriptors.CreateEventfd();
         try
         {
-            long start = Environment.TickCount64;
+            long start = TimeProvider.System.GetTimestamp();
             SyncWait wait = Descriptors.WaitEventfd(fd, TimeSpan.FromMilliseconds(200));
-            long elapsed = Environment.TickCount64 - start;
+            TimeSpan elapsed = TimeProvider.System.GetElapsedTime(start);
 
             Assert.AreEqual(SyncWaitOutcome.TimedOut, wait.Outcome);
             Assert.AreEqual(NativeLibc.ETIME, wait.Errno);
-            Assert.IsTrue(
-                elapsed >= 150,
-                $"the wait returned after {elapsed}ms, before its 200ms deadline"
+            Assert.IsGreaterThanOrEqualTo(
+                TimeSpan.FromMilliseconds(150),
+                elapsed,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the wait returned after {elapsed.TotalMilliseconds:F0}ms, before its 200ms deadline"
+                )
             );
         }
         finally

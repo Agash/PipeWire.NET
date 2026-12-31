@@ -50,7 +50,7 @@ public sealed record SpaBool(bool Value) : SpaValue
 
 /// <summary>An enumeration value: a pixel format, a property key, an audio channel.</summary>
 /// <param name="Value">The id. What it means depends on the property carrying it.</param>
-public sealed record SpaId(uint Value) : SpaValue
+public sealed record SpaId(SpaIdValue Value) : SpaValue
 {
     /// <inheritdoc/>
     public override SpaType Type => SpaType.Id;
@@ -264,7 +264,14 @@ public sealed record SpaStruct(ImmutableArray<SpaValue> Fields) : SpaValue
 /// </param>
 /// <param name="Flags">Property flags, such as <see cref="SpaPodPropFlags.DontFixate"/>.</param>
 /// <param name="Value">The property's value.</param>
-public sealed record SpaPodProperty(SpaKey Key, SpaPodPropFlags Flags, SpaValue Value);
+public sealed record SpaPodProperty(SpaKey Key, SpaPodPropFlags Flags, SpaValue Value)
+{
+    /// <summary>A property without flags.</summary>
+    /// <param name="key">The property key.</param>
+    /// <param name="value">The property's value.</param>
+    public SpaPodProperty(SpaKey key, SpaValue value)
+        : this(key, SpaPodPropFlags.None, value) { }
+}
 
 /// <summary>A keyed property bag. Every parameter is one of these.</summary>
 /// <param name="ObjectType">What the object describes, such as <see cref="SpaType.ObjectProps"/>.</param>
@@ -330,6 +337,36 @@ public sealed record SpaChoice(
     public ImmutableArray<SpaValue> Alternatives { get; init; } =
         Arity(Kind, SpaArray.Coherent(ChildType, Alternatives, nameof(Alternatives)));
 
+    /// <summary>A choice of one of several values.</summary>
+    /// <param name="values">The values, most preferred first.</param>
+    /// <returns>The choice. Its default is the first value, which is also the first of the values to choose from.</returns>
+    /// <exception cref="ArgumentException">There is no value, or they are of different types.</exception>
+    public static SpaChoice OneOf(params ReadOnlySpan<SpaValue> values)
+    {
+        if (values.IsEmpty)
+            throw new ArgumentException("There has to be a value to choose.", nameof(values));
+
+        // The default comes before the values and is not one of them (video-src-fixate.c writes its first modifier twice).
+        return new SpaChoice(SpaChoiceType.Enum, values[0].Type, [values[0], .. values]);
+    }
+
+    /// <summary>A choice of any value between two.</summary>
+    /// <param name="preferred">The preferred value.</param>
+    /// <param name="minimum">The lowest one.</param>
+    /// <param name="maximum">The highest one.</param>
+    /// <returns>The choice.</returns>
+    /// <exception cref="ArgumentException">The values are of different types.</exception>
+    public static SpaChoice Between(SpaValue preferred, SpaValue minimum, SpaValue maximum)
+    {
+        ArgumentNullException.ThrowIfNull(preferred);
+        return new SpaChoice(SpaChoiceType.Range, preferred.Type, [preferred, minimum, maximum]);
+    }
+
+    /// <summary>A choice of any of the bits in a mask.</summary>
+    /// <param name="mask">The bits.</param>
+    /// <returns>The choice.</returns>
+    public static SpaChoice AnyOf(SpaInt mask) => new(SpaChoiceType.Flags, SpaType.Int, [mask]);
+
     /// <summary>How many values the kind means, or 0 for the kinds that are lists.</summary>
     internal static int RequiredCount(SpaChoiceType kind) =>
         kind switch
@@ -392,7 +429,7 @@ public sealed record SpaChoice(
 /// <param name="Offset">When it applies, in the sequence's unit.</param>
 /// <param name="Type">What kind of control it is.</param>
 /// <param name="Value">The value to apply.</param>
-public sealed record SpaControl(uint Offset, uint Type, SpaValue Value);
+public sealed record SpaControl(uint Offset, SpaControlType Type, SpaValue Value);
 
 /// <summary>A timed sequence of control values.</summary>
 /// <param name="Unit">The unit offsets are expressed in.</param>

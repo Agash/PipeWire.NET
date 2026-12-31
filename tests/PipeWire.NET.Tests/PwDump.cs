@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text.Json;
 
@@ -14,13 +15,27 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 internal sealed record PwDump(IReadOnlyList<PwDump.Entry> Entries)
 {
-    /// <summary>One global, reduced to what a test compares on.</summary>
-    internal sealed record Entry(uint Id, string Type, IReadOnlyDictionary<string, string> Props)
+    /// <summary>Runs pw-dump and parses it.</summary>
+    public static async Task<PwDump> CaptureAsync(
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null
+    )
     {
-        /// <summary>The interface's short name, such as <c>Node</c> or <c>Link</c>.</summary>
-        public string Kind => Type.Split(':').LastOrDefault() ?? Type;
+        var tool = CliTool.Require("pw-dump");
+        (int exit, string stdout, string stderr) = await tool.RunAsync(
+            [],
+            cancellationToken,
+            timeout ?? TimeSpan.FromSeconds(5)
+        );
 
-        public string? Prop(string key) => Props.GetValueOrDefault(key);
+        if (exit != 0)
+        {
+            throw new InvalidOperationException(
+                string.Create(CultureInfo.InvariantCulture, $"pw-dump exited {exit}: {stderr}")
+            );
+        }
+
+        return Parse(stdout);
     }
 
     public IEnumerable<Entry> OfKind(string kind) =>
@@ -30,36 +45,22 @@ internal sealed record PwDump(IReadOnlyList<PwDump.Entry> Entries)
 
     public Entry? ById(uint id) => Entries.FirstOrDefault(e => e.Id == id);
 
-    /// <summary>Runs pw-dump and parses it.</summary>
-    public static async Task<PwDump> CaptureAsync(
-        CancellationToken cancellationToken,
-        TimeSpan? timeout = null
-    )
-    {
-        CliTool tool = CliTool.Require("pw-dump");
-        (int exit, string stdout, string stderr) = await tool.RunAsync(
-            [],
-            cancellationToken,
-            timeout ?? TimeSpan.FromSeconds(5)
-        );
-
-        if (exit != 0)
-            throw new InvalidOperationException($"pw-dump exited {exit}: {stderr}");
-
-        return Parse(stdout);
-    }
-
     internal static PwDump Parse(string json)
     {
         var entries = new List<Entry>();
 
-        using JsonDocument doc = JsonDocument.Parse(json);
+        using var doc = JsonDocument.Parse(json);
         foreach (JsonElement element in doc.RootElement.EnumerateArray())
         {
             if (!element.TryGetProperty("id", out JsonElement idElement))
+            {
                 continue;
+            }
+
             if (!element.TryGetProperty("type", out JsonElement typeElement))
+            {
                 continue;
+            }
 
             var props = new Dictionary<string, string>(StringComparer.Ordinal);
             if (
@@ -83,5 +84,14 @@ internal sealed record PwDump(IReadOnlyList<PwDump.Entry> Entries)
         }
 
         return new PwDump(entries);
+    }
+
+    /// <summary>One global, reduced to what a test compares on.</summary>
+    internal sealed record Entry(uint Id, string Type, IReadOnlyDictionary<string, string> Props)
+    {
+        /// <summary>Gets the interface's short name, such as <c>Node</c> or <c>Link</c>.</summary>
+        public string Kind => Type.Split(':').LastOrDefault() ?? Type;
+
+        public string? Prop(string key) => Props.GetValueOrDefault(key);
     }
 }

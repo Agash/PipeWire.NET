@@ -1,7 +1,7 @@
+using System.Globalization;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Microsoft.Win32.SafeHandles;
 using PipeWire.NET.Graph;
 
@@ -42,8 +42,8 @@ namespace PipeWire.NET.Tests;
 // costs every already-connected test its socket, so this runs in its own leg against its own
 // daemon rather than invalidating the run. The cause is the walks in pw_impl_client_update_permissions
 // and pw_global_update_permissions continuing past a destroy that took other resources, or the
-// object itself, with it; the verify script's KillsTheDaemon leg loads
-// repro/libpipewire-permissions.patch, which fixes it.
+// object itself, with it; the KillsTheDaemon leg of eng/Verify.cs loads
+// eng/patches/libpipewire-permissions.patch, which fixes it.
 [TestCategory("KillsTheDaemon")]
 [DoNotParallelize]
 [TestClass]
@@ -53,16 +53,7 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class PermissionRefusalTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
-
-    private static string Unique(string p) =>
-        $"{p}_{Environment.ProcessId}_{Random.Shared.Next():x}";
-
-    /// <summary>Finds this connection's own client object, by the name it connected under.</summary>
-    private static PipeWireClient? OurClient(PipeWireRegistry registry, string applicationName) =>
-        registry.Current.Clients.FirstOrDefault(c =>
-            string.Equals(c.ApplicationName, applicationName, StringComparison.Ordinal)
-        );
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(60);
 
     [TestMethod]
     public async Task AClientThatLosesWriteAccess_IsRefusedAndRollsBack()
@@ -70,38 +61,40 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
         // A real refusal, and what the store does with one: the write was applied optimistically,
         // the daemon said no, and no echo is coming to correct it, so the key must read back as
         // never written rather than as the refused value.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = Unique("pwnet-selfrestrict");
+        string name = GraphSession.UniqueName("pwnet-selfrestrict");
 
-        await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(name, cts.Token);
+        PipeWireRegistry registry = ctxSession.Registry;
 
         // Found by the name the connection advertises.
         PipeWireClient? self = OurClient(registry, name);
         Assert.IsNotNull(self, "this connection's own client is not visible in the graph.");
 
-        PipeWireMetadataProxy? store = registry.BindMetadata("default");
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cts.Token);
         if (store is null)
+        {
             Assert.Inconclusive("no session manager, so no default store.");
+        }
 
         await using (store)
         {
-            await store!.ReadyAsync(cts.Token);
-            string key = $"pwnet.refused.{Environment.ProcessId}";
+            string key = string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet.refused.{Environment.ProcessId}"
+            );
 
             // A value already there, so the refusal below restores rather than removes: both
             // halves of the rollback are exercised, not just the easy one.
             await store.SetAsync(key, "v1", cancellationToken: cts.Token);
 
-            await using (PipeWireClientProxy control = registry.BindClient(self!.Id))
+            await using (PipeWireClientProxy control = await registry.BindAsync(self, cts.Token))
             {
                 // Writes to this store only. Everything else keeps its permissions, so the
                 // connection stays alive to hear the refusal.
                 await control.UpdatePermissionsAsync(
-                    new[] { new PipeWireObjectPermission(store.Id, PipeWirePermissions.None) },
+                    [new PipeWireObjectPermission(store.Id, PipeWirePermissions.None)],
                     cts.Token
                 );
             }
@@ -111,8 +104,8 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
                     store.SetAsync(key, "v2", cancellationToken: cts.Token)
                 );
 
-            Assert.IsTrue(refused.Result < 0, "a refusal must carry the daemon's code");
-            Console.Error.WriteLine($"after losing write access: {refused.Message}");
+            Assert.IsLessThan(0, refused.Result, "a refusal must carry the daemon's code");
+            TestContext.WriteLine($"after losing write access: {refused.Message}");
 
             // Which errno the daemon picks is its business, and asserting a specific one would be
             // asserting the daemon's implementation. What is ours is the mapping:
@@ -137,38 +130,35 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
     [TestMethod]
     public async Task ClientControlGuards_RefuseBadInputBeforeTheDaemon()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = Unique("pwnet-clientguards");
+        string name = GraphSession.UniqueName("pwnet-clientguards");
 
-        await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await using GraphSession session = await GraphSession.ConnectAsync(name, cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
         PipeWireClient? self = OurClient(registry, name);
         Assert.IsNotNull(self, "this connection's own client is not visible in the graph.");
 
-        // Synchronous disposal: tearing a binding down does no I/O.
-        using (PipeWireClientProxy control = registry.BindClient(self!.Id))
-        {
-            // A default is the method's own to write, so one in the grants contradicts the
-            // confining it exists to do.
-            await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-                await control.ConfineToAsync(
-                    [
-                        new PipeWireObjectPermission(
-                            PipeWireClientProxy.AnyObject,
-                            PipeWirePermissions.Read
-                        ),
-                    ],
-                    cts.Token
-                )
-            );
-            await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
-                await control.UpdatePropertiesAsync(null!, cts.Token)
-            );
-        }
+        await using PipeWireClientProxy control = await registry.BindAsync(self, cts.Token);
+
+        // A default is the method's own to write, so one in the grants contradicts the
+        // confining it exists to do.
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+            await control.ConfineToAsync(
+                [
+                    new PipeWireObjectPermission(
+                        PipeWireClientProxy.AnyObject,
+                        PipeWirePermissions.Read
+                    ),
+                ],
+                cts.Token
+            )
+        );
+        // ! Refusing null is what is tested.
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(async () =>
+            await control.UpdatePropertiesAsync(null!, cts.Token)
+        );
     }
 
     [TestMethod]
@@ -177,42 +167,43 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
         // Creation refused at the factory is the error path object creation exists for: the
         // daemon answers the request with an error rather than an object, and the wait must
         // fail with it instead of hanging until the caller's budget.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string name = Unique("pwnet-factorydeny");
+        string name = GraphSession.UniqueName("pwnet-factorydeny");
 
-        await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(name, cts.Token);
+        PipeWireRegistry registry = ctxSession.Registry;
 
         PipeWireFactory? factory = registry.Current.Factories.FirstOrDefault(f =>
-            string.Equals(f.FactoryName, "adapter", StringComparison.Ordinal)
+            string.Equals(f.Name, "adapter", StringComparison.Ordinal)
         );
         if (factory is null)
+        {
             Assert.Inconclusive("this session has no adapter factory to be denied.");
+        }
 
         PipeWireClient? self = OurClient(registry, name);
         Assert.IsNotNull(self, "this connection's own client is not visible in the graph.");
 
-        await using (PipeWireClientProxy control = registry.BindClient(self!.Id))
+        await using (PipeWireClientProxy control = await registry.BindAsync(self, cts.Token))
         {
             await control.UpdatePermissionsAsync(
-                new[] { new PipeWireObjectPermission(factory!.Id, PipeWirePermissions.None) },
+                [new PipeWireObjectPermission(factory.Id, PipeWirePermissions.None)],
                 cts.Token
             );
         }
 
         PipeWireException refused =
             await Assert.ThrowsExactlyAsync<PipeWireRequestRefusedException>(() =>
-                registry
-                    .CreateVirtualSink("Denied")
-                    .WithName(Unique("pwnet_denied"))
-                    .ExecuteAsync(cts.Token)
+                registry.CreateVirtualSinkAsync(
+                    "Denied",
+                    new() { Name = GraphSession.UniqueName("pwnet_denied") },
+                    cts.Token
+                )
             );
 
-        Assert.IsTrue(refused.Result < 0, "a refusal must carry the daemon's code");
-        Console.Error.WriteLine($"after losing the factory: {refused.Message}");
+        Assert.IsLessThan(0, refused.Result, "a refusal must carry the daemon's code");
+        TestContext.WriteLine($"after losing the factory: {refused.Message}");
         Assert.AreEqual(
             refused.Result == -13,
             refused.IsPermissionDenied,
@@ -227,22 +218,23 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
     [TestMethod]
     public async Task ASecurityContextGivenADescriptorThatCannotListen_IsRefusedBeforeItIsSent()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
-            Unique("pwnet-secctx"),
-            ConsoleTestLoggerFactory.Instance
+        await using GraphSession session = await GraphSession.ConnectAsync(
+            GraphSession.UniqueName("pwnet-secctx"),
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
         PipeWireSecurityContext? available = registry.Current.SecurityContext;
         if (available is null)
+        {
             Assert.Inconclusive("this daemon exposes no security context.");
+        }
 
-        await using PipeWireSecurityContextProxy control = registry.BindSecurityContext(
-            available!.Id
+        await using PipeWireSecurityContextProxy control = await registry.BindAsync(
+            available,
+            cts.Token
         );
 
         var properties = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -251,7 +243,7 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
             ["pipewire.sec.engine"] = "org.pipewire.Test",
         };
 
-        using (SafeFileHandle invalid = new(new IntPtr(-1), ownsHandle: false))
+        using (SafeFileHandle invalid = new(new nint(-1), ownsHandle: false))
         {
             await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
                 await control.CreateAsync(invalid, invalid, properties, cts.Token)
@@ -260,12 +252,12 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
 
         string scratch = Path.Combine(
             Path.GetTempPath(),
-            $"pwnet-secctx-{Environment.ProcessId}.tmp"
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-secctx-{Environment.ProcessId}.tmp")
         );
         await File.WriteAllTextAsync(scratch, "not a socket", cts.Token);
         try
         {
-            using var notASocket = new FileStream(scratch, FileMode.Open, FileAccess.Read);
+            await using var notASocket = new FileStream(scratch, FileMode.Open, FileAccess.Read);
             SafeHandle fd = notASocket.SafeFileHandle;
 
             await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
@@ -293,7 +285,13 @@ public sealed class PermissionRefusalTests : PipeWireTestBase
         }
 
         // Still usable, which is what makes them refusals.
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
-        Assert.IsTrue(registry.Current.Nodes.Length > 0);
+        await registry.ReadyAsync(cts.Token);
+        Assert.IsNotEmpty(registry.Current.Nodes);
     }
+
+    /// <summary>Finds this connection's own client object, by the name it connected under.</summary>
+    private static PipeWireClient? OurClient(PipeWireRegistry registry, string applicationName) =>
+        registry.Current.Clients.FirstOrDefault(c =>
+            string.Equals(c.ApplicationName, applicationName, StringComparison.Ordinal)
+        );
 }

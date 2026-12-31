@@ -8,20 +8,20 @@ namespace PipeWire.NET.Media;
 public enum VideoChromaSite
 {
     /// <summary>Unspecified.</summary>
-    Unknown = 0,
+    None = 0,
 
     /// <summary>Centred between luma samples in both directions, as JPEG places it.</summary>
-    None = 1 << 0,
+    Centered = 1 << 0,
 
     /// <summary>Cosited with luma horizontally, centred vertically: the MPEG-2, H.264 and H.265 default.</summary>
-    HCosited = 1 << 1,
+    CositedHorizontally = 1 << 1,
 
     /// <summary>Cosited with luma vertically.</summary>
-    VCosited = 1 << 2,
+    CositedVertically = 1 << 2,
 
     /// <summary>Chroma on alternate lines.</summary>
-    AltLine = 1 << 3,
+    AlternateLines = 1 << 3,
 
     /// <summary>Cosited in both directions, on the top-left luma sample, as BT.2020 places it.</summary>
-    Cosited = HCosited | VCosited,
+    Cosited = CositedHorizontally | CositedVertically,
 }

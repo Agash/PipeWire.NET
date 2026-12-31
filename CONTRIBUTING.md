@@ -6,7 +6,7 @@ Thanks for your interest in PipeWire.NET.
 
 ```sh
 dotnet build PipeWire.NET.slnx
-dotnet test --filter "TestCategory!=Integration"
+dotnet test --solution PipeWire.NET.slnx --filter "TestCategory!=Integration"
 ```
 
 The build treats warnings as errors and targets .NET 11 and .NET 10.
@@ -18,12 +18,26 @@ gstreamer1.0-pipewire`. Tests tagged `RequiresGpu` need a DRM render node and ar
 ## Generated bindings
 
 Files under `src/PipeWire.NET/generated/` are produced by ClangSharp from the PipeWire headers
-and are committed. Do not edit them by hand. To regenerate after a header change, run
-`generate/generate.sh` on Linux with `libpipewire-0.3-dev` and `libclang-dev` installed. CI fails
-if the committed output does not match a fresh generation.
+and are committed. Do not edit them by hand: change the generator in `generate/`, then run it on Linux with clang 23
+installed.
 
-Hand-written code that extends the generated `Native` class lives in
-`src/PipeWire.NET/Native.Extensions.cs`, outside the generated folder.
+```sh
+dotnet tool restore
+dotnet run generate/Generate.cs
+```
+
+`generate/inputs.json` pins the PipeWire and libdrm releases it downloads the headers of. CI fails if the committed
+output does not match a fresh generation.
+
+Hand-written code that extends the generated `Native` class lives in `src/PipeWire.NET/Interop/`,
+outside the generated folder.
+
+## Memory safety
+
+An import whose arguments can corrupt memory is `unsafe` and says in `<safety>` what its caller has to
+ensure. IDE0380 calls that modifier unnecessary on a marshalled import until the SDK ships Roslyn 5.13
+(dotnet/roslyn#85842), so those files disable the rule in their first line. Take the line out when a
+newer SDK builds without it, and keep the modifier.
 
 ## Pull requests
 
@@ -49,7 +63,7 @@ By contributing you agree that your contributions are licensed under the MIT Lic
 ## Logging
 
 Log through `[LoggerMessage]` methods with an explicit event id. Each area owns a block, and ids are
-unique across both packages; `LoggingTests` checks both.
+unique across the packages; `LoggingTests` checks both.
 
 | Block | Area |
 | --- | --- |
@@ -62,6 +76,7 @@ unique across both packages; `LoggingTests` checks both.
 | 2100-2199 | `PipeWireVideoCapture` |
 | 2200-2299 | `PipeWireVideoOutput` |
 | 2300-2399 | `PipeWireAudioCapture` |
+| 2400-2499 | Video format and buffer negotiation |
 
 ## Tests
 
@@ -76,7 +91,7 @@ unique across both packages; `LoggingTests` checks both.
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```
-fix(webhooks): reject a signature computed over the decoded body
+fix(media): keep the last frame when a stream pauses
 ```
 
 Keep the subject under 50 characters and in the imperative mood. Add a body only when the reason for

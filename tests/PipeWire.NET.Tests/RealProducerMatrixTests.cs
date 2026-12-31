@@ -1,6 +1,6 @@
-using System.Diagnostics;
+#pragma warning disable CA1308 // The names compared are lower case.
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -23,15 +23,9 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class RealProducerMatrixTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(45);
-
-    private static void Require()
-    {
-        GstTestSource.RequireGStreamer();
-    }
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(45);
 
     // ------------------------------------------------------------------ video
-
     [TestMethod]
     [DataRow("BGRA", PixelFormat.Bgra, 320, 240)]
     [DataRow("RGBA", PixelFormat.Rgba, 320, 240)]
@@ -48,7 +42,7 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     )
     {
         Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             $"pwnet-fmt-{gstFormat}",
             ConsoleTestLoggerFactory.Instance
@@ -59,14 +53,17 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
         await using GstTestSource src = await GstTestSource.StartAsync(
             ctx,
             node,
-            $"videotestsrc is-live=true ! video/x-raw,format={gstFormat},width={width},height={height},framerate=30/1",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"videotestsrc is-live=true ! video/x-raw,format={gstFormat},width={width},height={height},framerate=30/1"
+            ),
             "Video/Source"
         );
 
         (int frames, int shortFrames, PixelFormat? negotiated, int w, int h) =
             await CaptureVideoAsync(ctx, src.NodeId, expected, cts.Token);
 
-        Assert.IsTrue(frames > 0, $"{gstFormat}: no frame arrived");
+        Assert.IsGreaterThan(0, frames, $"{gstFormat}: no frame arrived");
         Assert.AreEqual(expected, negotiated, $"{gstFormat} negotiated as {negotiated}");
         Assert.AreEqual(width, w);
         Assert.AreEqual(height, h);
@@ -85,19 +82,22 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     public async Task OddAndExtremeDimensions_StillDeliverWholeFrames(int width, int height)
     {
         Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
-            $"pwnet-dim-{width}x{height}",
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-dim-{width}x{height}"),
             ConsoleTestLoggerFactory.Instance
         );
         await ctx.StartAsync(cts.Token);
 
         // I420 is the format whose chroma planes round up, so odd dimensions are its hard case.
-        string node = $"pwnet_dim_{width}x{height}";
+        string node = string.Create(CultureInfo.InvariantCulture, $"pwnet_dim_{width}x{height}");
         await using GstTestSource src = await GstTestSource.StartAsync(
             ctx,
             node,
-            $"videotestsrc is-live=true ! video/x-raw,format=I420,width={width},height={height},framerate=30/1",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"videotestsrc is-live=true ! video/x-raw,format=I420,width={width},height={height},framerate=30/1"
+            ),
             "Video/Source"
         );
 
@@ -108,7 +108,11 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
             cts.Token
         );
 
-        Assert.IsTrue(frames > 0, $"{width}x{height}: no frame arrived");
+        Assert.IsGreaterThan(
+            0,
+            frames,
+            string.Create(CultureInfo.InvariantCulture, $"{width}x{height}: no frame arrived")
+        );
         Assert.AreEqual(width, w);
         Assert.AreEqual(height, h);
         Assert.AreEqual(
@@ -119,7 +123,6 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     }
 
     // ------------------------------------------------------------------ audio
-
     [TestMethod]
     [DataRow("S16LE", AudioSampleFormat.S16Le, 48000, 2)]
     [DataRow("S32LE", AudioSampleFormat.S32Le, 48000, 2)]
@@ -135,23 +138,29 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     )
     {
         Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
-            $"pwnet-aud-{gstFormat}-{rate}-{channels}",
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-aud-{gstFormat}-{rate}-{channels}"),
             ConsoleTestLoggerFactory.Instance
         );
         await ctx.StartAsync(cts.Token);
 
-        string node = $"pwnet_aud_{gstFormat.ToLowerInvariant()}_{rate}_{channels}";
+        string node = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet_aud_{gstFormat.ToLowerInvariant()}_{rate}_{channels}"
+        );
         await using GstTestSource src = await GstTestSource.StartAsync(
             ctx,
             node,
-            $"audiotestsrc is-live=true ! audio/x-raw,format={gstFormat},rate={rate},channels={channels}",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"audiotestsrc is-live=true ! audio/x-raw,format={gstFormat},rate={rate},channels={channels}"
+            ),
             "Audio/Source"
         );
 
         var buffers = new Tally();
-        var ragged = 0;
+        int ragged = 0;
         AudioSampleFormat? negotiated = null;
         int seenRate = 0,
             seenChannels = 0;
@@ -167,7 +176,9 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
             // A buffer that is not a whole number of frames means the stride maths is wrong.
             int bytesPerFrame = frame.Channels * frame.Format.BytesPerSample();
             if (bytesPerFrame > 0 && frame.Samples.Length % bytesPerFrame != 0)
+            {
                 Interlocked.Increment(ref ragged);
+            }
         };
 
         // These are preferences, not observations: PipeWire converts, so asking for the
@@ -179,11 +190,21 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
                 SampleRate = rate,
                 Channels = channels,
                 Format = expected,
-            }
+            },
+            TestContext.CancellationToken
         );
-        await buffers.AtLeast(3).WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+        await buffers
+            .AtLeast(3)
+            .WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
 
-        Assert.IsTrue(buffers > 0, $"{gstFormat} {rate}Hz {channels}ch: no audio arrived");
+        Assert.IsGreaterThan(
+            0,
+            buffers,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{gstFormat} {rate}Hz {channels}ch: no audio arrived"
+            )
+        );
         Assert.AreEqual(expected, negotiated);
         Assert.AreEqual(rate, seenRate);
         Assert.AreEqual(channels, seenChannels);
@@ -191,7 +212,6 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     }
 
     // ------------------------------------------------------------------ producers behaving badly
-
     [TestMethod]
     // With no fallback allowed, WirePlumber answers the lost target by erroring the stream: the
     // consumer being told, which is what "rather than hanging" below asks for.
@@ -199,14 +219,13 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     public async Task AProducerThatDisappearsMidStream_LeavesTheConsumerUsable()
     {
         Require();
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-vanish",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = ctxSession.Context;
+        PipeWireRegistry registry = ctxSession.Registry;
 
         var frames = new Tally();
         var states = new List<PipeWireStreamState>();
@@ -221,12 +240,17 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
         };
         capture.FrameReady += (_, _) => frames.Increment();
         var errored = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        capture.StateChanged += (_, _, s) =>
+        capture.StateChanged += (_, s) =>
         {
             lock (states)
-                states.Add(s);
-            if (s == PipeWireStreamState.Error)
+            {
+                states.Add(s.Current);
+            }
+
+            if (s.Current == PipeWireStreamState.Error)
+            {
                 errored.TrySetResult();
+            }
         };
 
         uint nodeId;
@@ -241,21 +265,24 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
 
             capture.Connect(
                 PipeWireTarget.Id(nodeId),
-                new() { PreferredFormats = [PixelFormat.Bgra] }
+                new() { PreferredFormats = [PixelFormat.Bgra] },
+                TestContext.CancellationToken
             );
-            await frames.AtLeast(3).WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+            await frames
+                .AtLeast(3)
+                .WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
         } // the producer is killed here
 
         int atDeath = frames.Value;
-        Assert.IsTrue(atDeath > 0, "no frames arrived before the producer was killed");
+        Assert.IsGreaterThan(0, atDeath, "no frames arrived before the producer was killed");
         await registry
             .WaitUntilAsync(g => g.GetNode(nodeId) is null, cts.Token)
-            .WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+            .WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
 
         // The consumer must survive its producer, and must be told rather than left hanging: with
         // no fallback allowed, the session manager's answer to the lost target is a stream error,
         // and that has to reach this stream's state.
-        await errored.Task.WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+        await errored.Task.WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
         lock (states)
         {
             int streaming = states.IndexOf(PipeWireStreamState.Streaming);
@@ -273,7 +300,7 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     public async Task TwoConsumersOnOneProducer_BothReceive()
     {
         Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-fanout",
             ConsoleTestLoggerFactory.Instance
@@ -296,25 +323,27 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
 
         first.Connect(
             PipeWireTarget.Id(src.NodeId),
-            new() { PreferredFormats = [PixelFormat.Bgra] }
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
         );
         second.Connect(
             PipeWireTarget.Id(src.NodeId),
-            new() { PreferredFormats = [PixelFormat.Bgra] }
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
         );
 
         await Task.WhenAll(a.AtLeast(3), b.AtLeast(3))
-            .WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+            .WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
 
-        Assert.IsTrue(a >= 3, $"first consumer only saw {a} frames");
-        Assert.IsTrue(b >= 3, $"second consumer only saw {b} frames");
+        Assert.IsGreaterThanOrEqualTo(3, a, $"first consumer only saw {a} frames");
+        Assert.IsGreaterThanOrEqualTo(3, b, $"second consumer only saw {b} frames");
     }
 
     [TestMethod]
     public async Task AConsumerThatThrowsOnEveryFrame_DoesNotStopTheStream()
     {
         Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-badconsumer",
             ConsoleTestLoggerFactory.Instance
@@ -339,18 +368,24 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
 
         capture.Connect(
             PipeWireTarget.Id(src.NodeId),
-            new() { PreferredFormats = [PixelFormat.Bgra] }
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
         );
-        await seen.AtLeast(5).WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+        await seen.AtLeast(5).WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
 
-        Assert.IsTrue(
-            seen >= 5,
+        Assert.IsGreaterThanOrEqualTo(
+            5,
+            seen,
             $"the stream stopped after {seen} frames; a throwing handler must not end delivery"
         );
     }
 
-    // ------------------------------------------------------------------ helpers
+    private static void Require()
+    {
+        GstTestSource.RequireGStreamer();
+    }
 
+    // ------------------------------------------------------------------ helpers
     private static async Task<(
         int Frames,
         int Short,
@@ -360,7 +395,7 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
     )> CaptureVideoAsync(PipeWireContext ctx, uint nodeId, PixelFormat want, CancellationToken ct)
     {
         var frames = new Tally();
-        var shortFrames = 0;
+        int shortFrames = 0;
         PixelFormat? negotiated = null;
         int width = 0,
             height = 0;
@@ -378,22 +413,13 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
             // PipeWireVideoCapture.
             int required = SpaFormatProbe.BlockSize(frame.Format, frame.Width, frame.Height);
             if (frame.Pixels.Length > 0 && frame.Pixels.Length < required)
+            {
                 Interlocked.Increment(ref shortFrames);
+            }
         };
 
-        capture.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [want] });
-        await frames.AtLeast(3).WaitAsync(TimeSpan.FromSeconds(20), ct);
+        capture.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [want] }, ct);
+        await frames.AtLeast(3).WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, ct);
         return (frames, shortFrames, negotiated, width, height);
     }
-}
-
-/// <summary>Exposes the size calculation so a test can check a real frame against it.</summary>
-[SupportedOSPlatform("linux")]
-internal static class SpaFormatProbe
-{
-    internal static int ImageSize(PixelFormat fmt, int width, int height) =>
-        SpaFormatPod.VideoImageSize(fmt, width, height);
-
-    internal static int BlockSize(PixelFormat fmt, int width, int height) =>
-        SpaFormatPod.VideoBlockSize(fmt, width, height);
 }

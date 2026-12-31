@@ -1,6 +1,6 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
+using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
@@ -27,56 +27,54 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class RegistryRefusalTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(30);
 
-    /// <summary>An id that is nothing at all is refused by every entry point that takes one.</summary>
-    /// <remarks>
-    /// The id used is one the daemon will never hand out, so the refusal cannot be a coincidence of
-    /// what happens to be in this graph. Each of these is a separate lookup against a different part
-    /// of the snapshot, which is why they are asserted one by one rather than through a loop.
-    /// </remarks>
+    /// <summary>An object that is gone from the graph is refused by every method that takes one.</summary>
+    /// <remarks>Its id may belong to another object by now, so the call must not reach the daemon.</remarks>
     [TestMethod]
-    public async Task EveryLookupByGlobalId_RefusesAnIdTheGraphDoesNotHave()
+    public async Task AnObjectThatIsGone_IsRefusedEverywhere()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-registry-refusal",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry reg = session.Registry;
 
-        const uint Nothing = 0x7FFF_FFFF;
+        const uint Gone = 0x7FFF_FFFF;
+        PipeWireNode node = Announced.Node(Gone);
+        PipeWirePort port = Announced.Port(Gone, 1, SpaDirection.Input);
+        PipeWireLink link = Announced.Link(Gone, 1, 2, 3, 4);
+        PipeWireDevice device = Announced.Device(Gone);
+        PipeWireClient client = Announced.Client(Gone);
+        PipeWireMetadata store = Announced.Metadata(Gone);
+        PipeWireModule module = Announced.Module(Gone);
 
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindNode(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindDevice(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindClient(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindPort(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindLink(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindMetadata(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindProfiler(Nothing));
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindSecurityContext(Nothing));
-
-        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-            await reg.ReadModuleDetailsAsync(Nothing, cts.Token)
-        );
-
-        // A link needs two ports, and neither being real is refused before anything is sent.
-        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-            await reg.CreateLink(Nothing, Nothing).ExecuteAsync(cts.Token)
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() => reg.BindAsync(node, cts.Token));
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() => reg.BindAsync(port, cts.Token));
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() => reg.BindAsync(link, cts.Token));
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() => reg.BindAsync(device, cts.Token));
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() => reg.BindAsync(client, cts.Token));
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() => reg.BindAsync(store, cts.Token));
+        await Assert.ThrowsExactlyAsync<PipeWireException>(() =>
+            reg.ReadDetailsAsync(module, cts.Token)
         );
 
         // By name rather than by id: absent is null, because asking for a store that is simply not
         // running is a question with an answer, not a mistake.
         Assert.IsNull(
-            reg.BindMetadata("pwnet-no-such-store"),
+            await reg.BindMetadataAsync("pwnet-no-such-store", cts.Token),
             "a metadata store that does not exist was reported as bound"
         );
 
-        Assert.ThrowsExactly<ArgumentException>(() => reg.BindMetadata(string.Empty));
-        Assert.ThrowsExactly<ArgumentNullException>(() => reg.BindMetadata((string)null!));
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() =>
+            reg.BindMetadataAsync(string.Empty, cts.Token)
+        );
+        // ! Refusing null is what is tested.
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(() =>
+            reg.BindMetadataAsync(null!, cts.Token)
+        );
     }
 
     /// <summary>A disposed registry refuses every call rather than reading a torn-down graph.</summary>
@@ -88,7 +86,7 @@ public sealed class RegistryRefusalTests : PipeWireTestBase
     [TestMethod]
     public async Task ADisposedRegistry_RefusesEveryCallAndEndsItsWatch()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-registry-disposed",
@@ -97,28 +95,34 @@ public sealed class RegistryRefusalTests : PipeWireTestBase
         await ctx.StartAsync(cts.Token);
 
         var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await reg.ReadyAsync(cts.Token);
 
         await reg.DisposeAsync();
         await reg.DisposeAsync();
 
-        Assert.ThrowsExactly<ObjectDisposedException>(() => reg.BindNode(1));
-        Assert.ThrowsExactly<ObjectDisposedException>(() => reg.BindMetadata("settings"));
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() =>
+            reg.BindAsync(Announced.Node(1), cts.Token)
+        );
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() =>
+            reg.BindMetadataAsync("settings", cts.Token)
+        );
 
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
-            await reg.WaitForInitialEnumerationAsync(cts.Token)
+            await reg.ReadyAsync(cts.Token)
         );
 
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(async () =>
             await reg.CreateVirtualSinkAsync("pwnet gone", cancellationToken: cts.Token)
         );
 
-        var seen = 0;
+        int seen = 0;
         await foreach (PipeWireGraphSnapshot _ in reg.WatchAsync(cts.Token))
         {
             seen++;
             if (seen > 2)
+            {
                 break;
+            }
         }
 
         Assert.AreEqual(

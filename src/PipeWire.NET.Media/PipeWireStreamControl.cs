@@ -7,11 +7,8 @@ namespace PipeWire.NET.Media;
 /// Controls are the knobs a stream exposes to whatever is driving it: a volume, a mute, a filter
 /// parameter. The daemon reports them as they appear and again whenever a value changes, so an
 /// instance of this is a snapshot rather than a live view.
-/// <para>
-/// The id is a SPA property id, the same numbering as the keys inside a <c>Props</c> object.
-/// </para>
 /// </remarks>
-/// <param name="Id">The SPA property id this control is addressed by.</param>
+/// <param name="Key">What it controls, such as <see cref="SpaProp.Volume"/>.</param>
 /// <param name="Name">What the control is called, as the producer named it.</param>
 /// <param name="Default">The value it starts at.</param>
 /// <param name="Minimum">The lowest value it accepts.</param>
@@ -22,11 +19,11 @@ namespace PipeWire.NET.Media;
 /// </param>
 /// <param name="MaximumValues">How many values it can be set to at once.</param>
 public sealed record PipeWireStreamControl(
-    uint Id,
+    SpaKey Key,
     string Name,
     float Default,
     float Minimum,
     float Maximum,
     ImmutableArray<float> Values,
-    uint MaximumValues
+    int MaximumValues
 );

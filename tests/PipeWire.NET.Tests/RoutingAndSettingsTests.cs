@@ -1,5 +1,6 @@
+#pragma warning disable CA1308 // The names compared are lower case.
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -20,35 +21,35 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class RoutingAndSettingsTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
-    private static string Unique(string prefix) =>
-        $"{prefix}_{Environment.ProcessId}_{Random.Shared.Next():x}";
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
     [TestMethod]
     public async Task ANodeCreatedWithATarget_CarriesTargetObjectAndNotTheDeprecatedKey()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-target",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = ctxSession.Registry;
 
-        string sinkName = Unique("pwnet_target_sink");
-        PipeWireNode sink = await registry
-            .CreateVirtualSink("Target sink")
-            .WithName(sinkName)
-            .ExecuteAsync(cts.Token);
+        string sinkName = GraphSession.UniqueName("pwnet_target_sink");
+        PipeWireNode sink = await registry.CreateVirtualSinkAsync(
+            "Target sink",
+            new() { Name = sinkName },
+            cts.Token
+        );
 
-        PipeWireNode source = await registry
-            .CreateVirtualSource("Targeting source")
-            .WithName(Unique("pwnet_target_src"))
-            .WithTarget(sink)
-            .WithAutoConnect(false)
-            .ExecuteAsync(cts.Token);
+        PipeWireNode source = await registry.CreateVirtualSourceAsync(
+            "Targeting source",
+            new()
+            {
+                Name = GraphSession.UniqueName("pwnet_target_src"),
+                Target = sink.Name,
+                AutoConnect = false,
+            },
+            cts.Token
+        );
 
         try
         {
@@ -56,12 +57,12 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
             // the daemon received, and PipeWireNode carries a fixed set of properties rather than
             // the whole dictionary, so it cannot answer it.
             PwDump dump = await PwDump.CaptureAsync(cts.Token);
-            PwDump.Entry? seen = dump.OfKind("Node").FirstOrDefault(e => e.Id == source.NodeId);
+            PwDump.Entry? seen = dump.OfKind("Node").FirstOrDefault(e => e.Id == source.Id);
 
             Assert.IsNotNull(seen, "the node this test made is not in pw-dump's graph");
             Assert.AreEqual(
                 sinkName,
-                seen!.Prop("target.object"),
+                seen.Prop("target.object"),
                 "target.object did not reach the daemon"
             );
             // Compared case-insensitively because the daemon stores this one as a JSON boolean
@@ -70,7 +71,8 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
             // arrived and means false, not how the oracle prints it.
             Assert.AreEqual(
                 "false",
-                seen.Prop("node.autoconnect")?.ToLowerInvariant(),
+                seen.Prop("node.autoconnect"),
+                ignoreCase: true,
                 "node.autoconnect did not reach the daemon"
             );
 
@@ -82,33 +84,32 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
         }
         finally
         {
-            await registry.DestroyGlobalAsync(source.NodeId, cts.Token);
-            await registry.DestroyGlobalAsync(sink.NodeId, cts.Token);
+            await registry.DestroyAsync(source.Id, cts.Token);
+            await registry.DestroyAsync(sink.Id, cts.Token);
         }
     }
 
     [TestMethod]
     public async Task AVirtualSource_IsCreatedAsSomethingToCaptureFrom()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-vsource",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
-        PipeWireNode node = await registry
-            .CreateVirtualSource("A virtual microphone")
-            .WithName(Unique("pwnet_vsource"))
-            .ExecuteAsync(cts.Token);
+        PipeWireNode node = await registry.CreateVirtualSourceAsync(
+            "A virtual microphone",
+            new() { Name = GraphSession.UniqueName("pwnet_vsource") },
+            cts.Token
+        );
 
         try
         {
-            PipeWireNode? seen = registry.Current.GetNode(node.NodeId);
+            PipeWireNode? seen = registry.Current.GetNode(node.Id);
             Assert.IsNotNull(seen);
-            Assert.AreEqual("Audio/Source", seen!.MediaClass);
+            Assert.AreEqual("Audio/Source", seen.MediaClass);
 
             // The distinction the preset exists for: a source is read from, a sink is played into,
             // and the flow is what a caller routes on.
@@ -116,57 +117,55 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
         }
         finally
         {
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+            await registry.DestroyAsync(node.Id, cts.Token);
         }
     }
 
     [TestMethod]
     public async Task TheSettingsStore_ReportsTheClockAsIntegersRatherThanJson()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-settings",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = ctxSession.Registry;
 
-        PipeWireMetadataProxy? settings = registry.BindMetadata("settings");
-        if (settings is null)
-            Assert.Inconclusive("this session has no settings store.");
-
-        await using (settings)
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("settings", cts.Token);
+        if (store is null)
         {
-            await settings!.ReadyAsync(cts.Token);
+            Assert.Inconclusive("this session has no settings store.");
+        }
 
+        await using (store)
+        {
+            var settings = new PipeWireClockSettings(store);
             // Unlike the default-device keys these are bare integers with no type, so a reader that
             // assumed JSON would return null for every one of them.
-            Assert.IsNotNull(settings.ClockRate, "clock.rate did not parse as an integer");
-            Assert.IsTrue(settings.ClockRate > 0, $"clock.rate reads {settings.ClockRate}");
+            Assert.IsNotNull(settings.Rate, "clock.rate did not parse as an integer");
+            Assert.IsTrue(settings.Rate > 0, $"clock.rate reads {settings.Rate}");
 
-            Assert.IsNotNull(settings.ClockQuantum);
-            Assert.IsTrue(settings.ClockQuantum > 0);
+            Assert.IsNotNull(settings.Quantum);
+            Assert.IsTrue(settings.Quantum > 0);
 
-            Assert.IsNotNull(settings.ClockMinQuantum);
-            Assert.IsNotNull(settings.ClockMaxQuantum);
+            Assert.IsNotNull(settings.MinQuantum);
+            Assert.IsNotNull(settings.MaxQuantum);
             Assert.IsTrue(
-                settings.ClockMinQuantum <= settings.ClockMaxQuantum,
+                settings.MinQuantum <= settings.MaxQuantum,
                 "the quantum range is inverted"
             );
 
-            // Present and readable even when nothing is pinned, where they read 0 rather than being
-            // absent - which is why they are int? for absence and 0 for "not pinned".
-            Assert.IsNotNull(settings.ClockForcedRate);
-            Assert.IsNotNull(settings.ClockForcedQuantum);
+            // The store says 0 when nothing is forced.
+            Assert.AreNotEqual(0, settings.ForcedRate);
+            Assert.AreNotEqual(0, settings.ForcedQuantum);
 
             // Negative is not a value the daemon has a meaning for, and atoi would take it and
             // store it, so it is refused here rather than written.
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
-                _ = settings.SetForcedQuantumAsync(-1, cts.Token)
+            await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+                settings.ForceQuantumAsync(-1, cts.Token)
             );
-            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
-                _ = settings.SetForcedRateAsync(-1, cts.Token)
+            await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+                settings.ForceRateAsync(-1, cts.Token)
             );
         }
     }
@@ -174,44 +173,49 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
     [TestMethod]
     public async Task PinningTheQuantumAndReleasingIt_LeavesTheGraphAsItWasFound()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-quantum",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = ctxSession.Registry;
 
-        PipeWireMetadataProxy? settings = registry.BindMetadata("settings");
-        if (settings is null)
-            Assert.Inconclusive("this session has no settings store.");
-
-        await using (settings)
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("settings", cts.Token);
+        if (store is null)
         {
-            await settings!.ReadyAsync(cts.Token);
+            Assert.Inconclusive("this session has no settings store.");
+        }
 
-            int before = settings.ClockForcedQuantum ?? 0;
-            if (before != 0)
-                Assert.Inconclusive($"this session already pins its quantum at {before}.");
+        await using (store)
+        {
+            var settings = new PipeWireClockSettings(store);
+            if (settings.ForcedQuantum is { } before)
+            {
+                Assert.Inconclusive(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"this session already pins its quantum at {before}."
+                    )
+                );
+            }
 
             // Inside the daemon's own range, so the write is one it accepts. Affects every client on
             // the machine, so it is released again immediately.
-            int min = settings.ClockMinQuantum ?? 32;
-            int max = settings.ClockMaxQuantum ?? 8192;
+            int min = settings.MinQuantum ?? 32;
+            int max = settings.MaxQuantum ?? 8192;
             int want = Math.Clamp(1024, min, max);
 
             try
             {
-                await settings.SetForcedQuantumAsync(want, cts.Token);
-                Assert.AreEqual(want, settings.ClockForcedQuantum, "the quantum did not take");
+                await settings.ForceQuantumAsync(want, cts.Token);
+                Assert.AreEqual(want, settings.ForcedQuantum, "the quantum did not take");
             }
             finally
             {
-                await settings.SetForcedQuantumAsync(0, CancellationToken.None);
+                await settings.ReleaseQuantumAsync(CancellationToken.None);
             }
 
-            Assert.AreEqual(0, settings.ClockForcedQuantum, "the quantum was left pinned");
+            Assert.IsNull(settings.ForcedQuantum, "the quantum was left pinned");
         }
     }
 
@@ -220,65 +224,72 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
     {
         // Pin to the rate already running, so the graph never hears a change, then release.
         // Affects every client on the machine while pinned, so it is released again immediately.
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext("pwnet-rate", ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
+            "pwnet-rate",
+            cts.Token
+        );
+        PipeWireRegistry registry = ctxSession.Registry;
 
-        PipeWireMetadataProxy? settings = registry.BindMetadata("settings");
-        if (settings is null)
-            Assert.Inconclusive("this session has no settings store.");
-
-        await using (settings)
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("settings", cts.Token);
+        if (store is null)
         {
-            await settings!.ReadyAsync(cts.Token);
+            Assert.Inconclusive("this session has no settings store.");
+        }
 
-            if ((settings.ClockForcedRate ?? 0) != 0)
+        await using (store)
+        {
+            var settings = new PipeWireClockSettings(store);
+            if (settings.ForcedRate is not null)
+            {
                 Assert.Inconclusive("this session already pins its rate.");
+            }
 
-            int? rate = settings.ClockRate;
+            int? rate = settings.Rate;
             if (rate is null or <= 0)
+            {
                 Assert.Inconclusive("this session reports no clock rate to pin.");
+            }
 
             try
             {
-                await settings.SetForcedRateAsync(rate.Value, cts.Token);
-                Assert.AreEqual(rate, settings.ClockForcedRate, "the rate did not take");
+                await settings.ForceRateAsync(rate.Value, cts.Token);
+                Assert.AreEqual(rate, settings.ForcedRate, "the rate did not take");
             }
             finally
             {
-                await settings.SetForcedRateAsync(0, CancellationToken.None);
+                await settings.ReleaseRateAsync(CancellationToken.None);
             }
 
-            Assert.AreEqual(0, settings.ClockForcedRate, "the rate was left pinned");
+            Assert.IsNull(settings.ForcedRate, "the rate was left pinned");
         }
     }
 
     [TestMethod]
     public async Task AQuantumTheDaemonRejects_IsAcceptedAndIgnoredRatherThanRefused()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        await using var ctx = new PipeWireContext(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-badquantum",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = ctxSession.Registry;
 
-        PipeWireMetadataProxy? settings = registry.BindMetadata("settings");
-        if (settings is null)
-            Assert.Inconclusive("this session has no settings store.");
-
-        await using (settings)
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("settings", cts.Token);
+        if (store is null)
         {
-            await settings!.ReadyAsync(cts.Token);
+            Assert.Inconclusive("this session has no settings store.");
+        }
 
-            if ((settings.ClockForcedQuantum ?? 0) != 0)
+        await using (store)
+        {
+            var settings = new PipeWireClockSettings(store);
+            if (settings.ForcedQuantum is not null)
+            {
                 Assert.Inconclusive("this session already pins its quantum.");
+            }
 
-            int max = settings.ClockMaxQuantum ?? 8192;
+            int max = settings.MaxQuantum ?? 8192;
 
             // The behaviour the accessor's remarks warn about, pinned so it cannot change quietly.
             // Which way it goes depends on the session: the daemon range-checks only when
@@ -286,7 +297,7 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
             // success, so reading it back is the only way to know what happened - which is the
             // point being pinned here.
             bool checks = string.Equals(
-                settings.Get("settings.check-quantum"),
+                store.Get("settings.check-quantum"),
                 "true",
                 StringComparison.OrdinalIgnoreCase
             );
@@ -294,11 +305,11 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
 
             try
             {
-                await settings.SetForcedQuantumAsync(absurd, cts.Token);
+                await settings.ForceQuantumAsync(absurd, cts.Token);
 
                 Assert.AreEqual(
-                    checks ? 0 : absurd,
-                    settings.ClockForcedQuantum,
+                    checks ? null : absurd,
+                    settings.ForcedQuantum,
                     checks
                         ? "check-quantum is on, so an out-of-range quantum should have been dropped"
                         : "check-quantum is off, so the value should have been applied as written"
@@ -306,10 +317,10 @@ public sealed class RoutingAndSettingsTests : PipeWireTestBase
             }
             finally
             {
-                await settings.SetForcedQuantumAsync(0, CancellationToken.None);
+                await settings.ReleaseQuantumAsync(CancellationToken.None);
             }
 
-            Assert.AreEqual(0, settings.ClockForcedQuantum, "the quantum was left pinned");
+            Assert.IsNull(settings.ForcedQuantum, "the quantum was left pinned");
         }
     }
 }

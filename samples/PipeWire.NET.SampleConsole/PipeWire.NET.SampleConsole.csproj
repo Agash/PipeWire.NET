@@ -2,23 +2,21 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- A native executable ships no XML docs; this project's only feed IDE0005. -->
     <PublishDocumentationFiles>false</PublishDocumentationFiles>
     <RuntimeIdentifiers>linux-x64;linux-arm64</RuntimeIdentifiers>
     <IsPackable>false</IsPackable>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
     <!-- Same analyzer gate as the libraries: the sample must stay trim- and AOT-clean because
          CI publishes it with PublishAot. -->
     <IsAotCompatible>true</IsAotCompatible>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>PipeWire.NET.SampleConsole</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\PipeWire.NET\PipeWire.NET.csproj" />
-    <ProjectReference Include="..\..\src\PipeWire.NET.Media\PipeWire.NET.Media.csproj" />
-    <ProjectReference Include="..\..\src\PipeWire.NET.Portal\PipeWire.NET.Portal.csproj" />
+    <ProjectReference Include="../../src/PipeWire.NET/PipeWire.NET.csproj" />
+    <ProjectReference Include="../../src/PipeWire.NET.Media/PipeWire.NET.Media.csproj" />
+    <ProjectReference Include="../../src/PipeWire.NET.Portal/PipeWire.NET.Portal.csproj" />
   </ItemGroup>
 </Project>

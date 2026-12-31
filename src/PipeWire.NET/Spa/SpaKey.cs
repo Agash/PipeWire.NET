@@ -11,6 +11,8 @@ namespace PipeWire.NET.Spa;
 /// </remarks>
 public readonly record struct SpaKey
 {
+    // SAFETY: only the size of a type is taken, and the conversion follows once it is known to match.
+
     /// <summary>The numeric key as it goes on the wire.</summary>
     public uint Value { get; }
 
@@ -19,14 +21,6 @@ public readonly record struct SpaKey
     /// <summary>Wraps a key whose enum this library does not model.</summary>
     /// <param name="value">The numeric key.</param>
     public static SpaKey FromRaw(uint value) => new(value);
-
-    /// <summary>The numeric key.</summary>
-    /// <param name="key">The key.</param>
-    public static implicit operator uint(SpaKey key) => key.Value;
-
-    /// <summary>A key given as a plain number, for one this library has no enum for.</summary>
-    /// <param name="value">The numeric key.</param>
-    public static implicit operator SpaKey(uint value) => new(value);
 
     /// <summary>Reads the key as the enum the enclosing object type is documented to use.</summary>
     /// <typeparam name="TEnum">The enum to read it as; it must be four bytes wide, as every SPA enum is.</typeparam>
@@ -38,19 +32,25 @@ public readonly record struct SpaKey
     /// throws a <see cref="NotSupportedException"/> naming neither type. Since the size is a
     /// constant for any given <typeparamref name="TEnum"/>, the check costs nothing once inlined.
     /// </remarks>
-    public unsafe TEnum As<TEnum>()
+    public TEnum As<TEnum>()
         where TEnum : unmanaged, Enum
     {
-        if (sizeof(TEnum) != sizeof(uint))
+        unsafe
         {
-            throw new ArgumentException(
-                $"{typeof(TEnum).Name} is {sizeof(TEnum)} bytes; a SPA key enum is four. "
-                    + "This key does not belong to that enum.",
-                nameof(TEnum)
-            );
+            if (sizeof(TEnum) != sizeof(uint))
+            {
+                throw new ArgumentException(
+                    $"{typeof(TEnum).Name} is {sizeof(TEnum)} bytes; a SPA key enum is four. "
+                        + "This key does not belong to that enum.",
+                    nameof(TEnum)
+                );
+            }
         }
 
-        return System.Runtime.CompilerServices.Unsafe.BitCast<uint, TEnum>(Value);
+        unsafe
+        {
+            return System.Runtime.CompilerServices.Unsafe.BitCast<uint, TEnum>(Value);
+        }
     }
 
     /// <summary>A key naming part of a media format.</summary>

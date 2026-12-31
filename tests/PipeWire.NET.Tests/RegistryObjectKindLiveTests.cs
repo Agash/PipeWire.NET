@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -16,20 +16,18 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(15);
 
     [TestMethod]
     public async Task ARealSession_ReportsTheObjectKindsItsGraphIsBuiltFrom()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
             "pwnet-kinds",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = contextSession.Registry;
 
         PipeWireGraphSnapshot graph = registry.Current;
 
@@ -37,89 +35,74 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
         // without a core, cannot serve us without a client, and cannot create anything without a
         // factory. Devices and metadata stores depend on the hardware and the session manager.
         Assert.IsNotNull(graph.Core, "the daemon must report its core object");
-        Assert.IsTrue(graph.Clients.Length > 0, "this connection is itself a client");
-        Assert.IsTrue(
-            graph.Factories.Length > 0,
-            "the daemon must expose the factories it creates with"
-        );
-        Assert.IsTrue(graph.Modules.Length > 0, "protocol-native alone is a module");
+        Assert.IsNotEmpty(graph.Clients, "this connection is itself a client");
+        Assert.IsNotEmpty(graph.Factories, "the daemon must expose the factories it creates with");
+        Assert.IsNotEmpty(graph.Modules, "protocol-native alone is a module");
 
         // The factory names the library hardcodes when creating objects have to be among them, or
         // creation would fail at runtime on this daemon.
-        string?[] factories = [.. graph.Factories.Select(static f => f.FactoryName)];
-        CollectionAssert.Contains(factories, "adapter");
-        CollectionAssert.Contains(factories, "link-factory");
+        string?[] factories = [.. graph.Factories.Select(static f => f.Name)];
+        Assert.Contains("adapter", factories);
+        Assert.Contains("link-factory", factories);
     }
 
     [TestMethod]
     public async Task EveryObjectTheRegistryReports_ResolvesBackToItselfById()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-kinds-ids",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
         PipeWireGraphSnapshot graph = registry.Current;
 
         // Ids are unique across kinds, so a lookup must never answer with the wrong one. Doing this
         // over a live graph is what catches an index built from the wrong collection.
-        foreach (IPipeWireObject expected in graph.Objects)
+        foreach (PipeWireObject expected in graph.Objects)
         {
-            Assert.IsTrue(
-                graph.TryGetObject(expected.Id, out IPipeWireObject? found),
-                $"{expected.Kind} {expected.Id} is in the graph but does not resolve by id"
+            PipeWireObject? found = graph.GetObject(expected.Id);
+            Assert.IsNotNull(
+                found,
+                $"{expected.GetType().Name} {expected.Id} is in the graph but does not resolve by id"
             );
             Assert.AreSame(expected, found);
-            Assert.IsNull(
-                graph.GetNode(expected.Id),
-                $"{expected.Kind} {expected.Id} resolved as a node"
-            );
-            Assert.IsNull(
-                graph.GetPort(expected.Id),
-                $"{expected.Kind} {expected.Id} resolved as a port"
-            );
-            Assert.IsNull(
-                graph.GetLink(expected.Id),
-                $"{expected.Kind} {expected.Id} resolved as a link"
-            );
-        }
 
-        foreach (PipeWireNode node in graph.Nodes)
-            Assert.IsNull(graph.GetDevice(node.NodeId), $"node {node.NodeId} resolved as a device");
+            // Each lookup answers only for its own kind.
+            Assert.AreSame(expected as PipeWireNode, graph.GetNode(expected.Id));
+            Assert.AreSame(expected as PipeWirePort, graph.GetPort(expected.Id));
+            Assert.AreSame(expected as PipeWireLink, graph.GetLink(expected.Id));
+            Assert.AreSame(expected as PipeWireDevice, graph.GetDevice(expected.Id));
+        }
     }
 
     [TestMethod]
     public async Task AModulesDetails_ArriveOnlyOnceItIsBound()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
             "pwnet-module-details",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = contextSession.Registry;
 
         // A module's registry global carries module.name and object.serial, and nothing else. The
         // rest is on the info event of a bound proxy, which is why these read as null until asked
         // for; a session always has modules, so there is nothing conditional about this.
-        PipeWireModule bare = registry.Current.Modules.First(m => m.ModuleName is not null);
+        PipeWireModule bare = registry.Current.Modules.First(m => m.Name is not null);
         Assert.IsNull(bare.Description, "a module's description is not in its registry global");
         Assert.IsNull(bare.Author);
-        Assert.IsNull(bare.ModuleVersion);
+        Assert.IsNull(bare.Version);
 
-        PipeWireModule full = await registry.ReadModuleDetailsAsync(bare.Id, cts.Token);
+        PipeWireModule full = await registry.ReadDetailsAsync(bare, cts.Token);
 
-        Assert.AreEqual(bare.ModuleName, full.ModuleName, "it must still be the same module");
+        Assert.AreEqual(bare.Name, full.Name, "it must still be the same module");
         Assert.IsNotNull(full.Description, "binding must have filled the description in");
         Assert.IsNotNull(
-            full.Properties.GetValueOrDefault(PipeWireKeys.MODULE_FILENAME),
+            full.FileName,
             "the module's filename is on the info event and nowhere else"
         );
 
@@ -137,18 +120,16 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
     [TestMethod]
     public async Task EveryObjectInTheGraph_CarriesASerialThatIsUniqueToIt()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-serials",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
         PipeWireGraphSnapshot graph = registry.Current;
-        IPipeWireObject[] all =
+        PipeWireObject[] all =
         [
             .. graph.Nodes,
             .. graph.Ports,
@@ -161,19 +142,18 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
 
         Assert.IsGreaterThan(0, all.Length, "an empty graph proves nothing");
 
-        List<IPipeWireObject> without = [.. all.Where(o => o.ObjectSerial is null)];
-        Assert.AreEqual(
-            0,
-            without.Count,
+        List<PipeWireObject> without = [.. all.Where(o => o.Serial is null)];
+        Assert.IsEmpty(
+            without,
             "every global carries object.serial: "
-                + string.Join(", ", without.Select(o => $"{o.Kind} {o.Id}"))
+                + string.Join(", ", without.Select(o => $"{o.GetType().Name} {o.Id}"))
         );
 
         // The point of the serial. Ids are unique among live objects too, so this only shows the
         // serial is usable as an identity; that it is not reused is what the id cannot promise.
-        Assert.AreEqual(
+        Assert.HasCount(
             all.Length,
-            all.Select(o => o.ObjectSerial).Distinct().Count(),
+            all.Select(o => o.Serial).Distinct(),
             "two live objects reported the same serial"
         );
     }
@@ -181,24 +161,24 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
     [TestMethod]
     public async Task ADeviceBackedNode_NamesADeviceThatIsInTheGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
             "pwnet-kinds-dev",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = contextSession.Registry;
 
         PipeWireGraphSnapshot graph = registry.Current;
         if (graph.Devices.Length == 0)
+        {
             Assert.Inconclusive("this session has no hardware devices to check against.");
+        }
 
         foreach (PipeWireDevice device in graph.Devices)
         {
             Assert.AreSame(device, graph.GetDevice(device.Id));
-            Assert.IsNotNull(device.DeviceName, $"device {device.Id} arrived without a name");
+            Assert.IsNotNull(device.Name, $"device {device.Id} arrived without a name");
             Assert.IsNotNull(device.Api, $"device {device.Id} arrived without an api");
         }
     }
@@ -209,24 +189,20 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
         // Binding is what makes the daemon start producing reports, so there is nothing to observe
         // until a client asks. Each one is a Profiler object carrying a cycle's timings, which is
         // what pw-top renders.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession contextSession = await GraphSession.ConnectAsync(
             "pwnet-profiler",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext context = contextSession.Context;
+        PipeWireRegistry registry = contextSession.Registry;
 
         PipeWireProfiler? profiler = registry.Current.Profiler;
         if (profiler is null)
+        {
             Assert.Inconclusive("this daemon was built without the profiler.");
-
-        Assert.ThrowsExactly<ArgumentException>(
-            () => registry.BindProfiler(uint.MaxValue),
-            "an id that is not the profiler must be refused rather than bound"
-        );
+        }
 
         var reports = new System.Collections.Concurrent.ConcurrentQueue<Spa.SpaObject>();
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -234,7 +210,7 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
         PipeWireProfilerProxy reader;
         try
         {
-            reader = registry.BindProfiler(profiler!.Id);
+            reader = await registry.BindAsync(profiler, cts.Token);
         }
         catch (Exception e) when (e is InvalidOperationException or PipeWireException)
         {
@@ -242,7 +218,7 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
             // refuses on a session that reserves it for something else. Its answer is not this
             // library's contract.
             Assert.Inconclusive(
-                $"the daemon refused to bind its profiler (permissions {profiler!.Permissions}): "
+                $"the daemon refused to bind its profiler (permissions {profiler.Permissions}): "
                     + $"{e.GetType().Name}: {e.Message}"
             );
             return;
@@ -264,34 +240,46 @@ public sealed class RegistryObjectKindLiveTests : PipeWireTestBase
             // long as they are connected.
             await using var producer = new PipeWireAudioOutput(
                 context,
-                $"pwnet_profiler_drive_{Environment.ProcessId}"
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_profiler_drive_{Environment.ProcessId}"
+                )
             );
-            producer.FillSamples += (_, _, _, _, _) => 0;
-            producer.Connect(options: new() { AutoConnect = false });
+            producer.FillSamples = buffer => 0;
+            producer.Connect(
+                options: new() { AutoConnect = false },
+                cancellationToken: TestContext.CancellationToken
+            );
 
             _ = await producer
                 .WaitForNodeIdAsync(cts.Token)
-                .WaitAsync(TimeSpan.FromSeconds(5), cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System, cts.Token)
                 .OrFail("the driving producer never reached the graph");
 
             await using var consumer = new PipeWireAudioCapture(
                 context,
-                $"pwnet_profiler_sink_{Environment.ProcessId}"
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_profiler_sink_{Environment.ProcessId}"
+                )
             );
             consumer.FrameReady += (_, _) => { };
-            consumer.Connect(PipeWireTarget.Id(await producer.WaitForNodeIdAsync(cts.Token)));
+            consumer.Connect(
+                PipeWireTarget.Id(await producer.WaitForNodeIdAsync(cts.Token)),
+                cancellationToken: TestContext.CancellationToken
+            );
 
             // Shorter than the class budget, so running out of patience is reported as such rather
             // than arriving as the budget's own cancellation.
-            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, cts.Token);
 
             Assert.IsTrue(reports.TryDequeue(out Spa.SpaObject? first));
             Assert.AreEqual(
                 Spa.SpaType.ObjectProfiler,
-                first!.ObjectType,
+                first.ObjectType,
                 "a profiler report is a Profiler object"
             );
-            Assert.IsTrue(first.Properties.Length > 0, "a report with no properties says nothing");
+            Assert.IsNotEmpty(first.Properties, "a report with no properties says nothing");
         }
     }
 }

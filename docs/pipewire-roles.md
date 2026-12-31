@@ -65,9 +65,9 @@ Eight, from four modules. Checked with `grep pw_context_register_export_type`.
 | Type | Module | What it lets a client be |
 |---|---|---|
 | `SPA_TYPE_INTERFACE_Node` | client-node | A raw SPA node in the graph. This is what `pw_stream` exports. |
-| `PW_TYPE_INTERFACE_Node` | client-node | A `pw_impl_node`. This is what `pw_filter` exports. |
+| `PipeWire:Interface:Node` | client-node | A `pw_impl_node`. This is what `pw_filter` exports. |
 | `SPA_TYPE_INTERFACE_Device` | client-device | A device with profiles and routes, provided out of process. |
-| `PW_TYPE_INTERFACE_Metadata` | metadata | A metadata store other clients read and write. |
+| `PipeWire:Interface:Metadata` | metadata | A metadata store other clients read and write. |
 | `Endpoint`, `EndpointStream`, `EndpointLink`, `Session` | session-manager | Nothing in practice: see below. |
 
 The session-manager interfaces are dead. WirePlumber 0.5.16 does not reference a single one of them
@@ -77,7 +77,7 @@ The session-manager interfaces are dead. WirePlumber 0.5.16 does not reference a
 
 This is the part that reframes the library. `pw_stream` builds an `spa_node` interface and exports
 it as `SPA_TYPE_INTERFACE_Node`; `pw_filter` builds a `pw_impl_node` and exports it as
-`PW_TYPE_INTERFACE_Node` at `filter.c:1692`. There is no separate "streaming API" underneath: a
+`PipeWire:Interface:Node` at `filter.c:1692`. There is no separate "streaming API" underneath: a
 stream *is* an exported node, and the daemon schedules it in the graph like any other.
 
 So a library that binds `pw_stream` and `pw_filter` is already doing export, through a wrapper that
@@ -145,8 +145,8 @@ and carries no audio. [serving.md](serving.md) says which type to reach for.
 2. **Raw filter ports** (`pw_filter_dequeue_buffer`), for formats outside the DSP set. The DSP
    convenience covers mono float audio, RGBA 32-bit float video, control, MIDI and UMP, which is
    what `PipeWireFilter.AddAudioPort` and friends give you; anything else - planar or compressed
-   video, interleaved multichannel - needs the general path, as do
-   `PW_FILTER_PORT_FLAG_ALLOC_BUFFERS` and `pw_filter_remove_port`. Worth deferring until something
+   video, interleaved multichannel - needs the general path, as does
+   `PW_FILTER_PORT_FLAG_ALLOC_BUFFERS`. Worth deferring until something
    needs it.
 3. Nothing else. The consuming side is complete, and the interfaces not covered are either the
    connection itself or dead.

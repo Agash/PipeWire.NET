@@ -1,6 +1,8 @@
+#pragma warning disable VSTHRD100, CA1508 // An event handler returns nothing and records what it caught; the analysis does not see that the handler sets the variable.
+#pragma warning disable MA0045 // What is tested is the blocking disposal, from inside a callback.
+#pragma warning disable CA1031 // Whatever is thrown is what the test reports.
 using System.Collections.Concurrent;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -21,220 +23,208 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class ReentrancyTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
-
-    private static async Task<(PipeWireContext Context, PipeWireRegistry Registry)> ConnectAsync(
-        string name,
-        CancellationToken cancellationToken
-    )
-    {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return (context, registry);
-    }
-
-    private static string Unique(string p) =>
-        $"{p}_{Environment.ProcessId}_{Random.Shared.Next():x}";
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(60);
 
     [TestMethod]
     public async Task ReadingAndBindingFromInsideAGraphCallback_Works()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-reentrant-read",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        var faults = new ConcurrentQueue<string>();
+        int bound = 0;
+
+        async void OnAdded(object? sender, PipeWireNode n)
         {
-            var faults = new ConcurrentQueue<string>();
-            int bound = 0;
-
-            void OnAdded(PipeWireNode n)
-            {
-                try
-                {
-                    // Reading the snapshot and binding both take the loop lock, which this thread
-                    // already holds. Recursive, so both are legal here.
-                    _ = registry.Current.GetNode(n.NodeId);
-                    _ = registry.Current.GetPortsForNode(n.NodeId);
-
-                    using PipeWireNodeProxy control = registry.BindNode(n.NodeId);
-                    Interlocked.Increment(ref bound);
-                }
-                catch (ArgumentException)
-                {
-                    // The node went away between the event and the bind. Not a fault.
-                }
-                catch (Exception ex)
-                {
-                    faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
-                }
-            }
-
-            registry.NodeAdded += OnAdded;
             try
             {
-                for (int i = 0; i < 10; i++)
-                {
-                    PipeWireNode node = await registry
-                        .CreateVirtualSink("Reentrant")
-                        .WithName(Unique("pwnet_reentrant"))
-                        .ExecuteAsync(cts.Token);
-                    await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-                }
+                // Reading the snapshot and binding both take the loop lock, which this thread
+                // already holds. Recursive, so both are legal here.
+                _ = registry.Current.GetNode(n.Id);
+                _ = registry.Current.GetPortsForNode(n.Id);
 
-                await registry.WaitForInitialEnumerationAsync(cts.Token);
+                await using PipeWireNodeProxy control = await registry.BindAsync(n, cts.Token);
+                Interlocked.Increment(ref bound);
             }
-            finally
+            catch (PipeWireException e) when (e.IsObjectGone)
             {
-                registry.NodeAdded -= OnAdded;
+                // The node went away between the event and the bind. Not a fault.
+            }
+            catch (Exception ex)
+            {
+                faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        registry.NodeAdded += OnAdded;
+        try
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                    "Reentrant",
+                    new() { Name = GraphSession.UniqueName("pwnet_reentrant") },
+                    cts.Token
+                );
+                await registry.DestroyAsync(node.Id, cts.Token);
             }
 
-            Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
-            Assert.IsTrue(Volatile.Read(ref bound) > 0, "no callback ever bound a node");
+            await registry.ReadyAsync(cts.Token);
         }
+        finally
+        {
+            registry.NodeAdded -= OnAdded;
+        }
+
+        Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
+        Assert.IsGreaterThan(0, Volatile.Read(ref bound), "no callback ever bound a node");
     }
 
     [TestMethod]
     public async Task SubscribingAndUnsubscribingFromInsideAHandler_DoesNotDisturbTheOthers()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-reentrant-sub",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        // Mutating the invocation list while it is being invoked. A delegate is immutable, so
+        // the in-flight invocation runs the list it started with; what must not happen is a
+        // handler being skipped or the mutation throwing.
+        int stable = 0;
+        var faults = new ConcurrentQueue<string>();
+        EventHandler<PipeWireNode>? transient = null;
+
+        void Stable(object? sender, PipeWireNode e) => Interlocked.Increment(ref stable);
+
+        void Mutating(object? sender, PipeWireNode e)
         {
-            // Mutating the invocation list while it is being invoked. A delegate is immutable, so
-            // the in-flight invocation runs the list it started with; what must not happen is a
-            // handler being skipped or the mutation throwing.
-            int stable = 0;
-            var faults = new ConcurrentQueue<string>();
-            Action<PipeWireNode>? transient = null;
-
-            void Stable(PipeWireNode _) => Interlocked.Increment(ref stable);
-
-            void Mutating(PipeWireNode _)
-            {
-                try
-                {
-                    if (transient is null)
-                    {
-                        transient = static _ => { };
-                        registry.NodeAdded += transient;
-                    }
-                    else
-                    {
-                        registry.NodeAdded -= transient;
-                        transient = null;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
-                }
-            }
-
-            registry.NodeAdded += Mutating;
-            registry.NodeAdded += Stable;
             try
             {
-                for (int i = 0; i < 10; i++)
+                if (transient is null)
                 {
-                    PipeWireNode node = await registry
-                        .CreateVirtualSink("Mutate")
-                        .WithName(Unique("pwnet_mutate"))
-                        .ExecuteAsync(cts.Token);
-                    await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+                    transient = static (_, _) => { };
+                    registry.NodeAdded += transient;
                 }
-
-                await registry.WaitForInitialEnumerationAsync(cts.Token);
-            }
-            finally
-            {
-                registry.NodeAdded -= Stable;
-                registry.NodeAdded -= Mutating;
-                if (transient is not null)
+                else
+                {
                     registry.NodeAdded -= transient;
+                    transient = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        registry.NodeAdded += Mutating;
+        registry.NodeAdded += Stable;
+        try
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                    "Mutate",
+                    new() { Name = GraphSession.UniqueName("pwnet_mutate") },
+                    cts.Token
+                );
+                await registry.DestroyAsync(node.Id, cts.Token);
             }
 
-            Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
-            Assert.IsTrue(
-                Volatile.Read(ref stable) > 0,
-                "the handler that never moved stopped being invoked"
-            );
+            await registry.ReadyAsync(cts.Token);
         }
+        finally
+        {
+            registry.NodeAdded -= Stable;
+            registry.NodeAdded -= Mutating;
+            registry.NodeAdded -= transient;
+        }
+
+        Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
+        Assert.IsGreaterThan(
+            0,
+            Volatile.Read(ref stable),
+            "the handler that never moved stopped being invoked"
+        );
     }
 
     [TestMethod]
     public async Task AMetadataHandlerWritingBackToTheStore_DoesNotDeadlock()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession ctxSession = await GraphSession.ConnectAsync(
             "pwnet-reentrant-meta",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = ctxSession.Registry;
+        PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cts.Token);
+        if (store is null)
         {
-            PipeWireMetadataProxy? store = registry.BindMetadata("default");
-            if (store is null)
-                Assert.Inconclusive("no session manager, so no default store.");
+            Assert.Inconclusive("no session manager, so no default store.");
+        }
 
-            await using (store)
+        await using (store)
+        {
+            string trigger = GraphSession.UniqueName("pwnet.reentrant.trigger");
+            string echo = GraphSession.UniqueName("pwnet.reentrant.echo");
+            var wrote = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            var faults = new ConcurrentQueue<string>();
+
+            void OnChanged(object? sender, PipeWireMetadataEntry e)
             {
-                await store!.ReadyAsync(cts.Token);
-
-                string trigger = Unique("pwnet.reentrant.trigger");
-                string echo = Unique("pwnet.reentrant.echo");
-                var wrote = new TaskCompletionSource(
-                    TaskCreationOptions.RunContinuationsAsynchronously
-                );
-                var faults = new ConcurrentQueue<string>();
-
-                void OnChanged(PipeWireMetadataProxy s, PipeWireMetadataEntry e)
+                if (e.Key != trigger || e.Value is null)
                 {
-                    if (e.Key != trigger || e.Value is null)
-                        return;
+                    return;
+                }
 
-                    // A write from inside the handler. It must not be awaited here: this is the
-                    // loop thread, and the round-trip it waits on is answered by this same thread.
-                    _ = Task.Run(
-                        async () =>
+                // A write from inside the handler. It must not be awaited here: this is the
+                // loop thread, and the round-trip it waits on is answered by this same thread.
+                _ = Task.Run(
+                    async () =>
+                    {
+                        try
                         {
-                            try
-                            {
-                                await s.SetAsync(echo, "seen", cancellationToken: cts.Token);
-                                wrote.TrySetResult();
-                            }
-                            catch (Exception ex)
-                            {
-                                faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
-                            }
-                        },
-                        cts.Token
-                    );
-                }
+                            await store.SetAsync(echo, "seen", cancellationToken: cts.Token);
+                            wrote.TrySetResult();
+                        }
+                        catch (Exception ex)
+                        {
+                            faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
+                        }
+                    },
+                    cts.Token
+                );
+            }
 
-                store.EntryChanged += OnChanged;
-                try
-                {
-                    await store.SetAsync(trigger, "go", cancellationToken: cts.Token);
-                    await wrote.Task.WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+            store.EntryChanged += OnChanged;
+            try
+            {
+                await store.SetAsync(trigger, "go", cancellationToken: cts.Token);
+                await wrote.Task.WaitAsync(
+                    TimeSpan.FromSeconds(20),
+                    TimeProvider.System,
+                    cts.Token
+                );
 
-                    Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
-                    Assert.AreEqual("seen", store.Get(echo));
-                }
-                finally
-                {
-                    store.EntryChanged -= OnChanged;
-                    await store.SetAsync(trigger, null, cancellationToken: CancellationToken.None);
-                    await store.SetAsync(echo, null, cancellationToken: CancellationToken.None);
-                }
+                Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
+                Assert.AreEqual("seen", store.Get(echo));
+            }
+            finally
+            {
+                store.EntryChanged -= OnChanged;
+                await store.SetAsync(
+                    trigger,
+                    value: null,
+                    cancellationToken: CancellationToken.None
+                );
+                await store.SetAsync(echo, value: null, cancellationToken: CancellationToken.None);
             }
         }
     }
@@ -242,59 +232,60 @@ public sealed class ReentrancyTests : PipeWireTestBase
     [TestMethod]
     public async Task DisposingAControlFromInsideItsOwnCallback_TearsDownWithoutCrashing()
     {
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-reentrant-dispose",
             cts.Token
         );
-        await using (ctx)
-        await using (registry)
+        PipeWireRegistry registry = session.Registry;
+        // Destroying a proxy on the loop thread can happen while the daemon dispatches through
+        // that proxy's own listener, and the destroy frees the hook the dispatch is walking.
+        var faults = new ConcurrentQueue<string>();
+
+        for (int round = 0; round < 6; round++)
         {
-            // Destroying a proxy on the loop thread can happen while the daemon dispatches through
-            // that proxy's own listener, and the destroy frees the hook the dispatch is walking.
-            var faults = new ConcurrentQueue<string>();
+            PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                "SelfDispose",
+                new() { Name = GraphSession.UniqueName("pwnet_selfdispose") },
+                cts.Token
+            );
 
-            for (int round = 0; round < 6; round++)
+            PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
+            var attempted = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+
+            control.InfoChanged += (_, _) =>
             {
-                PipeWireNode node = await registry
-                    .CreateVirtualSink("SelfDispose")
-                    .WithName(Unique("pwnet_selfdispose"))
-                    .ExecuteAsync(cts.Token);
-
-                PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-                var attempted = new TaskCompletionSource(
-                    TaskCreationOptions.RunContinuationsAsynchronously
-                );
-
-                control.InfoChanged += _ =>
+                try
                 {
-                    try
-                    {
-                        control.Dispose();
-                        attempted.TrySetResult();
-                    }
-                    catch (Exception ex)
-                    {
-                        faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
-                        attempted.TrySetResult();
-                    }
-                };
+                    control.Dispose();
+                    attempted.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    faults.Enqueue($"{ex.GetType().Name}: {ex.Message}");
+                    attempted.TrySetResult();
+                }
+            };
 
-                await control.ReadyAsync(cts.Token);
-                await attempted.Task.WaitAsync(TimeSpan.FromSeconds(15), cts.Token);
+            await attempted.Task.WaitAsync(
+                TimeSpan.FromSeconds(15),
+                TimeProvider.System,
+                cts.Token
+            );
 
-                // Disposing again from a normal thread must be a no-op, not a second teardown.
-                control.Dispose();
+            // Disposing again from a normal thread must be a no-op, not a second teardown.
+            await control.DisposeAsync();
 
-                await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-            }
-
-            Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
-
-            // And the connection still works, which a corrupted listener list would not leave it.
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
-            Assert.IsTrue(registry.Current.Nodes.Length > 0);
+            await registry.DestroyAsync(node.Id, cts.Token);
         }
+
+        Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
+
+        // And the connection still works, which a corrupted listener list would not leave it.
+        await registry.ReadyAsync(cts.Token);
+        Assert.IsNotEmpty(registry.Current.Nodes);
     }
 
     [TestMethod]
@@ -305,20 +296,24 @@ public sealed class ReentrancyTests : PipeWireTestBase
         // no timeout anywhere to break it. There is no correct way to satisfy the request, so the
         // only useful answer is a clear refusal. The wait below is the real assertion: if this ever
         // regresses to a join, the test times out instead of hanging the run for ever.
-        using var cts = new CancellationTokenSource(Budget);
-        (PipeWireContext ctx, PipeWireRegistry registry) = await ConnectAsync(
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-dispose-self",
             cts.Token
         );
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
         var attempted = new TaskCompletionSource<Exception?>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
 
-        void OnAdded(PipeWireNode _)
+        void OnAdded(object? sender, PipeWireNode e)
         {
             if (attempted.Task.IsCompleted)
+            {
                 return;
+            }
 
             try
             {
@@ -334,23 +329,28 @@ public sealed class ReentrancyTests : PipeWireTestBase
         registry.NodeAdded += OnAdded;
         try
         {
-            PipeWireNode node = await registry
-                .CreateVirtualSink("DisposeSelf")
-                .WithName(Unique("pwnet_dispose_self"))
-                .ExecuteAsync(cts.Token);
+            PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                "DisposeSelf",
+                new() { Name = GraphSession.UniqueName("pwnet_dispose_self") },
+                cts.Token
+            );
 
-            Exception? thrown = await attempted.Task.WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+            Exception? thrown = await attempted.Task.WaitAsync(
+                TimeSpan.FromSeconds(20),
+                TimeProvider.System,
+                cts.Token
+            );
 
             Assert.IsInstanceOfType<InvalidOperationException>(
                 thrown,
                 "disposing from the loop thread has to be refused, not attempted"
             );
-            Assert.Contains("loop thread", thrown!.Message, StringComparison.Ordinal);
+            Assert.Contains("its own loop", thrown.Message, StringComparison.Ordinal);
 
             // Refused, so the context is untouched and still works.
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
-            Assert.IsNotNull(registry.Current.GetNode(node.NodeId));
-            await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+            await registry.ReadyAsync(cts.Token);
+            Assert.IsNotNull(registry.Current.GetNode(node.Id));
+            await registry.DestroyAsync(node.Id, cts.Token);
         }
         finally
         {

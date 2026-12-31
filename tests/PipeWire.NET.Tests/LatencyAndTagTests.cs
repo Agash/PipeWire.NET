@@ -1,6 +1,6 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -16,10 +16,10 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class LatencyAndTagTests : PipeWireTestBase
 {
     // ------------------------------------------------------------------ latency
-
     [TestMethod]
     public void AFullLatencyObject_ReadsEveryUnit()
     {
@@ -29,11 +29,11 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             1.5f,
             24,
             72,
-            500_000L,
-            1_500_000L
+            Ns.Time(500_000),
+            Ns.Time(1_500_000)
         );
 
-        PipeWireLatency? read = PipeWireLatency.From(written.ToParameter());
+        var read = PipeWireLatency.From(written.ToParameter());
 
         Assert.AreEqual(written, read, "a latency must survive being written and read back");
     }
@@ -48,23 +48,31 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             SpaParamType.Latency,
             [
                 new SpaPodProperty(
-                    (uint)SpaParamLatency.Direction,
-                    0,
-                    new SpaId((uint)SpaDirection.Input)
+                    SpaParamLatency.Direction,
+                    SpaPodPropFlags.None,
+                    new SpaId(SpaDirection.Input)
                 ),
-                new SpaPodProperty((uint)SpaParamLatency.MinNs, 0, new SpaLong(1_000L)),
-                new SpaPodProperty((uint)SpaParamLatency.MaxNs, 0, new SpaLong(2_000L)),
+                new SpaPodProperty(
+                    SpaParamLatency.MinNs,
+                    SpaPodPropFlags.None,
+                    new SpaLong(1_000L)
+                ),
+                new SpaPodProperty(
+                    SpaParamLatency.MaxNs,
+                    SpaPodPropFlags.None,
+                    new SpaLong(2_000L)
+                ),
             ]
         );
 
-        PipeWireLatency? read = PipeWireLatency.From(partial);
+        var read = PipeWireLatency.From(partial);
 
         Assert.IsNotNull(read);
-        Assert.AreEqual(SpaDirection.Input, read!.Direction);
-        Assert.AreEqual(1_000L, read.MinNs);
-        Assert.AreEqual(2_000L, read.MaxNs);
+        Assert.AreEqual(SpaDirection.Input, read.Direction);
+        Assert.AreEqual(1_000L, read.MinTime.InNs());
+        Assert.AreEqual(2_000L, read.MaxTime.InNs());
         Assert.AreEqual(0f, read.MinQuantum);
-        Assert.AreEqual(0, read.MaxRate);
+        Assert.AreEqual(0, read.MaxSamples);
     }
 
     [TestMethod]
@@ -75,21 +83,24 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
         var props = new SpaObject(
             SpaType.ObjectProps,
             SpaParamType.Props,
-            [new SpaPodProperty(SpaProp.Volume, 0, new SpaFloat(0.5f))]
+            [new SpaPodProperty(SpaProp.Volume, SpaPodPropFlags.None, new SpaFloat(0.5f))]
         );
 
         Assert.IsNull(PipeWireLatency.From(props));
-        Assert.IsNull(PipeWireLatency.From(null));
+        Assert.IsNull(PipeWireLatency.From(param: null));
         Assert.IsNull(PipeWireProcessLatency.From(props));
         Assert.IsNull(PipeWireTag.From(props));
     }
 
     // ------------------------------------------------------------------ process latency
-
     [TestMethod]
     public void AProcessLatency_SurvivesTheRoundTrip()
     {
-        var written = new PipeWireProcessLatency(Quantum: 1f, Rate: 128, Ns: 2_500_000L);
+        var written = new PipeWireProcessLatency(
+            Quantum: 1f,
+            Samples: 128,
+            Time: Ns.Time(2_500_000)
+        );
 
         Assert.AreEqual(written, PipeWireProcessLatency.From(written.ToParameter()));
     }
@@ -103,16 +114,15 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
         var none = new PipeWireProcessLatency();
 
         Assert.AreEqual(0f, none.Quantum);
-        Assert.AreEqual(0, none.Rate);
-        Assert.AreEqual(0L, none.Ns);
+        Assert.AreEqual(0, none.Samples);
+        Assert.AreEqual(TimeSpan.Zero, none.Time);
         Assert.AreEqual(none, PipeWireProcessLatency.From(none.ToParameter()));
 
-        var justNs = new PipeWireProcessLatency(Ns: 5_000_000L);
+        var justNs = new PipeWireProcessLatency(Time: Ns.Time(5_000_000L));
         Assert.AreEqual(justNs, PipeWireProcessLatency.From(justNs.ToParameter()));
     }
 
     // ------------------------------------------------------------------ tags
-
     [TestMethod]
     public void ATag_SurvivesTheRoundTripWithItsOrderIntact()
     {
@@ -127,11 +137,11 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             ]
         );
 
-        PipeWireTag? read = PipeWireTag.From(written.ToParameter());
+        var read = PipeWireTag.From(written.ToParameter());
 
         Assert.IsNotNull(read);
-        Assert.AreEqual(SpaDirection.Output, read!.Direction);
-        CollectionAssert.AreEqual(written.Info, read.Info);
+        Assert.AreEqual(SpaDirection.Output, read.Direction);
+        Assert.AreSequenceEqual(written.Info, read.Info);
     }
 
     [TestMethod]
@@ -144,22 +154,22 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             SpaParamType.Tag,
             [
                 new SpaPodProperty(
-                    (uint)SpaParamTag.Direction,
-                    0,
-                    new SpaId((uint)SpaDirection.Input)
+                    SpaParamTag.Direction,
+                    SpaPodPropFlags.None,
+                    new SpaId(SpaDirection.Input)
                 ),
                 new SpaPodProperty(
-                    (uint)SpaParamTag.Info,
-                    0,
+                    SpaParamTag.Info,
+                    SpaPodPropFlags.None,
                     new SpaStruct([new SpaInt(99), new SpaString("k"), new SpaString("v")])
                 ),
             ]
         );
 
-        PipeWireTag? read = PipeWireTag.From(lying);
+        var read = PipeWireTag.From(lying);
 
         Assert.IsNotNull(read);
-        Assert.HasCount(1, read!.Info);
+        Assert.HasCount(1, read.Info);
         Assert.AreEqual("k", read.Info[0].Key);
         Assert.AreEqual("v", read.Info[0].Value);
     }
@@ -172,8 +182,8 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             SpaParamType.Tag,
             [
                 new SpaPodProperty(
-                    (uint)SpaParamTag.Info,
-                    0,
+                    SpaParamTag.Info,
+                    SpaPodPropFlags.None,
                     new SpaStruct([
                         new SpaInt(2),
                         new SpaString("k"),
@@ -184,10 +194,10 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             ]
         );
 
-        PipeWireTag? read = PipeWireTag.From(truncated);
+        var read = PipeWireTag.From(truncated);
 
         Assert.IsNotNull(read);
-        Assert.HasCount(1, read!.Info);
+        Assert.HasCount(1, read.Info);
     }
 
     [TestMethod]
@@ -195,10 +205,10 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
     {
         var empty = new PipeWireTag(SpaDirection.Input, []);
 
-        PipeWireTag? read = PipeWireTag.From(empty.ToParameter());
+        var read = PipeWireTag.From(empty.ToParameter());
 
         Assert.IsNotNull(read);
-        Assert.IsEmpty(read!.Info);
+        Assert.IsEmpty(read.Info);
     }
 
     [TestMethod]
@@ -211,24 +221,22 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             SpaParamType.Tag,
             [
                 new SpaPodProperty(
-                    (uint)SpaParamTag.Info,
-                    0,
+                    SpaParamTag.Info,
+                    SpaPodPropFlags.None,
                     new SpaStruct([new SpaString("k"), new SpaString("v")])
                 ),
             ]
         );
 
-        PipeWireTag? read = PipeWireTag.From(noCount);
+        var read = PipeWireTag.From(noCount);
 
         Assert.IsNotNull(read);
-        Assert.HasCount(1, read!.Info);
+        Assert.HasCount(1, read.Info);
         Assert.AreEqual("k", read.Info[0].Key);
     }
 
     // ------------------------------------------------------------------ live session
-
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
     public async Task ALiveAdapterNode_AnswersLatencyAndTagQueries()
@@ -238,23 +246,27 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
         // all, and writes are the follower's business (a null sink refuses them). What is under
         // test is this library's half: reads surface as null, refusals as errors carrying the
         // daemon's code, and neither hangs the round-trip.
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-latency-live",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
-        PipeWireNode node = await registry
-            .CreateVirtualSink("LatencyLive")
-            .WithName($"pwnet_lat_{Environment.ProcessId}_{Random.Shared.Next():x}")
-            .ExecuteAsync(cts.Token);
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "LatencyLive",
+            new()
+            {
+                Name = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_lat_{Environment.ProcessId}_{Random.Shared.Next():x}"
+                ),
+            },
+            cts.Token
+        );
 
-        await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-        await control.ReadyAsync(cts.Token);
+        await using PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
 
         Assert.IsNull(
             await control.GetProcessLatencyAsync(cts.Token),
@@ -274,28 +286,28 @@ public sealed class LatencyAndTagTests : PipeWireTestBase
             tags = [];
         }
 
-        Console.Error.WriteLine($"tags: {tags.Length}");
+        TestContext.WriteLine($"tags: {tags.Length}");
 
         PipeWireException latencyRefused =
             await Assert.ThrowsExactlyAsync<PipeWireRequestRefusedException>(() =>
                 control.SetProcessLatencyAsync(new PipeWireProcessLatency(Quantum: 128f), cts.Token)
             );
-        Assert.IsTrue(latencyRefused.Result < 0, "a refusal must carry the daemon's code");
-        Console.Error.WriteLine($"process latency write refused: {latencyRefused.Message}");
+        Assert.IsLessThan(0, latencyRefused.Result, "a refusal must carry the daemon's code");
+        TestContext.WriteLine($"process latency write refused: {latencyRefused.Message}");
 
         PipeWireException tagRefused =
             await Assert.ThrowsExactlyAsync<PipeWireRequestRefusedException>(() =>
                 control.SetTagAsync(
                     new PipeWireTag(
                         SpaDirection.Output,
-                        ImmutableArray.Create(new KeyValuePair<string, string>("pwnet", "live"))
+                        [new KeyValuePair<string, string>("pwnet", "live")]
                     ),
                     cts.Token
                 )
             );
-        Assert.IsTrue(tagRefused.Result < 0, "a refusal must carry the daemon's code");
-        Console.Error.WriteLine($"tag write refused: {tagRefused.Message}");
+        Assert.IsLessThan(0, tagRefused.Result, "a refusal must carry the daemon's code");
+        TestContext.WriteLine($"tag write refused: {tagRefused.Message}");
 
-        await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+        await registry.DestroyAsync(node.Id, cts.Token);
     }
 }

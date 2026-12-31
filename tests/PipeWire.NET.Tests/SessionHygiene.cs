@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -13,27 +12,19 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public static class SessionHygiene
 {
     /// <summary>The pen harness names its keys after itself rather than after the suite.</summary>
-    private static readonly string[] TestKeyPrefixes = ["pwnet.", "pen."];
-
-    private static bool IsOurs(string key)
-    {
-        foreach (string prefix in TestKeyPrefixes)
-        {
-            if (key.StartsWith(prefix, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
-    }
+    private static readonly string[] _testKeyPrefixes = ["pwnet.", "pen."];
 
     [AssemblyCleanup]
     public static async Task RemoveOurMetadataKeysAsync()
     {
         if (!OperatingSystem.IsLinux())
+        {
             return;
+        }
 
         // Nothing to clean after a run that never had a daemon, and connecting only to find that
         // out costs the whole 30-second budget on a host that has none. The unit leg runs here too.
@@ -45,36 +36,36 @@ public static class SessionHygiene
             return;
         }
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30), TimeProvider.System);
         try
         {
-            await using var ctx = new PipeWireContext(
+            await using GraphSession ctxSession = await GraphSession.ConnectAsync(
                 "pwnet-hygiene",
-                ConsoleTestLoggerFactory.Instance
+                cts.Token
             );
-            await ctx.StartAsync(cts.Token);
-            await using var registry = new PipeWireRegistry(ctx);
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
+            PipeWireRegistry registry = ctxSession.Registry;
 
-            PipeWireMetadataProxy? store = registry.BindMetadata("default");
+            PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cts.Token);
             if (store is null)
+            {
                 return;
+            }
 
             await using (store)
             {
-                await store.ReadyAsync(cts.Token);
-
                 foreach (PipeWireMetadataEntry entry in store.Entries)
                 {
                     if (!IsOurs(entry.Key))
+                    {
                         continue;
+                    }
 
                     // A null value is the removal. One key failing to clear must not stop the rest.
                     try
                     {
                         await store.SetAsync(
                             entry.Key,
-                            null,
+                            value: null,
                             subject: entry.Subject,
                             cancellationToken: cts.Token
                         );
@@ -94,5 +85,18 @@ public static class SessionHygiene
         {
             // No daemon, or no permission to reach the store. Neither is a test failure.
         }
+    }
+
+    private static bool IsOurs(string key)
+    {
+        foreach (string prefix in _testKeyPrefixes)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

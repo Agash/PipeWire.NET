@@ -1,16 +1,12 @@
-﻿<Project>
+<Project>
   <PropertyGroup>
-    <!-- Reproducibility is delegated to DotNet.ReproducibleBuilds rather than restated here.
-         It sets DebugType to embedded (so the portable PDB with its Source Link map travels
-         inside the assembly and no symbol package is needed), turns on
-         ContinuousIntegrationBuild for every CI provider it recognises, and publishes the
-         repository URL, branch and commit into the nuspec. Source Link itself ships in the
-         SDK. Deterministic is already the SDK default. -->
-    <!-- Pinned, not "latest". global.json rolls forward to a newer feature band, and "latest"
-         would then quietly compile against a different language version on a machine that has one.
-         Raise this deliberately. -->
-    <LangVersion>15.0</LangVersion>
-    <!-- net10.0 also builds with the .NET 10 SDK, whose newest language version is 14. -->
+    <!-- Reproducibility is delegated to DotNet.ReproducibleBuilds rather than restated here: it
+         embeds the portable PDB with its Source Link map, sets ContinuousIntegrationBuild on CI,
+         and publishes the repository URL, branch and commit into the nuspec. -->
+    <!-- C# 15 with its memory safety rules, which are a preview feature: every unsafe operation is marked where it
+         happens. net10.0 also builds with the .NET 10 SDK, whose language is C# 14, so the sources keep to what both
+         take: unsafe blocks, and the unsafe modifier on members with a pointer in their signature. -->
+    <LangVersion>preview</LangVersion>
     <LangVersion Condition="'$(TargetFramework)' == 'net10.0'">14.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -24,5 +20,17 @@
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/Agash/PipeWire.NET</RepositoryUrl>
     <PackageProjectUrl>https://github.com/Agash/PipeWire.NET</PackageProjectUrl>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditLevel>low</NuGetAuditLevel>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <EnableStrictModeForCompatibleFrameworksInPackage>true</EnableStrictModeForCompatibleFrameworksInPackage>
+    <EnableStrictModeForCompatibleTfms>true</EnableStrictModeForCompatibleTfms>
+    <ApiCompatEnableRuleAttributesMustMatch>true</ApiCompatEnableRuleAttributesMustMatch>
+    <ApiCompatEnableRuleCannotChangeParameterName>true</ApiCompatEnableRuleCannotChangeParameterName>
+    <MinVerTagPrefix>v</MinVerTagPrefix>
   </PropertyGroup>
 </Project>

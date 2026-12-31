@@ -1,7 +1,8 @@
+#pragma warning disable CA1031 // Whatever is thrown is what the test reports.
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -25,36 +26,12 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class MultiClientHarmonyTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(90);
-
-    private sealed class Client : IAsyncDisposable
-    {
-        public required PipeWireContext Context { get; init; }
-        public required PipeWireRegistry Registry { get; init; }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Registry.DisposeAsync();
-            await Context.DisposeAsync();
-        }
-    }
-
-    private static async Task<Client> ConnectAsync(string name, CancellationToken cancellationToken)
-    {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return new Client { Context = context, Registry = registry };
-    }
-
-    private static string Unique(string prefix) =>
-        $"{prefix}_{Environment.ProcessId}_{Random.Shared.Next():x}";
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(90);
 
     [TestMethod]
     public async Task EightContextsInOneProcess_AllConvergeOnTheSameGraph()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // One process holding eight connections is not exotic - a host application, its plugins and
         // its UI can each end up with their own. They share a loader and a process heap but nothing
@@ -62,7 +39,14 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         Client[] clients =
         [
             .. await Task.WhenAll(
-                Enumerable.Range(0, 8).Select(i => ConnectAsync($"pwnet-harmony-{i}", cts.Token))
+                Enumerable
+                    .Range(0, 8)
+                    .Select(i =>
+                        ConnectAsync(
+                            string.Create(CultureInfo.InvariantCulture, $"pwnet-harmony-{i}"),
+                            cts.Token
+                        )
+                    )
             ),
         ];
 
@@ -70,14 +54,16 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         {
             // A node created through one of them has to become visible to all of them, by id.
             PipeWireNode node = await clients[0]
-                .Registry.CreateVirtualSink("Harmony")
-                .WithName(Unique("pwnet_harmony"))
-                .ExecuteAsync(cts.Token);
+                .Registry.CreateVirtualSinkAsync(
+                    "Harmony",
+                    new() { Name = GraphSession.UniqueName("pwnet_harmony") },
+                    cts.Token
+                );
 
             foreach (Client c in clients)
             {
                 bool saw = await c
-                    .Registry.WaitUntilAsync(g => g.GetNode(node.NodeId) is not null, cts.Token)
+                    .Registry.WaitUntilAsync(g => g.GetNode(node.Id) is not null, cts.Token)
                     .Within(TimeSpan.FromSeconds(10), cts.Token);
 
                 Assert.IsTrue(saw, "a node created by one client was never seen by another");
@@ -85,16 +71,15 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
 
             // And every one of them must be able to bind and drive it at the same time: eight
             // proxies to one global, eight independent parameter caches.
-            PipeWireNodeProxy[] controls =
-            [
-                .. clients.Select(c => c.Registry.BindNode(node.NodeId)),
-            ];
+            PipeWireNodeProxy[] controls = await Task.WhenAll(
+                clients.Select(c => c.Registry.BindAsync(node, cts.Token))
+            );
             try
             {
-                await Task.WhenAll(controls.Select(c => c.ReadyAsync(cts.Token)));
-
                 for (int i = 0; i < controls.Length; i++)
+                {
                     await controls[i].SetVolumeAsync(0.1f + (i * 0.1f), cts.Token);
+                }
 
                 // The last write wins and everyone must agree on which that was, rather than each
                 // believing whatever it wrote itself.
@@ -113,17 +98,19 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             finally
             {
                 foreach (PipeWireNodeProxy c in controls)
+                {
                     await c.DisposeAsync();
+                }
             }
 
-            await clients[0].Registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+            await clients[0].Registry.DestroyAsync(node.Id, cts.Token);
 
             // Removal has to propagate as reliably as creation; a client that keeps a destroyed node
             // in its snapshot hands out ids that fail on the next bind.
             foreach (Client c in clients)
             {
                 bool gone = await c
-                    .Registry.WaitUntilAsync(g => g.GetNode(node.NodeId) is null, cts.Token)
+                    .Registry.WaitUntilAsync(g => g.GetNode(node.Id) is null, cts.Token)
                     .Within(TimeSpan.FromSeconds(10), cts.Token);
 
                 Assert.IsTrue(gone, "a removed node stayed in another client's snapshot");
@@ -132,7 +119,9 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         finally
         {
             foreach (Client c in clients)
+            {
                 await c.DisposeAsync();
+            }
         }
     }
 
@@ -140,34 +129,34 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
     public async Task TwoOfOurClientsAndPwCliFightingOverOneVolume_EndUpAgreeing()
     {
         PwTools.Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using Client a = await ConnectAsync("pwnet-fight-a", cts.Token);
         await using Client b = await ConnectAsync("pwnet-fight-b", cts.Token);
 
-        PipeWireNode node = await a
-            .Registry.CreateVirtualSink("Contended")
-            .WithName(Unique("pwnet_contended"))
-            .ExecuteAsync(cts.Token);
+        PipeWireNode node = await a.Registry.CreateVirtualSinkAsync(
+            "Contended",
+            new() { Name = GraphSession.UniqueName("pwnet_contended") },
+            cts.Token
+        );
 
         // b is a separate connection and learns about a's new node from the daemon, so it has to
         // be waited for: binding is against the caller's own snapshot, and on a loaded machine
         // b's has not caught up by the time the create returns on a.
         bool visibleToB = await b
-            .Registry.WaitUntilAsync(g => g.GetNode(node.NodeId) is not null, cts.Token)
+            .Registry.WaitUntilAsync(g => g.GetNode(node.Id) is not null, cts.Token)
             .Within(TimeSpan.FromSeconds(10), cts.Token);
         Assert.IsTrue(visibleToB, "the second client never saw the contended node");
 
-        await using PipeWireNodeProxy ca = a.Registry.BindNode(node.NodeId);
-        await using PipeWireNodeProxy cb = b.Registry.BindNode(node.NodeId);
-        await Task.WhenAll(ca.ReadyAsync(cts.Token), cb.ReadyAsync(cts.Token));
+        await using PipeWireNodeProxy ca = await a.Registry.BindAsync(node, cts.Token);
+        await using PipeWireNodeProxy cb = await b.Registry.BindAsync(node, cts.Token);
 
         // Three writers with no coordination between them. The library makes no ordering promise
         // here and cannot - what it must not do is end in a state where its two caches disagree
         // with each other or with the daemon.
         var faults = new ConcurrentQueue<string>();
 
-        Task writerA = Task.Run(
+        var writerA = Task.Run(
             async () =>
             {
                 for (int i = 0; i < 40; i++)
@@ -186,7 +175,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             cts.Token
         );
 
-        Task writerB = Task.Run(
+        var writerB = Task.Run(
             async () =>
             {
                 for (int i = 0; i < 40; i++)
@@ -205,17 +194,19 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             cts.Token
         );
 
-        Task writerCli = Task.Run(
+        var writerCli = Task.Run(
             async () =>
             {
                 for (int i = 0; i < 12; i++)
-                    await PwTools.SetNodeVolumeAsync(node.NodeId, 0.90f, cts.Token);
+                {
+                    await PwTools.SetNodeVolumeAsync(node.Id, 0.90f, cts.Token);
+                }
             },
             cts.Token
         );
 
         await Task.WhenAll(writerA, writerB, writerCli)
-            .WaitAsync(TimeSpan.FromSeconds(60), cts.Token);
+            .WaitAsync(TimeSpan.FromSeconds(60), TimeProvider.System, cts.Token);
         Assert.IsTrue(faults.IsEmpty, string.Join("; ", faults));
 
         // Now nobody is writing. One more write settles the argument, and both caches have to report
@@ -226,7 +217,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         static bool Agree((float? A, float? B) v) =>
             v.A is not null && v.B is not null && Math.Abs(v.A.Value - v.B.Value) < 0.001f;
         bool converged = Agree(
-            await new PipeWireParameterObject[] { ca, cb }.SettleAsync(
+            await new PipeWireParameterProxy[] { ca, cb }.SettleAsync(
                 SpaParamType.Props,
                 async ct => (await ca.GetVolumeAsync(ct), await cb.GetVolumeAsync(ct)),
                 Agree,
@@ -240,34 +231,36 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             "two clients did not agree on the volume after the writes stopped"
         );
 
-        await a.Registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+        await a.Registry.DestroyAsync(node.Id, cts.Token);
     }
 
     [TestMethod]
     public async Task MetadataWrittenByEveryKindOfClient_ReachesEveryOtherOne()
     {
         PwTools.Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using Client a = await ConnectAsync("pwnet-meta-a", cts.Token);
         await using Client b = await ConnectAsync("pwnet-meta-b", cts.Token);
 
-        PipeWireMetadataProxy? sa = a.Registry.BindMetadata("default");
-        PipeWireMetadataProxy? sb = b.Registry.BindMetadata("default");
+        PipeWireMetadataProxy? sa = await a.Registry.BindMetadataAsync("default", cts.Token);
+        PipeWireMetadataProxy? sb = await b.Registry.BindMetadataAsync("default", cts.Token);
         if (sa is null || sb is null)
+        {
             Assert.Inconclusive("no default metadata store on this session.");
+        }
 
         await using (sa)
         await using (sb)
         {
-            await Task.WhenAll(sa.ReadyAsync(cts.Token), sb.ReadyAsync(cts.Token));
-
-            string key = Unique("pwnet.harmony");
+            string key = GraphSession.UniqueName("pwnet.harmony");
             var seenByB = new ConcurrentQueue<string?>();
             sb.EntryChanged += (_, e) =>
             {
                 if (string.Equals(e.Key, key, StringComparison.Ordinal))
+                {
                     seenByB.Enqueue(e.Value);
+                }
             };
 
             // Our client writes; the other one must see it. Waited on the change event rather than
@@ -308,8 +301,9 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
 
             // The event has to have fired too, not just the cache updated: an application that only
             // listens would otherwise never learn of the change.
-            Assert.IsTrue(
-                seenByB.Contains("from-pw-metadata"),
+            Assert.Contains(
+                "from-pw-metadata",
+                seenByB,
                 "the external write updated the cache but raised no event"
             );
 
@@ -323,13 +317,15 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
                     async () =>
                     {
                         for (int i = 0; i < 30; i++)
+                        {
                             await sa.SetAsync(
                                 key,
-                                $"a-{i}",
+                                string.Create(CultureInfo.InvariantCulture, $"a-{i}"),
                                 "Spa:String",
                                 PipeWireMetadataProxy.SubjectCore,
                                 cts.Token
                             );
+                        }
                     },
                     cts.Token
                 ),
@@ -337,13 +333,15 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
                     async () =>
                     {
                         for (int i = 0; i < 30; i++)
+                        {
                             await sb.SetAsync(
                                 key,
-                                $"b-{i}",
+                                string.Create(CultureInfo.InvariantCulture, $"b-{i}"),
                                 "Spa:String",
                                 PipeWireMetadataProxy.SubjectCore,
                                 cts.Token
                             );
+                        }
                     },
                     cts.Token
                 )
@@ -362,7 +360,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
 
             await sa.SetAsync(
                 key,
-                null,
+                value: null,
                 "Spa:String",
                 PipeWireMetadataProxy.SubjectCore,
                 cts.Token
@@ -376,13 +374,13 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
     {
         GstTestSource.RequireGStreamer();
         PwTools.Require();
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // Every part is a separate client of the daemon.
         await using Client dsp = await ConnectAsync("pwnet-chain-dsp", cts.Token);
         await using Client observer = await ConnectAsync("pwnet-chain-observer", cts.Token);
 
-        string sourceName = Unique("pwnet_chain_src");
+        string sourceName = GraphSession.UniqueName("pwnet_chain_src");
         await using GstTestSource producer = await GstTestSource.StartAsync(
             dsp.Context,
             sourceName,
@@ -391,17 +389,16 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         );
 
         var cycles = new Tally();
-        string dspName = Unique("pwnet_chain_dsp");
-        await using PipeWireFilter filter = PipeWireFilter.Create(dsp.Context, dspName);
-        filter.ProcessCallback = (_, _, in _) => cycles.Increment();
+        string dspName = GraphSession.UniqueName("pwnet_chain_dsp");
+        await using var filter = new PipeWireFilter(dsp.Context, dspName);
+        filter.ProcessCallback = (_, _) => cycles.Increment();
 
-        filter.AddAudioPort(PipeWirePortDirection.In, "in-l");
-        filter.AddAudioPort(PipeWirePortDirection.In, "in-r");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "out-l");
-        filter.AddAudioPort(PipeWirePortDirection.Out, "out-r");
+        filter.AddAudioPort(SpaDirection.Input, "in-l");
+        filter.AddAudioPort(SpaDirection.Input, "in-r");
+        filter.AddAudioPort(SpaDirection.Output, "out-l");
+        filter.AddAudioPort(SpaDirection.Output, "out-r");
 
-        await filter.ConnectAsync(cancellationToken: cts.Token);
-        uint filterNodeId = await filter.WaitForNodeIdAsync(cts.Token);
+        uint filterNodeId = await filter.ConnectAsync(cancellationToken: cts.Token);
 
         // The observer - a completely separate connection - must see both of them, without either
         // having told it anything.
@@ -436,14 +433,14 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             srcPorts =
             [
                 .. g.GetPortsForNode(producer.NodeId)
-                    .Where(p => p.PortDirection == PipeWirePortDirection.Out && !p.IsMonitor)
-                    .OrderBy(p => p.PortName, StringComparer.Ordinal),
+                    .Where(p => p.Direction == SpaDirection.Output && !p.IsMonitor)
+                    .OrderBy(p => p.Name, StringComparer.Ordinal),
             ];
             dspPorts =
             [
                 .. g.GetPortsForNode(filterNodeId)
-                    .Where(p => p.PortDirection == PipeWirePortDirection.In)
-                    .OrderBy(p => p.PortName, StringComparer.Ordinal),
+                    .Where(p => p.Direction == SpaDirection.Input)
+                    .OrderBy(p => p.Name, StringComparer.Ordinal),
             ];
 
             return srcPorts.Length >= 2 && dspPorts.Length >= 2;
@@ -463,8 +460,8 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         for (int i = 0; i < 2; i++)
         {
             await PwTools.LinkAsync(
-                srcPorts[i].PortId.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                dspPorts[i].PortId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                srcPorts[i].Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                dspPorts[i].Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 cts.Token
             );
         }
@@ -485,8 +482,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
                         .Range(0, 2)
                         .All(i =>
                             g.Links.Any(l =>
-                                l.OutputPortId == srcPorts[i].PortId
-                                && l.InputPortId == dspPorts[i].PortId
+                                l.OutputPortId == srcPorts[i].Id && l.InputPortId == dspPorts[i].Id
                             )
                         ),
                 cts.Token
@@ -494,9 +490,10 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             .Within(TimeSpan.FromSeconds(20), cts.Token);
         List<(uint Link, uint Output, uint Input)> theirs = await PwTools.ListLinksAsync(cts.Token);
         ImmutableArray<PipeWireLink> ours = observer.Registry.Current.Links;
-        CollectionAssert.AreEquivalent(
-            theirs.Select(l => l.Link).ToList(),
-            ours.Select(l => l.LinkId).ToList(),
+        Assert.AreSequenceEqual(
+            [.. theirs.Select(l => l.Link)],
+            [.. ours.Select(l => l.Id)],
+            Microsoft.VisualStudio.TestTools.UnitTesting.SequenceOrder.InAnyOrder,
             "an observing client's link list did not match pw-link's"
         );
     }
@@ -504,7 +501,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
     [TestMethod]
     public async Task ClientsJoiningAndLeavingWhileTheGraphChurns_NeverMissTheFinalState()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // Connections opening and closing while the graph is being rebuilt underneath them. A client
         // that enumerates during a churn can legitimately see a torn-looking graph; what it must not
@@ -519,33 +516,35 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             cts.Token
         );
 
-        Task churn = Task.Run(
+        var churn = Task.Run(
             async () =>
             {
                 try
                 {
                     while (!linked.Token.IsCancellationRequested)
                     {
-                        PipeWireNode n = await churner
-                            .Registry.CreateVirtualSink("Churn")
-                            .WithName(Unique("pwnet_churn"))
-                            .ExecuteAsync(linked.Token);
+                        PipeWireNode n = await churner.Registry.CreateVirtualSinkAsync(
+                            "Churn",
+                            new() { Name = GraphSession.UniqueName("pwnet_churn") },
+                            linked.Token
+                        );
 
-                        created.Add(n.NodeId);
+                        created.Add(n.Id);
                         try
                         {
                             // Paced churn: each node lives a moment before it goes.
-                            await Task.Delay(30, linked.Token);
+                            await Task.Delay(
+                                TimeSpan.FromMilliseconds(30),
+                                TimeProvider.System,
+                                linked.Token
+                            );
                         }
                         finally
                         {
                             // Uncancellable, and in a finally: cancellation lands between the create and
                             // the remove often enough that a cancellable removal strands a node, which
                             // the assertion after the churn then reads as the graph having gone stale.
-                            await churner.Registry.DestroyGlobalAsync(
-                                n.NodeId,
-                                CancellationToken.None
-                            );
+                            await churner.Registry.DestroyAsync(n.Id, CancellationToken.None);
                         }
                     }
                 }
@@ -566,14 +565,19 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
             try
             {
                 await using Client transient = await ConnectAsync(
-                    $"pwnet-transient-{round}",
+                    string.Create(CultureInfo.InvariantCulture, $"pwnet-transient-{round}"),
                     cts.Token
                 );
-                Assert.IsTrue(transient.Registry.Current.Version > 0);
+                Assert.IsGreaterThan(0, transient.Registry.Current.Version);
             }
             catch (Exception ex)
             {
-                faults.Enqueue($"transient {round}: {ex.GetType().Name}: {ex.Message}");
+                faults.Enqueue(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"transient {round}: {ex.GetType().Name}: {ex.Message}"
+                    )
+                );
             }
         }
 
@@ -598,7 +602,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
     [TestMethod]
     public async Task OneClientDyingWithWorkInFlight_LeavesTheOthersHealthy()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using Client survivor = await ConnectAsync("pwnet-survivor", cts.Token);
 
@@ -609,17 +613,20 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
 
         for (int round = 0; round < 6; round++)
         {
-            Client doomed = await ConnectAsync($"pwnet-doomed-{round}", cts.Token);
+            Client doomed = await ConnectAsync(
+                string.Create(CultureInfo.InvariantCulture, $"pwnet-doomed-{round}"),
+                cts.Token
+            );
 
-            PipeWireNode n = await doomed
-                .Registry.CreateVirtualSink("Doomed")
-                .WithName(Unique("pwnet_doomed"))
-                .ExecuteAsync(cts.Token);
+            PipeWireNode n = await doomed.Registry.CreateVirtualSinkAsync(
+                "Doomed",
+                new() { Name = GraphSession.UniqueName("pwnet_doomed") },
+                cts.Token
+            );
 
-            abandoned.Add(n.NodeId);
+            abandoned.Add(n.Id);
 
-            PipeWireNodeProxy control = doomed.Registry.BindNode(n.NodeId);
-            await control.ReadyAsync(cts.Token);
+            PipeWireNodeProxy control = await doomed.Registry.BindAsync(n, cts.Token);
 
             // Disposed out from under an outstanding read, with the node never removed.
             Task<float?> reading = control.GetVolumeAsync(cts.Token);
@@ -627,7 +634,7 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
 
             try
             {
-                await reading.WaitAsync(TimeSpan.FromSeconds(15), cts.Token);
+                await reading.WaitAsync(TimeSpan.FromSeconds(15), TimeProvider.System, cts.Token);
             }
             catch (ObjectDisposedException)
             { /* the expected outcome. */
@@ -647,22 +654,43 @@ public sealed class MultiClientHarmonyTests : PipeWireTestBase
         Assert.IsTrue(
             await survivor
                 .Registry.WaitUntilAsync(
-                    g => !abandoned.Any(id => g.GetNode(id) is not null),
+                    g => !abandoned.Exists(id => g.GetNode(id) is not null),
                     cts.Token
                 )
                 .Within(TimeSpan.FromSeconds(25), cts.Token),
             "nodes owned by clients that went away stayed in the surviving client's graph"
         );
 
-        PipeWireNode fresh = await survivor
-            .Registry.CreateVirtualSink("Survivor")
-            .WithName(Unique("pwnet_survivor"))
-            .ExecuteAsync(cts.Token);
+        PipeWireNode fresh = await survivor.Registry.CreateVirtualSinkAsync(
+            "Survivor",
+            new() { Name = GraphSession.UniqueName("pwnet_survivor") },
+            cts.Token
+        );
 
-        await using PipeWireNodeProxy c = survivor.Registry.BindNode(fresh.NodeId);
-        await c.ReadyAsync(cts.Token);
+        await using PipeWireNodeProxy c = await survivor.Registry.BindAsync(fresh, cts.Token);
         Assert.IsNotNull(await c.GetVolumeAsync(cts.Token));
 
-        await survivor.Registry.DestroyGlobalAsync(fresh.NodeId, cts.Token);
+        await survivor.Registry.DestroyAsync(fresh.Id, cts.Token);
+    }
+
+    private static async Task<Client> ConnectAsync(string name, CancellationToken cancellationToken)
+    {
+        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
+        await context.StartAsync(cancellationToken);
+        var registry = new PipeWireRegistry(context);
+        await registry.ReadyAsync(cancellationToken);
+        return new Client { Context = context, Registry = registry };
+    }
+
+    private sealed class Client : IAsyncDisposable
+    {
+        public required PipeWireContext Context { get; init; }
+        public required PipeWireRegistry Registry { get; init; }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Registry.DisposeAsync();
+            await Context.DisposeAsync();
+        }
     }
 }

@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Interop;
 using PipeWire.NET.Media;
 
@@ -30,12 +30,6 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class DrmSyncobjTests
 {
-    private static void RequireSyncobjs()
-    {
-        if (!DrmSyncobj.IsAvailable)
-            Assert.Inconclusive("no render node whose driver supports timeline syncobjs.");
-    }
-
     [TestMethod]
     public void ATimeline_IsReachedOnlyOnceItsPointIsSignalled()
     {
@@ -43,13 +37,13 @@ public sealed class DrmSyncobjTests
 
         (uint handle, int fd) = DrmSyncobj.Create();
         Assert.AreNotEqual(0u, handle, "no timeline could be created");
-        Assert.IsTrue(fd >= 0, "the timeline was not exported as a descriptor");
+        Assert.IsGreaterThanOrEqualTo(0, fd, "the timeline was not exported as a descriptor");
 
         try
         {
-            long start = Environment.TickCount64;
+            long start = TimeProvider.System.GetTimestamp();
             SyncWait early = DrmSyncobj.Wait(handle, 5, TimeSpan.FromMilliseconds(200));
-            long elapsed = Environment.TickCount64 - start;
+            TimeSpan elapsed = TimeProvider.System.GetElapsedTime(start);
 
             Assert.AreEqual(
                 SyncWaitOutcome.TimedOut,
@@ -57,9 +51,13 @@ public sealed class DrmSyncobjTests
                 "an unsignalled point was not waited for"
             );
             Assert.AreEqual(NativeLibc.ETIME, early.Errno);
-            Assert.IsTrue(
-                elapsed >= 150,
-                $"the wait gave up after {elapsed}ms of a 200ms deadline - the deadline is not absolute CLOCK_MONOTONIC"
+            Assert.IsGreaterThanOrEqualTo(
+                TimeSpan.FromMilliseconds(150),
+                elapsed,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the wait gave up after {elapsed.TotalMilliseconds:F0}ms of a 200ms deadline - the deadline is not absolute CLOCK_MONOTONIC"
+                )
             );
 
             Assert.IsTrue(DrmSyncobj.Signal(handle, 5), "the signal was refused");
@@ -138,7 +136,7 @@ public sealed class DrmSyncobjTests
         (uint handle, int fd) = DrmSyncobj.Create();
         try
         {
-            SyncRelease release = SyncRelease.For(fd, 7);
+            var release = SyncRelease.For(fd, 7);
             Assert.IsTrue(release.IsPending, "no release was promised on a syncobj");
             Assert.IsTrue(release.Signal(), "the release signal was refused");
 
@@ -174,6 +172,14 @@ public sealed class DrmSyncobjTests
         finally
         {
             Descriptors.CloseDescriptor(fd);
+        }
+    }
+
+    private static void RequireSyncobjs()
+    {
+        if (!DrmSyncobj.IsAvailable)
+        {
+            Assert.Inconclusive("no render node whose driver supports timeline syncobjs.");
         }
     }
 }

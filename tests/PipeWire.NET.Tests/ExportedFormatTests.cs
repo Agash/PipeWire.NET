@@ -1,6 +1,4 @@
-using System.Collections.Immutable;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Spa;
 
@@ -16,34 +14,13 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class ExportedFormatTests
 {
-    private static SpaPodProperty Prop(SpaKey key, SpaValue value) =>
-        new(key, SpaPodPropFlags.None, value);
-
-    /// <summary>The format audioadapter's configure_format sets on a mono F32 follower, as it logged it.</summary>
-    private static byte[] AdapterFormat(params SpaPodProperty[] extra)
-    {
-        var props = new List<SpaPodProperty>
-        {
-            Prop(SpaFormat.MediaType, new SpaId((uint)SpaMediaType.Audio)),
-            Prop(SpaFormat.MediaSubtype, new SpaId((uint)SpaMediaSubtype.Raw)),
-            Prop(SpaFormat.AudioFormat, new SpaId((uint)SpaAudioFormat.F32Le)),
-            Prop(SpaFormat.AudioRate, new SpaInt(48000)),
-            Prop(SpaFormat.AudioChannels, new SpaInt(1)),
-            Prop(
-                SpaFormat.AudioPosition,
-                new SpaArray(SpaType.Id, [new SpaId((uint)SpaAudioChannel.Mono)])
-            ),
-        };
-        props.AddRange(extra);
-        return SpaPod.ToBytes(new SpaObject(SpaType.ObjectFormat, SpaParamType.Format, [.. props]));
-    }
-
     [TestMethod]
     public void TheFormatTheAdapterSets_IsAccepted()
     {
-        PipeWireExportedFormat? settled = PipeWireExportedFormat.FromPod(AdapterFormat());
+        var settled = PipeWireExportedFormat.From(AdapterFormat());
 
         Assert.IsNotNull(settled, "the format the audio adapter sets on its follower was refused");
         Assert.AreEqual(48000, settled.Rate);
@@ -56,7 +33,7 @@ public sealed class ExportedFormatTests
     {
         // The daemon sends settled formats with each value in a None choice, which spa_pod_parser
         // unwraps; a parser that did not would refuse every format the graph settles.
-        byte[] pod = SpaPod.ToBytes(
+        SpaObject pod = Wire.Cross(
             new SpaObject(
                 SpaType.ObjectFormat,
                 SpaParamType.Format,
@@ -66,7 +43,7 @@ public sealed class ExportedFormatTests
                         new SpaChoice(
                             SpaChoiceType.None,
                             SpaType.Id,
-                            [new SpaId((uint)SpaMediaType.Audio)]
+                            [new SpaId(SpaMediaType.Audio)]
                         )
                     ),
                     Prop(
@@ -74,7 +51,7 @@ public sealed class ExportedFormatTests
                         new SpaChoice(
                             SpaChoiceType.None,
                             SpaType.Id,
-                            [new SpaId((uint)SpaMediaSubtype.Raw)]
+                            [new SpaId(SpaMediaSubtype.Raw)]
                         )
                     ),
                     Prop(
@@ -82,7 +59,7 @@ public sealed class ExportedFormatTests
                         new SpaChoice(
                             SpaChoiceType.None,
                             SpaType.Id,
-                            [new SpaId((uint)SpaAudioFormat.S16Le)]
+                            [new SpaId(SpaAudioFormat.S16Le)]
                         )
                     ),
                     Prop(
@@ -97,7 +74,7 @@ public sealed class ExportedFormatTests
             )
         );
 
-        PipeWireExportedFormat? settled = PipeWireExportedFormat.FromPod(pod);
+        var settled = PipeWireExportedFormat.From(pod);
 
         Assert.IsNotNull(settled);
         Assert.AreEqual(4, settled.BytesPerFrame);
@@ -122,17 +99,17 @@ public sealed class ExportedFormatTests
                 SpaType.ObjectFormat,
                 SpaParamType.Format,
                 [
-                    Prop(SpaFormat.MediaType, new SpaId((uint)SpaMediaType.Audio)),
-                    Prop(SpaFormat.MediaSubtype, new SpaId((uint)SpaMediaSubtype.Raw)),
+                    Prop(SpaFormat.MediaType, new SpaId(SpaMediaType.Audio)),
+                    Prop(SpaFormat.MediaSubtype, new SpaId(SpaMediaSubtype.Raw)),
                     Prop(
                         SpaFormat.AudioFormat,
                         new SpaChoice(
                             SpaChoiceType.Enum,
                             SpaType.Id,
                             [
-                                new SpaId((uint)SpaAudioFormat.F32Le),
-                                new SpaId((uint)SpaAudioFormat.F32Le),
-                                new SpaId((uint)SpaAudioFormat.S16Le),
+                                new SpaId(SpaAudioFormat.F32Le),
+                                new SpaId(SpaAudioFormat.F32Le),
+                                new SpaId(SpaAudioFormat.S16Le),
                             ]
                         )
                     ),
@@ -158,12 +135,63 @@ public sealed class ExportedFormatTests
 
         FixateInPlace(pod);
 
-        PipeWireExportedFormat? settled = PipeWireExportedFormat.FromPod(pod);
+        var settled = PipeWireExportedFormat.From(Parse(pod));
 
         Assert.IsNotNull(settled, "a format fixated the way spa_pod_fixate leaves it was refused");
         Assert.AreEqual(48000, settled.Rate);
         Assert.AreEqual(1, settled.Channels);
         Assert.AreEqual(4, settled.BytesPerFrame);
+    }
+
+    [TestMethod]
+    public void AFormatThisNodeNeverOffered_IsRefused()
+    {
+        SpaObject pod = Wire.Cross(
+            new SpaObject(
+                SpaType.ObjectFormat,
+                SpaParamType.Format,
+                [
+                    Prop(SpaFormat.MediaType, new SpaId(SpaMediaType.Audio)),
+                    Prop(SpaFormat.MediaSubtype, new SpaId(SpaMediaSubtype.Raw)),
+                    Prop(SpaFormat.AudioFormat, new SpaId(SpaAudioFormat.F32P)),
+                    Prop(SpaFormat.AudioRate, new SpaInt(48000)),
+                    Prop(SpaFormat.AudioChannels, new SpaInt(1)),
+                ]
+            )
+        );
+
+        Assert.IsNull(
+            PipeWireExportedFormat.From(pod),
+            "a planar format this node never offered was accepted"
+        );
+    }
+
+    private static SpaObject Parse(byte[] pod)
+    {
+        Assert.IsTrue(SpaPod.TryParse(pod, out SpaValue? value));
+        return Assert.IsInstanceOfType<SpaObject>(value);
+    }
+
+    private static SpaPodProperty Prop(SpaKey key, SpaValue value) =>
+        new(key, SpaPodPropFlags.None, value);
+
+    /// <summary>The format audioadapter's configure_format sets on a mono F32 follower, as it logged it.</summary>
+    private static SpaObject AdapterFormat(params SpaPodProperty[] extra)
+    {
+        var props = new List<SpaPodProperty>
+        {
+            Prop(SpaFormat.MediaType, new SpaId(SpaMediaType.Audio)),
+            Prop(SpaFormat.MediaSubtype, new SpaId(SpaMediaSubtype.Raw)),
+            Prop(SpaFormat.AudioFormat, new SpaId(SpaAudioFormat.F32Le)),
+            Prop(SpaFormat.AudioRate, new SpaInt(48000)),
+            Prop(SpaFormat.AudioChannels, new SpaInt(1)),
+            Prop(
+                SpaFormat.AudioPosition,
+                new SpaArray(SpaType.Id, [new SpaId(SpaAudioChannel.Mono)])
+            ),
+        };
+        props.AddRange(extra);
+        return Wire.Cross(new SpaObject(SpaType.ObjectFormat, SpaParamType.Format, [.. props]));
     }
 
     /// <summary>
@@ -182,33 +210,12 @@ public sealed class ExportedFormatTests
             uint valueSize = BitConverter.ToUInt32(pod, pos + 8);
             uint valueType = BitConverter.ToUInt32(pod, pos + 12);
             if (valueType == (uint)SpaType.Choice)
+            {
                 BitConverter.TryWriteBytes(pod.AsSpan(pos + 16, 4), (uint)SpaChoiceType.None);
+            }
 
             int valueLen = (int)(8 + valueSize);
             pos += 8 + ((valueLen + 7) & ~7);
         }
-    }
-
-    [TestMethod]
-    public void AFormatThisNodeNeverOffered_IsRefused()
-    {
-        byte[] pod = SpaPod.ToBytes(
-            new SpaObject(
-                SpaType.ObjectFormat,
-                SpaParamType.Format,
-                [
-                    Prop(SpaFormat.MediaType, new SpaId((uint)SpaMediaType.Audio)),
-                    Prop(SpaFormat.MediaSubtype, new SpaId((uint)SpaMediaSubtype.Raw)),
-                    Prop(SpaFormat.AudioFormat, new SpaId((uint)SpaAudioFormat.F32P)),
-                    Prop(SpaFormat.AudioRate, new SpaInt(48000)),
-                    Prop(SpaFormat.AudioChannels, new SpaInt(1)),
-                ]
-            )
-        );
-
-        Assert.IsNull(
-            PipeWireExportedFormat.FromPod(pod),
-            "a planar format this node never offered was accepted"
-        );
     }
 }

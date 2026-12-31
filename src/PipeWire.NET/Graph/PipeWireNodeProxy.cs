@@ -1,10 +1,10 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -24,59 +24,61 @@ namespace PipeWire.NET.Graph;
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed class PipeWireNodeProxy : PipeWireParameterProxy
 {
-    private readonly ILogger _logger;
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
+    internal PipeWireNodeProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger) { }
 
-    private PipeWireNodeProxy(PipeWireContext ctx, uint id, ILogger logger)
-        : base(ctx, id) => _logger = logger;
+    private protected override string InterfaceType => PipeWireInterfaces.Node;
 
-    internal static unsafe PipeWireNodeProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version,
-        ILogger logger,
-        Action<uint, PipeWireProperties>? propertiesObserved = null
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_NODE;
+
+    private protected override int EventsSize
+    {
+        get
+        {
+            unsafe
+            {
+                return sizeof(pw_node_events);
+            }
+        }
+    }
+
+    private protected override unsafe void FillEvents(void* events)
+    {
+        unsafe
+        {
+            var table = (pw_node_events*)events;
+            table->version = NativeConstants.PW_VERSION_NODE_EVENTS;
+            table->info = &OnInfoCallback;
+            table->param = &OnParamCallback;
+        }
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
     )
     {
-        // The observer is in place before the proxy is bound: the first info after a bind is the
-        // only one that carries the object's properties (later ones set no PROPS in their change
-        // mask, so their dictionary arrives empty), and it can arrive the moment the bind is sent.
-        // Assigned after Bind returned, a fast daemon's first info found no observer and the
-        // properties never reached the registry.
-        var control = new PipeWireNodeProxy(ctx, id, logger)
+        unsafe
         {
-            PropertiesObserved = propertiesObserved,
-        };
-        control.Attach(
-            BoundProxy.Bind(
-                ctx,
-                registry,
-                id,
-                PipeWireKeys.PW_TYPE_INTERFACE_Node,
-                version,
-                NativeConstants.PW_VERSION_NODE,
-                sizeof(pw_node_events),
-                events =>
-                {
-                    var table = (pw_node_events*)events;
-                    table->version = NativeConstants.PW_VERSION_NODE_EVENTS;
-                    table->info = &OnInfoCallback;
-                    table->param = &OnParamCallback;
-                },
-                static (proxy, hook, events, data) =>
-                    Native.pw_node_add_listener(
-                        (pw_node*)proxy,
-                        (spa_hook*)hook,
-                        (pw_node_events*)events,
-                        (void*)data
-                    ),
-                control
-            )
-        );
-
-        return control;
+            return Native.pw_node_add_listener(
+                (pw_node*)proxy,
+                hook,
+                (pw_node_events*)events,
+                data
+            );
+        }
     }
 
     /// <summary>
@@ -91,7 +93,7 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
     {
         SpaObject? props = await GetParameterOrNullAsync(SpaParamType.Props, cancellationToken)
             .ConfigureAwait(false);
-        return props?[(uint)SpaProp.Volume] is SpaFloat volume ? volume.Value : null;
+        return props?[SpaProp.Volume] is SpaFloat volume ? volume.Value : null;
     }
 
     /// <summary>
@@ -117,7 +119,7 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
     {
         SpaObject? props = await GetParameterOrNullAsync(SpaParamType.Props, cancellationToken)
             .ConfigureAwait(false);
-        return props?[(uint)SpaProp.Mute] is SpaBool muted ? muted.Value : null;
+        return props?[SpaProp.Mute] is SpaBool muted ? muted.Value : null;
     }
 
     /// <summary>Sets the node's overall volume.</summary>
@@ -266,7 +268,7 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
         foreach (SpaValue item in map.Items)
         {
             if (item is SpaId id)
-                channels.Add((SpaAudioChannel)id.Value);
+                channels.Add(id.Value.As<SpaAudioChannel>());
         }
 
         return channels.ToImmutable();
@@ -290,24 +292,28 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
         );
 
     /// <summary>
-    /// The extra latency applied to this node, in nanoseconds, or <see langword="null"/> if unset.
+    /// The extra latency applied to this node, or <see langword="null"/> if unset.
     /// </summary>
     /// <param name="cancellationToken">Abandons the wait.</param>
-    public async Task<long?> GetLatencyOffsetAsync(CancellationToken cancellationToken = default)
+    public async Task<TimeSpan?> GetLatencyOffsetAsync(
+        CancellationToken cancellationToken = default
+    )
     {
         SpaObject? props = await GetParameterOrNullAsync(SpaParamType.Props, cancellationToken)
             .ConfigureAwait(false);
-        return props?[(uint)SpaProp.LatencyOffsetNsec] is SpaLong offset ? offset.Value : null;
+        return props?[SpaProp.LatencyOffsetNanoseconds] is SpaLong offset
+            ? Nanoseconds.ToTimeSpan(offset.Value)
+            : null;
     }
 
     /// <summary>Sets the extra latency applied to this node.</summary>
-    /// <param name="nanoseconds">The offset. Negative values pull the node earlier.</param>
+    /// <param name="offset">The offset. Negative values pull the node earlier.</param>
     /// <param name="cancellationToken">
     /// Abandons the wait. The request is already on its way, so cancelling does not recall
     /// it: the daemon can still apply the change after this throws.
     /// </param>
     public Task SetLatencyOffsetAsync(
-        long nanoseconds,
+        TimeSpan offset,
         CancellationToken cancellationToken = default
     ) =>
         SetParameterAsync(
@@ -315,7 +321,13 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
             new SpaObject(
                 SpaType.ObjectProps,
                 SpaParamType.Props,
-                [new SpaPodProperty(SpaProp.LatencyOffsetNsec, 0, new SpaLong(nanoseconds))]
+                [
+                    new SpaPodProperty(
+                        SpaProp.LatencyOffsetNanoseconds,
+                        0,
+                        new SpaLong(Nanoseconds.From(offset))
+                    ),
+                ]
             ),
             cancellationToken
         );
@@ -340,7 +352,7 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
 
     internal static ImmutableArray<float> ReadFloatArray(SpaObject? props, SpaProp key)
     {
-        if (props?[(uint)key] is not SpaArray array)
+        if (props?[key] is not SpaArray array)
             return [];
 
         var values = ImmutableArray.CreateBuilder<float>(array.Items.Length);
@@ -360,62 +372,32 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
         uint start,
         uint num,
         spa_pod* filter
-    ) => Native.pw_node_enum_params((pw_node*)proxy, seq, id, start, num, filter);
+    )
+    {
+        unsafe
+        {
+            return Native.pw_node_enum_params((pw_node*)proxy, seq, id, start, num, filter);
+        }
+    }
 
     private protected override unsafe int SetParamNative(
         void* proxy,
         uint id,
         uint flags,
         spa_pod* param
-    ) => Native.pw_node_set_param((pw_node*)proxy, id, flags, param);
-
-    private protected override unsafe int SubscribeParamsNative(
-        void* proxy,
-        uint* ids,
-        uint count
-    ) => Native.pw_node_subscribe_params((pw_node*)proxy, ids, count);
-
-    private protected override void OnHandlerFaulted(Exception exception) =>
-        LogHandlerFaulted(Id, exception);
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe void OnInfoCallback(void* data, pw_node_info* info)
+    )
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            if (info is not null)
-                if (FromUserData<PipeWireNodeProxy>(data) is { } self)
-                {
-                    self.OnInfo(info->@params, info->n_params);
-                    self.OnInfoProperties(info->props);
-                }
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            return Native.pw_node_set_param((pw_node*)proxy, id, flags, param);
         }
     }
 
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe void OnParamCallback(
-        void* data,
-        int seq,
-        uint id,
-        uint index,
-        uint next,
-        spa_pod* param
-    )
+    private protected override unsafe int SubscribeParamsNative(void* proxy, uint* ids, uint count)
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            FromUserData<PipeWireNodeProxy>(data)?.OnParam(seq, param);
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve,
-            // and there is nothing else to report it through from inside a native callback.
+            return Native.pw_node_subscribe_params((pw_node*)proxy, ids, count);
         }
     }
 
@@ -547,10 +529,49 @@ public sealed partial class PipeWireNodeProxy : PipeWireParameterObject
         return SetParameterAsync(SpaParamType.Tag, tag.ToParameter(), cancellationToken);
     }
 
-    [LoggerMessage(
-        EventId = 1200,
-        Level = LogLevel.Error,
-        Message = "a ParameterChanged handler for node {NodeId} threw"
-    )]
-    private partial void LogHandlerFaulted(uint nodeId, Exception exception);
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnInfoCallback(void* data, pw_node_info* info)
+    {
+        unsafe
+        {
+            if (info is null || FromUserData<PipeWireNodeProxy>(data) is not { } self)
+                return;
+
+            try
+            {
+                self.OnInfo(info->@params, info->n_params);
+                self.ObserveProperties(info->props);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnParamCallback(
+        void* data,
+        int seq,
+        uint id,
+        uint index,
+        uint next,
+        spa_pod* param
+    )
+    {
+        unsafe
+        {
+            if (FromUserData<PipeWireNodeProxy>(data) is not { } self)
+                return;
+
+            try
+            {
+                self.OnParam(seq, param);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
+        }
+    }
 }

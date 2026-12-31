@@ -1,7 +1,6 @@
-using System.Globalization;
+#pragma warning disable CA1303 // The texts of a sample are English only.
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using PipeWire.NET;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Portal;
 
@@ -88,10 +87,7 @@ internal static class PortalCommands
             foreach (ScreenCastStream stream in session.Streams)
             {
                 Console.WriteLine(
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"stream node {stream.NodeId} {stream.Source} size {stream.Size} at {stream.Position}"
-                    )
+                    $"stream node {stream.NodeId} {stream.Source} size {stream.Size} at {stream.Position}"
                 );
             }
 
@@ -99,14 +95,14 @@ internal static class PortalCommands
                 .OpenPipeWireRemoteAsync(cancellationToken)
                 .ConfigureAwait(false);
             await using PipeWireContext context = new("sample-screencast");
-            await context.StartOnFdAsync(remote, cancellationToken).ConfigureAwait(false);
+            await context.StartAsync(remote, cancellationToken).ConfigureAwait(false);
             Console.WriteLine("connected to daemon through the portal's remote");
             await using PipeWireRegistry registry = new(context);
-            await registry.WaitForInitialEnumerationAsync(cancellationToken).ConfigureAwait(false);
+            await registry.ReadyAsync(cancellationToken).ConfigureAwait(false);
             foreach (PipeWireNode node in registry.Current.Nodes)
             {
                 Console.WriteLine(
-                    $"  visible node [{node.NodeId}] {node.Description ?? node.NodeName ?? "<no name>"}"
+                    $"  visible node [{node.Id}] {node.Description ?? node.Name ?? "<no name>"}"
                 );
             }
         }

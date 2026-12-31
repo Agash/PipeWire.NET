@@ -1,5 +1,3 @@
-using PipeWire.NET.Spa;
-
 namespace PipeWire.NET.Graph;
 
 /// <summary>How a node's ports are laid out, and what they carry.</summary>
@@ -41,11 +39,11 @@ public sealed record PipeWirePortConfig(
             return null;
 
         return new PipeWirePortConfig(
-            (SpaDirection)(param[(uint)SpaParamPortConfig.Direction] is SpaId d ? d.Value : 0),
-            (SpaParamPortConfigMode)(param[(uint)SpaParamPortConfig.Mode] is SpaId m ? m.Value : 0),
-            param[(uint)SpaParamPortConfig.Monitor] is SpaBool mon && mon.Value,
-            param[(uint)SpaParamPortConfig.Control] is SpaBool ctl && ctl.Value,
-            param[(uint)SpaParamPortConfig.Format] as SpaObject
+            param.Id<SpaDirection>(SpaParamPortConfig.Direction) ?? 0,
+            param.Id<SpaParamPortConfigMode>(SpaParamPortConfig.Mode) ?? 0,
+            param[SpaParamPortConfig.Monitor] is SpaBool mon && mon.Value,
+            param[SpaParamPortConfig.Control] is SpaBool ctl && ctl.Value,
+            param[SpaParamPortConfig.Format] as SpaObject
         );
     }
 
@@ -58,14 +56,14 @@ public sealed record PipeWirePortConfig(
     {
         var properties = new List<SpaPodProperty>(5)
         {
-            new((uint)SpaParamPortConfig.Direction, 0, new SpaId((uint)Direction)),
-            new((uint)SpaParamPortConfig.Mode, 0, new SpaId((uint)Mode)),
-            new((uint)SpaParamPortConfig.Monitor, 0, new SpaBool(Monitor)),
-            new((uint)SpaParamPortConfig.Control, 0, new SpaBool(Control)),
+            new(SpaParamPortConfig.Direction, 0, new SpaId(Direction)),
+            new(SpaParamPortConfig.Mode, 0, new SpaId(Mode)),
+            new(SpaParamPortConfig.Monitor, 0, new SpaBool(Monitor)),
+            new(SpaParamPortConfig.Control, 0, new SpaBool(Control)),
         };
 
         if (Format is not null)
-            properties.Add(new SpaPodProperty((uint)SpaParamPortConfig.Format, 0, Format));
+            properties.Add(new SpaPodProperty(SpaParamPortConfig.Format, 0, Format));
 
         return new SpaObject(
             SpaType.ObjectParamPortConfig,

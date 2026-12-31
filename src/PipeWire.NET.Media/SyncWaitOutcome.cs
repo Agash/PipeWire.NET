@@ -1,5 +1,3 @@
-using PipeWire.NET.Interop;
-
 namespace PipeWire.NET.Media;
 
 /// <summary>How a timeline wait ended.</summary>

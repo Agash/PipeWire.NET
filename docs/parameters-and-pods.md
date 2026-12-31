@@ -31,15 +31,17 @@ belongs to (`SpaParamRoute`, `SpaProp`, `SpaFormat`, ...). Index it by that enum
 converts from every family implicitly, so there is no cast - and match the value:
 
 ```csharp
-await using PipeWireDeviceProxy device = registry.BindDevice(deviceId);
-await device.ReadyAsync(cancellationToken);
+await using PipeWireDeviceProxy device = await registry.BindAsync(card, cancellationToken);
 
-foreach (SpaObject route in await device.EnumerateRoutesAsync(cancellationToken))
+foreach (
+    SpaObject route in await device.EnumerateParametersAsync(
+        SpaParamType.EnumRoute,
+        cancellationToken: cancellationToken))
 {
     string? name = route[SpaParamRoute.Name] is SpaString s ? s.Value : null;
     int index = route[SpaParamRoute.Index] is SpaInt i ? i.Value : -1;
     var available = route[SpaParamRoute.Available] is SpaId a
-        ? (SpaParamAvailability)a.Value
+        ? a.Value.As<SpaParamAvailability>()
         : SpaParamAvailability.Unknown;
 
     Console.WriteLine($"route {index} {name} available={available}");
@@ -53,8 +55,8 @@ Three habits worth forming, all visible above:
   prevents.
 - **Match, do not cast.** A property that is absent indexes to null, and one the daemon sent as a
   different type is a legitimate thing to skip rather than throw on.
-- **`SpaId` is an enum in disguise.** Its `Value` is a `uint` you cast to the enum the parameter's
-  family defines - `SpaParamAvailability` here.
+- **`SpaId` is an enum in disguise.** `Value.As<T>()` reads it as the enum the parameter's family
+  defines, `SpaParamAvailability` here.
 
 `route.Properties` is the whole set if you would rather enumerate than look keys up, and
 `ToString()` on any pod prints a readable tree, which is the fastest way to see what a device

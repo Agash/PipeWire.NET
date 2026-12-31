@@ -1,6 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
-using PipeWire.NET;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -15,13 +14,14 @@ namespace PipeWire.NET.Tests;
 /// the current volume as the first subscribed event where 1.6.8 emits only the change, and it
 /// reports a fresh filter as driving where 1.6.8 does not. None of that is this library
 /// misbehaving, so on older daemons these tests go Inconclusive rather than red.
-/// The version comes from the session (PWNET_DAEMON_VERSION, published by build/session.sh),
+/// The version comes from the session (PWNET_DAEMON_VERSION, published by eng/Session.cs),
 /// because the daemon reports it in core info, which never reaches global props. Without it
 /// (local runs) the tests execute.
-///
+/// <para>
 /// Third-party loopback streams only get ports once the session manager links them, which needs
 /// an audio sink and an audio source to route to. Headless sessions have neither, so tests that
 /// wait on loopback ports go Inconclusive there rather than timing out.
+/// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
 internal static class SessionGates
@@ -42,12 +42,19 @@ internal static class SessionGates
     {
         string? reported = Environment.GetEnvironmentVariable("PWNET_DAEMON_VERSION");
         if (reported is null)
+        {
             return;
+        }
+
         if (CompareVersions(reported, major, minor, patch) < 0)
+        {
             Assert.Inconclusive(
-                $"needs a PipeWire daemon at least {major}.{minor}.{patch}, "
-                    + $"this session reports {reported}."
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"needs a PipeWire daemon at least {major}.{minor}.{patch}, "
+                ) + $"this session reports {reported}."
             );
+        }
     }
 
     /// <summary>
@@ -62,11 +69,16 @@ internal static class SessionGates
     )
     {
         if (HasAudioRoute(registry.Current))
+        {
             return;
+        }
 
         // Bounded by its own clock, not the caller's: eating the whole test budget here would
         // leave nothing for the waits the test itself still needs afterwards.
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var timeout = new CancellationTokenSource(
+            TimeSpan.FromSeconds(15),
+            TimeProvider.System
+        );
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             timeout.Token
@@ -83,9 +95,11 @@ internal static class SessionGates
         }
 
         if (!HasAudioRoute(registry.Current))
+        {
             Assert.Inconclusive(
                 "this session offers no audio route for loopback streams (headless, no devices)."
             );
+        }
     }
 
     /// <summary>Whether the session has an audio sink and an audio source to route through.</summary>
@@ -96,11 +110,19 @@ internal static class SessionGates
         foreach (PipeWireNode node in graph.Nodes)
         {
             if (node.Media != PipeWireMediaKind.Audio)
+            {
                 continue;
+            }
+
             if (node.Flow == PipeWireMediaFlow.Sink)
+            {
                 sink = true;
+            }
+
             if (node.Flow == PipeWireMediaFlow.Source)
+            {
                 source = true;
+            }
         }
 
         return sink && source;
@@ -123,7 +145,10 @@ internal static class SessionGates
             else if (c == '.' && digits)
             {
                 if (part < 3)
+                {
                     got[part] = value;
+                }
+
                 part++;
                 value = 0;
                 digits = false;
@@ -135,12 +160,16 @@ internal static class SessionGates
         }
 
         if (digits && part < 3)
+        {
             got[part] = value;
+        }
 
         for (int i = 0; i < 3; i++)
         {
             if (got[i] != want[i])
+            {
                 return got[i].CompareTo(want[i]);
+            }
         }
 
         return 0;

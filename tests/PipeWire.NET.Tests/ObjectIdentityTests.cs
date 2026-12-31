@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -10,35 +9,9 @@ namespace PipeWire.NET.Tests;
 /// </summary>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class ObjectIdentityTests : PipeWireTestBase
 {
-    private static PipeWireNode Node(uint id, ulong? serial, string? name = "n") =>
-        new(
-            id,
-            name,
-            null,
-            null,
-            null,
-            PipeWirePermissions.None,
-            3,
-            Properties: serial is null
-                ? PipeWireProperties.FromItems(
-                    new Dictionary<string, string> { ["node.name"] = name ?? "n" }
-                )
-                : PipeWireProperties.FromItems(
-                    new Dictionary<string, string>
-                    {
-                        ["node.name"] = name ?? "n",
-                        [PipeWireKeys.PW_KEY_OBJECT_SERIAL] = serial.Value.ToString(
-                            CultureInfo.InvariantCulture
-                        ),
-                    }
-                )
-        );
-
-    private static PipeWireGraphSnapshot Graph(params PipeWireNode[] nodes) =>
-        new(1, nodes, [], []);
-
     [TestMethod]
     public void AnObjectWhoseIdWasReused_IsNotStillInTheGraph()
     {
@@ -77,4 +50,13 @@ public sealed class ObjectIdentityTests : PipeWireTestBase
         Assert.IsTrue(Node(42, serial: null).IsStillIn(Graph(Node(42, serial: 900))));
         Assert.IsTrue(Node(42, serial: 900).IsStillIn(Graph(Node(42, serial: null))));
     }
+
+    private static PipeWireNode Node(uint id, ulong? serial, string name = "n") =>
+        Announced.Node(
+            id,
+            ("node.name", name),
+            (PipeWireKeys.ObjectSerial, serial?.ToString(CultureInfo.InvariantCulture))
+        );
+
+    private static PipeWireGraphSnapshot Graph(params PipeWireNode[] nodes) => new(1, nodes);
 }

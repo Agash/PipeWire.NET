@@ -1,5 +1,3 @@
-using PipeWire.NET.Spa;
-
 namespace PipeWire.NET.Graph;
 
 /// <summary>

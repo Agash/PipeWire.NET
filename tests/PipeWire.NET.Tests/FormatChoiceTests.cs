@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -18,7 +18,7 @@ public sealed class FormatChoiceTests : PipeWireTestBase
 {
     private const int Width = 64;
     private const int Height = 32;
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(30);
 
     [TestMethod]
     public async Task Constructor_UnknownOrRepeatedFormat_Throws()
@@ -50,7 +50,7 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         );
 
         await using var bgra = new PipeWireVideoOutput(ctx, "pwnet-formats-default", Width, Height);
-        CollectionAssert.AreEqual(new[] { PixelFormat.Bgra }, bgra.Formats.ToArray());
+        Assert.AreSequenceEqual([PixelFormat.Bgra], [.. bgra.Formats]);
     }
 
     [TestMethod]
@@ -58,7 +58,7 @@ public sealed class FormatChoiceTests : PipeWireTestBase
     [DataRow(PixelFormat.Nv12)]
     public async Task MemoryOutput_ConsumerPicksAnOfferedFormat_WritesInIt(PixelFormat wanted)
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-formats",
             ConsoleTestLoggerFactory.Instance
@@ -68,18 +68,24 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         int filled = (int)PixelFormat.Unknown;
         await using var output = new PipeWireVideoOutput(
             ctx,
-            $"pwnet-formats-src-{Environment.ProcessId}",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-formats-src-{Environment.ProcessId}"
+            ),
             Width,
             Height,
             [PixelFormat.Nv12, PixelFormat.Bgra]
         );
-        output.FillFrame += (_, pixels, _, _, _, format) =>
+        output.FillFrame = buffer =>
         {
-            Volatile.Write(ref filled, (int)format);
-            pixels.Fill(0x5A);
+            Volatile.Write(ref filled, (int)buffer.Format);
+            buffer.Pixels.Fill(0x5A);
             return true;
         };
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
         uint node = await output.WaitForNodeIdAsync(cts.Token);
 
         TaskCompletionSource<(PixelFormat Format, byte First)> seen = new(
@@ -87,12 +93,17 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         );
         await using var capture = new PipeWireVideoCapture(
             ctx,
-            $"pwnet-formats-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-formats-sink-{Environment.ProcessId}"
+            )
         );
         capture.FrameReady += (_, frame) =>
         {
             if (frame.Pixels.Length >= Width * Height)
+            {
                 seen.TrySetResult((frame.Format, frame.Pixels[0]));
+            }
         };
         capture.Connect(
             PipeWireTarget.Id(node),
@@ -101,12 +112,14 @@ public sealed class FormatChoiceTests : PipeWireTestBase
                 PreferredFormats = [wanted],
                 PreferredWidth = Width,
                 PreferredHeight = Height,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         (PixelFormat format, byte first) = await seen.Task.WaitAsync(cts.Token);
         Assert.AreEqual(wanted, format, "the consumer reads the format it asked for");
-        Assert.AreEqual(wanted, output.NegotiatedPixelFormat);
+        Assert.IsNotNull(output.NegotiatedFormat);
+        Assert.AreEqual(wanted, output.NegotiatedFormat.Value.PixelFormat);
         Assert.AreEqual(
             wanted,
             (PixelFormat)Volatile.Read(ref filled),
@@ -118,7 +131,7 @@ public sealed class FormatChoiceTests : PipeWireTestBase
     [TestMethod]
     public async Task DmaBufOutput_MemoryConsumerPicksASecondFormat_GetsItThroughTheFallback()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-formats",
             ConsoleTestLoggerFactory.Instance
@@ -129,7 +142,10 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         int filled = (int)PixelFormat.Unknown;
         await using var output = new PipeWireVideoOutput(
             ctx,
-            $"pwnet-formats-gpu-{Environment.ProcessId}",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-formats-gpu-{Environment.ProcessId}"
+            ),
             Width,
             Height,
             [PixelFormat.Nv12, PixelFormat.Bgra]
@@ -137,19 +153,26 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         {
             HostMemoryFallback = true,
         };
-        output.AllocateDmaBuf += (_, _, _, _, _, _, _) =>
+        var outputMemory = new TestAllocator(request =>
         {
             Interlocked.Increment(ref shared);
-            return 0;
-        };
-        output.FillFrame += (_, pixels, stride, w, h, format) =>
+            return null;
+        });
+        output.FillFrame = buffer =>
         {
-            Volatile.Write(ref filled, (int)format);
-            for (int y = 0; y < h; y++)
-                pixels.Slice(y * stride, w * 4).Fill(0x33);
+            Volatile.Write(ref filled, (int)buffer.Format);
+            for (int y = 0; y < buffer.Height; y++)
+            {
+                buffer.Pixels.Slice(y * buffer.Stride, buffer.Width * 4).Fill(0x33);
+            }
+
             return true;
         };
-        output.ConnectDmaBufWithoutDevice([(long)DrmFormatModifier.Linear]);
+        output.ConnectDmaBufWithoutDevice(
+            outputMemory,
+            [DrmFormatModifier.Linear],
+            cancellationToken: TestContext.CancellationToken
+        );
         uint node = await output.WaitForNodeIdAsync(cts.Token);
 
         TaskCompletionSource<(PixelFormat Format, PipeWireBufferType Type, byte First)> seen = new(
@@ -157,12 +180,17 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         );
         await using var capture = new PipeWireVideoCapture(
             ctx,
-            $"pwnet-formats-gpu-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-formats-gpu-sink-{Environment.ProcessId}"
+            )
         );
         capture.FrameReady += (_, frame) =>
         {
             if (frame.Pixels.Length >= frame.Stride * Height)
+            {
                 seen.TrySetResult((frame.Format, frame.BufferType, frame.Pixels[0]));
+            }
         };
         capture.Connect(
             PipeWireTarget.Id(node),
@@ -171,7 +199,8 @@ public sealed class FormatChoiceTests : PipeWireTestBase
                 PreferredFormats = [PixelFormat.Bgra],
                 PreferredWidth = Width,
                 PreferredHeight = Height,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         (PixelFormat format, PipeWireBufferType type, byte first) = await seen.Task.WaitAsync(
@@ -179,7 +208,8 @@ public sealed class FormatChoiceTests : PipeWireTestBase
         );
         Assert.AreEqual(PixelFormat.Bgra, format);
         Assert.AreNotEqual(PipeWireBufferType.DmaBuf, type, "the consumer took memory");
-        Assert.AreEqual(PixelFormat.Bgra, output.NegotiatedPixelFormat);
+        Assert.IsNotNull(output.NegotiatedFormat);
+        Assert.AreEqual(PixelFormat.Bgra, output.NegotiatedFormat.Value.PixelFormat);
         Assert.AreEqual(PixelFormat.Bgra, (PixelFormat)Volatile.Read(ref filled));
         Assert.AreEqual((byte)0x33, first);
         Assert.AreEqual(0, Volatile.Read(ref shared), "no shared buffer was asked for");
@@ -188,20 +218,26 @@ public sealed class FormatChoiceTests : PipeWireTestBase
     [TestMethod]
     public async Task Output_WithoutADescription_IsListedByItsName()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
         await using var ctx = new PipeWireContext(
             "pwnet-formats",
             ConsoleTestLoggerFactory.Instance
         );
         await ctx.StartAsync(cts.Token);
-        string name = $"pwnet-described-{Environment.ProcessId}";
+        string name = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-described-{Environment.ProcessId}"
+        );
         await using var output = new PipeWireVideoOutput(ctx, name, Width, Height);
-        output.FillFrame += (_, _, _, _, _, _) => false;
-        output.Connect(options: new() { AutoConnect = false });
+        output.FillFrame = buffer => false;
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
         uint node = await output.WaitForNodeIdAsync(cts.Token);
 
         await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
         PipeWireNode listed = registry.Nodes.Single(n => n.Id == node);
         Assert.AreEqual(name, listed.Description);
     }

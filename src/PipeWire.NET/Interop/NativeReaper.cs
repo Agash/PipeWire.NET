@@ -25,7 +25,7 @@ namespace PipeWire.NET.Interop;
 /// </remarks>
 internal static class NativeReaper
 {
-    private sealed record WorkItem(Func<bool> Release, nint Loop, bool WaitForDrain);
+    private sealed record WorkItem(Action Release, nint Loop, bool WaitForDrain);
 
     private static readonly BlockingCollection<WorkItem> _queue = new();
     private static readonly ConcurrentDictionary<nint, int> _pending = new();
@@ -41,12 +41,12 @@ internal static class NativeReaper
     static NativeReaper() => _thread.Start();
 
     /// <summary>Enqueues a handle release, counted against its loop until it runs.</summary>
-    internal static void Enqueue(object owner, nint loop, Func<bool> release)
+    internal static void Enqueue(nint loop, Action release)
     {
         if (loop != 0)
             _pending.AddOrUpdate(loop, 1, static (_, n) => n + 1);
 
-        // The queue roots the owner until its release runs, which is what keeps the native
+        // The queue holds the handle, the target of the release, until it has run, which is what keeps the native
         // pointers and the SafeHandle references it carries valid in between.
         _queue.Add(new WorkItem(release, loop, WaitForDrain: false));
     }
@@ -56,7 +56,7 @@ internal static class NativeReaper
     /// The loop's own item is deliberately not counted: waiting on a count that includes
     /// itself would never reach zero.
     /// </summary>
-    internal static void EnqueueLoop(object owner, nint loop, Func<bool> release) =>
+    internal static void EnqueueLoop(nint loop, Action release) =>
         _queue.Add(new WorkItem(release, loop, WaitForDrain: true));
 
     /// <summary>How many enqueued releases for this loop have not run yet.</summary>
@@ -81,29 +81,36 @@ internal static class NativeReaper
             {
                 work.Release();
             }
+#pragma warning disable CA1031 // A release that fails must not end the thread that runs all the others.
             catch
+#pragma warning restore CA1031
             {
                 // Last resort already: there is nothing to report a late teardown failure to,
                 // and letting it escape would take the reaper - and every release behind it -
                 // down with it.
             }
-            finally
+
+            if (!work.WaitForDrain && work.Loop != 0)
             {
-                if (
-                    !work.WaitForDrain
-                    && work.Loop != 0
-                    && _pending.AddOrUpdate(work.Loop, 0, static (_, n) => n - 1) <= 0
-                )
-                {
-                    _pending.TryRemove(work.Loop, out _);
-                    if (_parked.Remove(work.Loop, out List<WorkItem>? drained))
-                    {
-                        foreach (WorkItem loop in drained)
-                        {
-                            _queue.Add(loop);
-                        }
-                    }
-                }
+                CountDown(work.Loop);
+            }
+        }
+    }
+
+    // After the last release on a loop, the work that waited for them can run.
+    private static void CountDown(nint loop)
+    {
+        if (_pending.AddOrUpdate(loop, 0, static (_, n) => n - 1) > 0)
+        {
+            return;
+        }
+
+        _pending.TryRemove(loop, out _);
+        if (_parked.Remove(loop, out List<WorkItem>? waiting))
+        {
+            foreach (WorkItem work in waiting)
+            {
+                _queue.Add(work);
             }
         }
     }

@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
@@ -27,9 +26,21 @@ public sealed class PodComparisonTests
     [TestMethod]
     public void CompareValue_OrdersEachScalarByItsOwnRule()
     {
-        Assert.AreEqual(-1, SpaPodCompare.CompareValue(new SpaBool(false), new SpaBool(true)));
-        Assert.AreEqual(0, SpaPodCompare.CompareValue(new SpaBool(true), new SpaBool(true)));
-        Assert.AreEqual(1, SpaPodCompare.CompareValue(new SpaId(9), new SpaId(2)));
+        Assert.AreEqual(
+            -1,
+            SpaPodCompare.CompareValue(new SpaBool(Value: false), new SpaBool(Value: true))
+        );
+        Assert.AreEqual(
+            0,
+            SpaPodCompare.CompareValue(new SpaBool(Value: true), new SpaBool(Value: true))
+        );
+        Assert.AreEqual(
+            1,
+            SpaPodCompare.CompareValue(
+                new SpaId(SpaIdValue.FromRaw(9)),
+                new SpaId(SpaIdValue.FromRaw(2))
+            )
+        );
         Assert.AreEqual(-1, SpaPodCompare.CompareValue(new SpaInt(-3), new SpaInt(0)));
         Assert.AreEqual(1, SpaPodCompare.CompareValue(new SpaLong(long.MaxValue), new SpaLong(0)));
         Assert.AreEqual(-1, SpaPodCompare.CompareValue(new SpaFloat(0.5f), new SpaFloat(1.5f)));
@@ -161,10 +172,10 @@ public sealed class PodComparisonTests
         SpaValue min = new SpaInt(10),
             max = new SpaInt(20);
 
-        Assert.AreEqual(1, SpaPodCompare.IsInRange(new SpaInt(10), min, max, null));
-        Assert.AreEqual(1, SpaPodCompare.IsInRange(new SpaInt(20), min, max, null));
-        Assert.AreEqual(0, SpaPodCompare.IsInRange(new SpaInt(9), min, max, null));
-        Assert.AreEqual(0, SpaPodCompare.IsInRange(new SpaInt(21), min, max, null));
+        Assert.AreEqual(1, SpaPodCompare.IsInRange(new SpaInt(10), min, max, step: null));
+        Assert.AreEqual(1, SpaPodCompare.IsInRange(new SpaInt(20), min, max, step: null));
+        Assert.AreEqual(0, SpaPodCompare.IsInRange(new SpaInt(9), min, max, step: null));
+        Assert.AreEqual(0, SpaPodCompare.IsInRange(new SpaInt(21), min, max, step: null));
 
         Assert.AreEqual(1, SpaPodCompare.IsInRange(new SpaInt(15), min, max, new SpaInt(5)));
         Assert.AreEqual(0, SpaPodCompare.IsInRange(new SpaInt(16), min, max, new SpaInt(5)));

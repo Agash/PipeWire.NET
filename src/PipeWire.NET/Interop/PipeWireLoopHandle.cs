@@ -1,7 +1,6 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Interop;
 
@@ -15,28 +14,42 @@ namespace PipeWire.NET.Interop;
 /// <c>pw_thread_loop_destroy</c> itself.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-internal sealed unsafe class PipeWireLoopHandle : SafeHandle
+internal sealed class PipeWireLoopHandle : SafeHandle
 {
-    internal PipeWireLoopHandle(pw_thread_loop* loop)
+    // SAFETY: the loop is stopped before it is destroyed, and never by its own thread.
+
+    /// <safety>The object exists, and nothing else destroys it.</safety>
+    internal unsafe PipeWireLoopHandle(pw_thread_loop* loop)
         : base((IntPtr)loop, ownsHandle: true) { }
 
     public override bool IsInvalid => handle == IntPtr.Zero;
 
-    internal pw_thread_loop* Loop => (pw_thread_loop*)handle;
+    /// <safety>
+    /// The pointer is valid while the handle is: the caller holds the loop's lock, or is on the loop.
+    /// </safety>
+    internal unsafe pw_thread_loop* Loop => (pw_thread_loop*)handle;
 
     /// <summary>Told when this loop refuses an unlock; the owning context logs it.</summary>
     internal Action<int>? RefusedUnlock { get; set; }
 
-    /// <summary>
-    /// Releases one hold of the loop lock taken with <c>pw_thread_loop_lock</c>, and reports a
-    /// refusal instead of discarding it as upstream's <c>pw_thread_loop_unlock</c> does.
-    /// </summary>
-    /// <inheritdoc cref="Native.pw_loop_unlock" path="/remarks"/>
-    internal void Unlock(pw_thread_loop* loop)
+    /// <summary>Releases one hold of the loop's lock, and reports it when the loop refuses.</summary>
+    /// <remarks>
+    /// <c>pw_thread_loop_unlock</c> drops the result. The loop refuses when its count of holds, which all threads share, is
+    /// already zero (<c>loop_unlock</c> in <c>support/loop.c</c>). The calling thread then keeps the mutex, and the next one to
+    /// need it waits for ever.
+    /// </remarks>
+    internal void Unlock()
     {
-        int rc = Native.pw_thread_loop_unlock_checked(loop);
-        if (rc < 0)
-            RefusedUnlock?.Invoke(rc);
+        unsafe
+        {
+            int result = Native.spa_loop_control_unlock(
+                Native.pw_thread_loop_get_loop(Loop)->control
+            );
+            if (result < 0)
+            {
+                RefusedUnlock?.Invoke(result);
+            }
+        }
     }
 
     // Set by deterministic disposal before the base runs. Stopping joins the loop thread, so a
@@ -45,7 +58,7 @@ internal sealed unsafe class PipeWireLoopHandle : SafeHandle
     // and neither path runs.
     private bool _deterministic;
     private bool _enqueued;
-    private pw_thread_loop* _reapLoop;
+    private unsafe pw_thread_loop* _reapLoop;
 
     protected override void Dispose(bool disposing)
     {
@@ -62,42 +75,51 @@ internal sealed unsafe class PipeWireLoopHandle : SafeHandle
     /// </remarks>
     protected override bool ReleaseHandle()
     {
-        var loop = (pw_thread_loop*)handle;
-        handle = IntPtr.Zero;
-        if (loop is null)
-            return true;
-
-        if (!_deterministic && !_enqueued)
+        unsafe
         {
-            _enqueued = true;
-            _reapLoop = loop;
-            NativeReaper.EnqueueLoop(this, (nint)loop, ReleaseReaped);
-            return true;
+            var loop = (pw_thread_loop*)handle;
+            handle = IntPtr.Zero;
+            if (loop is null)
+                return true;
+
+            if (!_deterministic && !_enqueued)
+            {
+                _enqueued = true;
+                _reapLoop = loop;
+                NativeReaper.EnqueueLoop((nint)loop, ReleaseReaped);
+                return true;
+            }
+
+            ReleaseLoop(loop);
         }
 
-        ReleaseLoop(loop);
         return true;
     }
 
-    private bool ReleaseReaped()
+    private void ReleaseReaped()
     {
         // The reaper only hands this over once nothing bound to the loop is still queued; the
         // guards inside ReleaseLoop stay load-bearing for a loop that lost the finalizer race.
-        ReleaseLoop(_reapLoop);
-        return true;
+        unsafe
+        {
+            ReleaseLoop(_reapLoop);
+        }
     }
 
-    private void ReleaseLoop(pw_thread_loop* loop)
+    private static unsafe void ReleaseLoop(pw_thread_loop* loop)
     {
         // Stopping the loop from inside it is the thread waiting for itself, which hangs with
         // nothing in the log to say why. There is no version of this that works, so the loop is
         // deliberately left running and leaked: a leaked thread is recoverable and a hung process
         // is not. PipeWireContext refuses disposal on this thread for the same reason, which is why
         // reaching here means something bypassed it.
-        if (Native.pw_thread_loop_in_thread(loop))
-            return;
+        unsafe
+        {
+            if (Native.pw_thread_loop_in_thread(loop))
+                return;
 
-        Native.pw_thread_loop_stop(loop);
-        Native.pw_thread_loop_destroy(loop);
+            Native.pw_thread_loop_stop(loop);
+            Native.pw_thread_loop_destroy(loop);
+        }
     }
 }

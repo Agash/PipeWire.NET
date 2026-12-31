@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
@@ -15,8 +14,14 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class SpaKeyTests : PipeWireTestBase
 {
+    private enum ByteWide : byte
+    {
+        Zero,
+    }
+
     [TestMethod]
     public void EveryKeyEnum_ConvertsToItsOwnNumericValue()
     {
@@ -67,11 +72,9 @@ public sealed class SpaKeyTests : PipeWireTestBase
     [TestMethod]
     public void AKey_RoundTripsThroughItsRawValue()
     {
-        SpaKey key = SpaKey.FromRaw(0x1234_5678);
+        var key = SpaKey.FromRaw(0x1234_5678);
 
         Assert.AreEqual(0x1234_5678u, key.Value);
-        Assert.AreEqual(0x1234_5678u, (uint)key);
-        Assert.AreEqual(key, (SpaKey)0x1234_5678u);
         Assert.AreEqual("305419896", key.ToString());
     }
 
@@ -83,7 +86,6 @@ public sealed class SpaKeyTests : PipeWireTestBase
         Assert.AreEqual((uint)SpaVideoFormat.Bgra, id.Value);
         Assert.AreEqual(SpaVideoFormat.Bgra, id.As<SpaVideoFormat>());
         Assert.AreEqual(id, SpaIdValue.FromRaw((uint)SpaVideoFormat.Bgra));
-        Assert.AreEqual((uint)SpaVideoFormat.Bgra, (uint)id);
     }
 
     [TestMethod]
@@ -115,16 +117,12 @@ public sealed class SpaKeyTests : PipeWireTestBase
         Check<SpaVideoChromaSite>(SpaVideoChromaSite.Cosited, SpaVideoChromaSite.Cosited);
         Check<SpaParamAvailability>(SpaParamAvailability.Yes, SpaParamAvailability.Yes);
         Check<SpaParamPortConfigMode>(SpaParamPortConfigMode.Dsp, SpaParamPortConfigMode.Dsp);
-        Check<SpaParamBitorder>(SpaParamBitorder.Lsb, SpaParamBitorder.Lsb);
+        Check<SpaParamBitOrder>(SpaParamBitOrder.Lsb, SpaParamBitOrder.Lsb);
         Check<SpaAudioVolumeRampScale>(
             SpaAudioVolumeRampScale.Cubic,
             SpaAudioVolumeRampScale.Cubic
         );
         Check<SpaIoType>(SpaIoType.Clock, SpaIoType.Clock);
-        Check<SpaMetaVideotransformValue>(
-            SpaMetaVideotransformValue.None,
-            SpaMetaVideotransformValue.None
-        );
 
         static void Check<TEnum>(SpaIdValue converted, TEnum original)
             where TEnum : unmanaged, Enum
@@ -139,7 +137,6 @@ public sealed class SpaKeyTests : PipeWireTestBase
                 converted.Value,
                 $"{typeof(TEnum).Name} converted to the wrong id"
             );
-            Assert.AreEqual(expected, (uint)converted);
             Assert.AreEqual(original, converted.As<TEnum>(), "As<T> must undo the conversion");
         }
     }
@@ -151,11 +148,6 @@ public sealed class SpaKeyTests : PipeWireTestBase
         // not something a caller can act on.
         Assert.ThrowsExactly<ArgumentException>(() => SpaIdValue.FromRaw(1).As<ByteWide>());
         Assert.ThrowsExactly<ArgumentException>(() => SpaKey.FromRaw(1).As<ByteWide>());
-    }
-
-    private enum ByteWide : byte
-    {
-        Zero,
     }
 
     [TestMethod]

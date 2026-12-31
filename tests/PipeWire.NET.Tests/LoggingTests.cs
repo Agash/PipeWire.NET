@@ -1,6 +1,7 @@
+using System.Globalization;
+#pragma warning disable RS0030 // The rule holds for every type of the assembly, including ones added later.
 using System.Reflection;
 using Microsoft.Extensions.Logging;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -49,7 +50,10 @@ public sealed class LoggingTests
             .. ids.GroupBy(static i => i.Id)
                 .Where(static g => g.Count() > 1)
                 .Select(static g =>
-                    $"{g.Key}: {string.Join(", ", g.Select(static i => i.Method))}"
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"{g.Key}: {string.Join(", ", g.Select(static i => i.Method))}"
+                    )
                 ),
         ];
         Assert.IsEmpty(duplicates, string.Join("; ", duplicates));

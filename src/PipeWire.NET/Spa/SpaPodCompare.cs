@@ -37,7 +37,7 @@ internal static class SpaPodCompare
         (a, b) switch
         {
             (SpaBool x, SpaBool y) => (x.Value ? 1 : 0).CompareTo(y.Value ? 1 : 0),
-            (SpaId x, SpaId y) => x.Value.CompareTo(y.Value),
+            (SpaId x, SpaId y) => x.Value.Value.CompareTo(y.Value.Value),
             (SpaInt x, SpaInt y) => x.Value.CompareTo(y.Value),
             (SpaLong x, SpaLong y) => x.Value.CompareTo(y.Value),
             (SpaFloat x, SpaFloat y) => x.Value.CompareTo(y.Value),
@@ -74,13 +74,25 @@ internal static class SpaPodCompare
     internal static int IsStepOf(SpaValue value, SpaValue step) =>
         (value, step) switch
         {
-            (SpaInt v, SpaInt s) => s.Value < 1 ? -1 : (v.Value % s.Value == 0 ? 1 : 0),
-            (SpaLong v, SpaLong s) => s.Value < 1 ? -1 : (v.Value % s.Value == 0 ? 1 : 0),
-            (SpaRectangle v, SpaRectangle s) => s.Width < 1 || s.Height < 1
-                ? -1
-                : (v.Width % s.Width == 0 && v.Height % s.Height == 0 ? 1 : 0),
+            (SpaInt v, SpaInt s) => IsMultiple(v.Value, s.Value),
+            (SpaLong v, SpaLong s) => IsMultiple(v.Value, s.Value),
+            // The worse answer of the two sides.
+            (SpaRectangle v, SpaRectangle s) => Math.Min(
+                IsMultiple(v.Width, s.Width),
+                IsMultiple(v.Height, s.Height)
+            ),
             _ => -1,
         };
+
+    private static int IsMultiple(long value, long step)
+    {
+        if (step < 1)
+        {
+            return -1;
+        }
+
+        return value % step == 0 ? 1 : 0;
+    }
 
     /// <summary><c>spa_pod_compare_is_in_range</c>: 1 inside, 0 outside, -1 on an invalid step.</summary>
     internal static int IsInRange(SpaValue value, SpaValue min, SpaValue max, SpaValue? step)

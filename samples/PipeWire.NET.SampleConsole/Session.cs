@@ -1,5 +1,5 @@
+#pragma warning disable CA1303 // The texts of a sample are English only.
 using System.Runtime.Versioning;
-using PipeWire.NET;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.SampleConsole;
@@ -10,18 +10,18 @@ namespace PipeWire.NET.SampleConsole;
 [SupportedOSPlatform("linux")]
 internal sealed class Session : IAsyncDisposable
 {
-    public PipeWireContext Context { get; }
-
-    public PipeWireRegistry Registry { get; }
-
     private Session(PipeWireContext context, PipeWireRegistry registry)
     {
         Context = context;
         Registry = registry;
     }
 
+    public PipeWireContext Context { get; }
+
+    public PipeWireRegistry Registry { get; }
+
     public static Task<Session> ConnectAsync(string name, CancellationToken cancellationToken) =>
-        ConnectAsync(name, null, cancellationToken);
+        ConnectAsync(name, onConnectionLost: null, cancellationToken);
 
     /// <param name="name">The client name the daemon sees.</param>
     /// <param name="onConnectionLost">
@@ -41,7 +41,10 @@ internal sealed class Session : IAsyncDisposable
             // Bounded, like the enumeration below. The only token here is the one Ctrl+C cancels,
             // so a daemon that accepts the socket and never finishes the handshake would otherwise
             // leave the command waiting for ever with nothing on screen to say why.
-            using var bounded = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var bounded = new CancellationTokenSource(
+                TimeSpan.FromSeconds(15),
+                TimeProvider.System
+            );
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
                 bounded.Token
@@ -51,10 +54,12 @@ internal sealed class Session : IAsyncDisposable
             {
                 await context.StartAsync(linked.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException exception)
+                when (!cancellationToken.IsCancellationRequested)
             {
                 throw new TimeoutException(
-                    "the daemon did not complete the connection within 15s."
+                    "the daemon did not complete the connection within 15s.",
+                    exception
                 );
             }
         }
@@ -68,7 +73,7 @@ internal sealed class Session : IAsyncDisposable
 
         if (onConnectionLost is not null)
         {
-            context.ConnectionLost += fault =>
+            context.ConnectionLost += (_, fault) =>
             {
                 Console.Error.WriteLine($"  the daemon connection was lost: {fault.Message}");
                 try
@@ -86,14 +91,17 @@ internal sealed class Session : IAsyncDisposable
         {
             // A bounded wait, not the bare call: on an empty graph (headless CI) enumeration
             // still completes, but a missing daemon must fail fast instead of hanging the sample.
-            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var bound = new CancellationTokenSource(
+                TimeSpan.FromSeconds(10),
+                TimeProvider.System
+            );
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
                 bound.Token
             );
             try
             {
-                await registry.WaitForInitialEnumerationAsync(linked.Token).ConfigureAwait(false);
+                await registry.ReadyAsync(linked.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {

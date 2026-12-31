@@ -1,7 +1,5 @@
 using System.Buffers.Binary;
-using System.Collections.Immutable;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
@@ -17,17 +15,9 @@ namespace PipeWire.NET.Tests;
 /// </remarks>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class SpaPodMalformedTests : PipeWireTestBase
 {
-    /// <summary>Builds a pod header that claims <paramref name="declared"/> body bytes.</summary>
-    private static byte[] Pod(SpaType type, uint declared, int actualBodyBytes)
-    {
-        byte[] pod = new byte[8 + actualBodyBytes];
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(0, 4), declared);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(4, 4), (uint)type);
-        return pod;
-    }
-
     [TestMethod]
     public void EveryFixedSizeTypeWithABodyTooShortForIt_IsRefused()
     {
@@ -83,6 +73,7 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
                 SpaPod.TryParse(pod, out SpaValue? value),
                 $"{type} with {needs} bytes is valid"
             );
+            // ! Asserted above.
             Assert.AreEqual(type, value!.Type);
         }
     }
@@ -103,7 +94,7 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
 
         // Exactly eight is a valid object with no properties.
         Assert.IsTrue(SpaPod.TryParse(Pod(SpaType.Object, 8, 8), out SpaValue? empty));
-        Assert.AreEqual(0, ((SpaObject)empty!).Properties.Length);
+        Assert.IsEmpty(Assert.IsInstanceOfType<SpaObject>(empty).Properties);
     }
 
     [TestMethod]
@@ -111,7 +102,9 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
     {
         // A choice opens with four uint32s. Anything shorter cannot say what its children are.
         foreach (uint declared in (uint[])[0, 8, 15])
+        {
             Assert.IsFalse(SpaPod.TryParse(Pod(SpaType.Choice, declared, (int)declared), out _));
+        }
 
         // Sixteen exactly is an empty choice, which is legal.
         byte[] pod = Pod(SpaType.Choice, 16, 16);
@@ -120,7 +113,7 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(20, 4), (uint)SpaType.Int);
 
         Assert.IsTrue(SpaPod.TryParse(pod, out SpaValue? value));
-        Assert.AreEqual(0, ((SpaChoice)value!).Alternatives.Length);
+        Assert.IsEmpty(Assert.IsInstanceOfType<SpaChoice>(value).Alternatives);
     }
 
     [TestMethod]
@@ -152,10 +145,12 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
     public void ASequenceBodyTooShortForItsUnit_IsRefused()
     {
         foreach (uint declared in (uint[])[0, 4, 7])
+        {
             Assert.IsFalse(SpaPod.TryParse(Pod(SpaType.Sequence, declared, (int)declared), out _));
+        }
 
         Assert.IsTrue(SpaPod.TryParse(Pod(SpaType.Sequence, 8, 8), out SpaValue? value));
-        Assert.AreEqual(0, ((SpaSequence)value!).Controls.Length);
+        Assert.IsEmpty(Assert.IsInstanceOfType<SpaSequence>(value).Controls);
     }
 
     [TestMethod]
@@ -168,7 +163,7 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         );
 
         Assert.IsTrue(
-            SpaPod.TryParse(Pod(SpaType.Pointer, (uint)(8 + IntPtr.Size), 8 + IntPtr.Size), out _)
+            SpaPod.TryParse(Pod(SpaType.Pointer, (uint)(8 + nint.Size), 8 + nint.Size), out _)
         );
     }
 
@@ -224,18 +219,18 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         pod[10] = (byte)'c';
 
         Assert.IsTrue(SpaPod.TryParse(pod, out SpaValue? value));
-        Assert.AreEqual("abc", ((SpaString)value!).Value);
+        Assert.AreEqual("abc", Assert.IsInstanceOfType<SpaString>(value).Value);
     }
 
     [TestMethod]
     public void AnEmptyStringAndAZeroLengthOne_BothReadAsEmpty()
     {
         Assert.IsTrue(SpaPod.TryParse(Pod(SpaType.String, 0, 0), out SpaValue? zero));
-        Assert.AreEqual(string.Empty, ((SpaString)zero!).Value);
+        Assert.AreEqual(string.Empty, Assert.IsInstanceOfType<SpaString>(zero).Value);
 
         byte[] justNul = Pod(SpaType.String, 1, 8);
         Assert.IsTrue(SpaPod.TryParse(justNul, out SpaValue? terminated));
-        Assert.AreEqual(string.Empty, ((SpaString)terminated!).Value);
+        Assert.AreEqual(string.Empty, Assert.IsInstanceOfType<SpaString>(terminated).Value);
     }
 
     [TestMethod]
@@ -246,10 +241,12 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         {
             byte[] bytes = Pod(SpaType.Bytes, (uint)length, length);
             for (int i = 0; i < length; i++)
+            {
                 bytes[8 + i] = (byte)i;
+            }
 
             Assert.IsTrue(SpaPod.TryParse(bytes, out SpaValue? value));
-            Assert.AreEqual(length, ((SpaBytes)value!).Value.Length);
+            Assert.HasCount(length, Assert.IsInstanceOfType<SpaBytes>(value).Value);
         }
     }
 
@@ -286,8 +283,8 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
     {
         (SpaType Type, SpaValue Item)[] cases =
         [
-            (SpaType.Bool, new SpaBool(true)),
-            (SpaType.Id, new SpaId(9)),
+            (SpaType.Bool, new SpaBool(Value: true)),
+            (SpaType.Id, new SpaId(SpaIdValue.FromRaw(9))),
             (SpaType.Int, new SpaInt(-9)),
             (SpaType.Float, new SpaFloat(1.5f)),
             (SpaType.Long, new SpaLong(long.MaxValue)),
@@ -330,21 +327,6 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         Assert.IsFalse(SpaPod.TryParse(full.AsSpan(0, 10), out _));
     }
 
-    /// <summary>An object holding one property whose value size is attacker-chosen.</summary>
-    private static byte[] PropertyOfSize(uint valueSize)
-    {
-        byte[] pod = new byte[32];
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(0), (uint)(pod.Length - 8));
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(4), (uint)SpaType.Object);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(8), (uint)SpaType.ObjectProps);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(12), 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(16), 1);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(20), 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(24), valueSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(28), (uint)SpaType.Int);
-        return pod;
-    }
-
     [TestMethod]
     public void APropertySizeThatOverflowsAnInt_IsRefusedRatherThanThrowing()
     {
@@ -358,28 +340,42 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
             if (
                 SpaPod.TryParse(PropertyOfSize(size), out SpaValue? value) && value is SpaObject obj
             )
-                Assert.AreEqual(0, obj.Properties.Length, $"size {size} produced a property");
+            {
+                Assert.IsEmpty(obj.Properties, $"size {size} produced a property");
+            }
         }
     }
 
     [TestMethod]
     public void EveryTruncationAndByteFlipOfAValidPod_IsRefusedRatherThanThrowing()
     {
-        Span<byte> buf = stackalloc byte[512];
-        var builder = new SpaPodBuilder(buf);
-        builder.PushObject(SpaType.ObjectProps, SpaParamType.Props);
-        builder.AddInt(SpaProp.Volume, 42);
-        builder.AddChoiceEnum(SpaFormat.VideoFormat, SpaVideoFormat.Bgra, SpaVideoFormat.Rgba);
-        byte[] pod = builder.GetPod().ToArray();
+        byte[] pod = SpaPod.ToBytes(
+            new SpaObject(
+                SpaType.ObjectProps,
+                SpaParamType.Props,
+                [
+                    new(SpaProp.Volume, new SpaInt(42)),
+                    new(
+                        SpaFormat.VideoFormat,
+                        SpaChoice.OneOf(
+                            new SpaId(SpaVideoFormat.Bgra),
+                            new SpaId(SpaVideoFormat.Rgba)
+                        )
+                    ),
+                ]
+            )
+        );
 
         for (int len = 0; len < pod.Length; len++)
-            SpaPod.TryParse(pod.AsSpan(0, len), out _);
+        {
+            _ = SpaPod.TryParse(pod.AsSpan(0, len), out _);
+        }
 
         for (int i = 0; i < pod.Length; i++)
         {
             byte[] flipped = [.. pod];
             flipped[i] ^= 0xFF;
-            SpaPod.TryParse(flipped, out _);
+            _ = SpaPod.TryParse(flipped, out _);
         }
     }
 
@@ -392,7 +388,7 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         "abc"u8.CopyTo(pod.AsSpan(8));
 
         Assert.IsTrue(SpaPod.TryParse(pod, out SpaValue? value));
-        Assert.AreEqual("abc", ((SpaString)value!).Value);
+        Assert.AreEqual("abc", Assert.IsInstanceOfType<SpaString>(value).Value);
     }
 
     [TestMethod]
@@ -402,15 +398,16 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
         // otherwise parse as a valid object missing its last property. Downstream that reads as a
         // producer that simply did not offer it, which is indistinguishable from a real negotiation
         // result.
-        Span<byte> buffer = stackalloc byte[256];
-        var builder = new SpaPodBuilder(buffer);
-
-        builder.PushObject(SpaType.ObjectFormat, SpaParamType.EnumFormat);
-        builder.AddId(SpaFormat.MediaType, SpaMediaType.Video);
-        builder.AddRectangle(SpaFormat.VideoSize, 1920, 1080);
-        builder.Pop();
-
-        byte[] whole = builder.GetPod().ToArray();
+        byte[] whole = SpaPod.ToBytes(
+            new SpaObject(
+                SpaType.ObjectFormat,
+                SpaParamType.EnumFormat,
+                [
+                    new(SpaFormat.MediaType, new SpaId(SpaMediaType.Video)),
+                    new(SpaFormat.VideoSize, new SpaRectangle(1920, 1080)),
+                ]
+            )
+        );
         Assert.IsTrue(
             SpaPod.TryParse(whole, out _),
             "the intact pod must parse, or this proves nothing"
@@ -431,43 +428,36 @@ public sealed class SpaPodMalformedTests : PipeWireTestBase
     }
 
     [TestMethod]
-    public void AMalformedChoiceDeclined_LeavesTheReaderWhereItFoundIt()
+    public void AChoiceThatEndsInItsHeader_IsRefused()
     {
-        // The caller falls back to a plain typed read on the same reader when a choice is declined,
-        // so a decline that moves the position does not fail loudly: it silently reads the wrong
-        // bytes as the value. The position has to be restored on decline, the same as for a plain
-        // not-a-choice value, or a malformed choice corrupts whatever is read next.
-        foreach (int truncateTo in (int[])[8, 12, 16, 20])
+        byte[] whole = SpaPod.ToBytes(SpaChoice.OneOf(new SpaLong(1)));
+        for (int length = 8; length < 24; length += 4)
         {
-            var body = new List<byte>();
-            body.AddRange(BitConverter.GetBytes(3u)); // choiceType (Enum)
-            body.AddRange(BitConverter.GetBytes(0u)); // flags
-            body.AddRange(BitConverter.GetBytes(8u)); // childSize
-            body.AddRange(BitConverter.GetBytes((uint)SpaType.Long));
-
-            // Header plus body, written directly: the point is a pod whose declared size is honest
-            // and whose bytes run out early.
-            var pod = new byte[8 + body.Count];
-            BitConverter.TryWriteBytes(pod.AsSpan(0, 4), (uint)body.Count);
-            BitConverter.TryWriteBytes(pod.AsSpan(4, 4), (uint)SpaType.Choice);
-            body.CopyTo(pod, 8);
-
-            byte[] cut = pod[..Math.Min(truncateTo, pod.Length)];
-
-            var reader = new SpaPodReader(cut);
-            Assert.IsFalse(
-                reader.TryUnwrapChoice(out _),
-                $"a choice truncated to {truncateTo} bytes was accepted"
-            );
-
-            // The proof that the position came back: the same reader now reads the header it would
-            // have read had nothing been attempted.
-            var again = new SpaPodReader(cut);
-            Assert.AreEqual(
-                again.TryUnwrapChoice(out _),
-                reader.TryUnwrapChoice(out _),
-                $"a second attempt at {truncateTo} bytes behaved differently, so the position moved"
-            );
+            Assert.IsFalse(SpaPod.TryParse(whole.AsSpan(0, length), out _), $"{length} bytes");
         }
+    }
+
+    /// <summary>Builds a pod header that claims <paramref name="declared"/> body bytes.</summary>
+    private static byte[] Pod(SpaType type, uint declared, int actualBodyBytes)
+    {
+        byte[] pod = new byte[8 + actualBodyBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(0, 4), declared);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(4, 4), (uint)type);
+        return pod;
+    }
+
+    /// <summary>An object holding one property whose value size is attacker-chosen.</summary>
+    private static byte[] PropertyOfSize(uint valueSize)
+    {
+        byte[] pod = new byte[32];
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(0), (uint)(pod.Length - 8));
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(4), (uint)SpaType.Object);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(8), (uint)SpaType.ObjectProps);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(12), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(16), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(20), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(24), valueSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(pod.AsSpan(28), (uint)SpaType.Int);
+        return pod;
     }
 }

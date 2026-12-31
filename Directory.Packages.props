@@ -2,28 +2,25 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
-  <!-- $(DotNetPackageVersion) follows the target framework; Directory.Build.targets sets it. -->
   <ItemGroup>
     <PackageVersion Include="DotNet.ReproducibleBuilds" Version="2.0.5" />
-    <!-- Each target framework takes the runtime packages of its own servicing line, so net10.0
-         consumers are not pulled onto .NET 11 packages for no API they use. -->
-    <PackageVersion
-      Include="Microsoft.Extensions.Logging.Abstractions"
-      Version="$(DotNetPackageVersion)"
-      Condition="'$(TargetFramework)' == 'net11.0'"
-    />
-    <PackageVersion
-      Include="Microsoft.Extensions.Logging.Abstractions"
-      Version="$(DotNetPackageVersion)"
-      Condition="'$(TargetFramework)' != 'net11.0'"
-    />
-    <PackageVersion Include="MinVer" Version="8.0.0" />
-    <PackageVersion Include="Tmds.DBus.Protocol" Version="0.95.2" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="5.6.0" />
-    <PackageVersion Include="MSTest.TestFramework" Version="4.5.3" />
-    <PackageVersion Include="MSTest.TestAdapter" Version="4.5.3" />
-    <PackageVersion Include="Microsoft.Testing.Platform.MSBuild" Version="2.5.3" />
-
     <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.12.0" />
+    <PackageVersion Include="MinVer" Version="8.0.0" />
+    <PackageVersion Include="MSTest" Version="4.5.3" />
+    <PackageVersion Include="Tmds.DBus.Protocol" Version="0.95.2" />
+  </ItemGroup>
+  <!-- The runtime's packages of each framework's own release line, so a net10.0 consumer is not pulled onto .NET 11's. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.1" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' != 'net11.0'">
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
+  </ItemGroup>
+  <!-- libclang natives for the generator (generate/Generate.cs). Their major must match the LLVM install whose builtin
+       headers the generator passes as the clang resource directory. -->
+  <ItemGroup>
+    <PackageVersion Include="libclang.runtime.linux-x64" Version="23.1.5" />
+    <PackageVersion Include="libClangSharp.runtime.linux-x64" Version="23.1.5" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
   </ItemGroup>
 </Project>

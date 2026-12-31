@@ -1,7 +1,8 @@
+#pragma warning disable MA0045 // The camera is set up from a property, before any test awaits something.
+#pragma warning disable CA1031 // Whatever is thrown is what the test reports.
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace PipeWire.NET.Tests;
 
@@ -26,11 +27,11 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 internal sealed class VirtualCamera : IAsyncDisposable
 {
-    /// <summary>A number well clear of any real device, so a real camera is never disturbed.</summary>
-    private const int VideoNr = 42;
-
     /// <summary>The label the v4l2 node carries, which is how the graph node is recognised.</summary>
     public const string CardLabel = "pwnet-virtual-cam";
+
+    /// <summary>A number well clear of any real device, so a real camera is never disturbed.</summary>
+    private const int VideoNr = 42;
 
     private readonly Process _feeder;
 
@@ -40,45 +41,8 @@ internal sealed class VirtualCamera : IAsyncDisposable
         DevicePath = devicePath;
     }
 
-    /// <summary>The device the camera appears at.</summary>
+    /// <summary>Gets the device the camera appears at.</summary>
     public string DevicePath { get; }
-
-    private static bool Run(string file, string args, out string output)
-    {
-        try
-        {
-            using Process? p = Process.Start(
-                new ProcessStartInfo(file, args)
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                }
-            );
-
-            if (p is null)
-            {
-                output = "could not start " + file;
-                return false;
-            }
-
-            output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-            p.WaitForExit(20_000);
-            return p.HasExited && p.ExitCode == 0;
-        }
-        catch (Exception ex)
-        {
-            output = ex.Message;
-            return false;
-        }
-    }
-
-    /// <summary>Whether the loaded module advertises capture only while a writer is attached.</summary>
-    private static bool LoadedWithExclusiveCaps()
-    {
-        const string param = "/sys/module/v4l2loopback/parameters/exclusive_caps";
-        return File.Exists(param) && File.ReadAllText(param).TrimStart().StartsWith('Y');
-    }
 
     /// <summary>
     /// Creates the loopback device and starts feeding it, or reports why it could not.
@@ -99,7 +63,9 @@ internal sealed class VirtualCamera : IAsyncDisposable
         // session manager never produced a node at all. A device left loaded the old way is
         // reloaded rather than reused, for the same reason.
         if (File.Exists(device) && LoadedWithExclusiveCaps())
+        {
             _ = Run("sudo", "-n modprobe -r v4l2loopback", out _);
+        }
 
         if (!File.Exists(device))
         {
@@ -115,12 +81,16 @@ internal sealed class VirtualCamera : IAsyncDisposable
                 Assert.Inconclusive($"could not load v4l2loopback: {modprobe.Trim()}");
             }
 
-            for (var i = 0; i < 50 && !File.Exists(device); i++)
-                await Task.Delay(100, ct);
+            for (int i = 0; i < 50 && !File.Exists(device); i++)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(100), TimeProvider.System, ct);
+            }
         }
 
         if (!File.Exists(device))
+        {
             Assert.Inconclusive($"{device} did not appear after loading v4l2loopback.");
+        }
 
         // ffmpeg rather than gst: this box's gst has neither v4l2src nor v4l2sink.
         var psi = new ProcessStartInfo("ffmpeg")
@@ -152,23 +122,29 @@ internal sealed class VirtualCamera : IAsyncDisposable
             psi.ArgumentList.Add(arg);
         }
 
-        Process? feeder = Process.Start(psi);
+        var feeder = Process.Start(psi);
         if (feeder is null)
+        {
             Assert.Inconclusive("could not start ffmpeg to feed the virtual camera.");
+        }
 
         // Drained, not merely redirected. A child whose pipe fills up blocks writing to it and then
         // never exits, which hangs teardown - and with the test host holding the read end, the whole
         // run stops rather than the one test.
         var stderr = new System.Text.StringBuilder();
-        feeder!.OutputDataReceived += (_, _) => { };
+        feeder.OutputDataReceived += (_, _) => { };
         feeder.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is not null)
+            {
                 lock (stderr)
                 {
                     if (stderr.Length < 4000)
+                    {
                         stderr.AppendLine(e.Data);
+                    }
                 }
+            }
         };
 
         feeder.BeginOutputReadLine();
@@ -177,13 +153,16 @@ internal sealed class VirtualCamera : IAsyncDisposable
         var camera = new VirtualCamera(feeder, device);
 
         // A moment for ffmpeg to open the device; if it failed it has already exited.
-        await Task.Delay(700, ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(700), TimeProvider.System, ct);
 
         if (feeder.HasExited)
         {
             string err;
             lock (stderr)
+            {
                 err = stderr.ToString();
+            }
+
             Assert.Inconclusive($"ffmpeg could not feed {device}: {err.Trim()}");
         }
 
@@ -210,5 +189,42 @@ internal sealed class VirtualCamera : IAsyncDisposable
 
         // The module stays loaded deliberately. Unloading it races any other client that has the
         // device open, and leaving it costs nothing: the next run reuses the same device.
+    }
+
+    private static bool Run(string file, string args, out string output)
+    {
+        try
+        {
+            using var p = Process.Start(
+                new ProcessStartInfo(file, args)
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                }
+            );
+
+            if (p is null)
+            {
+                output = "could not start " + file;
+                return false;
+            }
+
+            output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+            p.WaitForExit(20_000);
+            return p.HasExited && p.ExitCode == 0;
+        }
+        catch (Exception ex)
+        {
+            output = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Whether the loaded module advertises capture only while a writer is attached.</summary>
+    private static bool LoadedWithExclusiveCaps()
+    {
+        const string Param = "/sys/module/v4l2loopback/parameters/exclusive_caps";
+        return File.Exists(Param) && File.ReadAllText(Param).AsSpan().TrimStart() is ['Y', ..];
     }
 }

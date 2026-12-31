@@ -1,5 +1,3 @@
-using PipeWire.NET.Interop;
-
 namespace PipeWire.NET.Media;
 
 /// <summary>What kind of timeline a sync descriptor is.</summary>

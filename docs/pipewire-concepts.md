@@ -20,16 +20,18 @@ The graph is made of a few object kinds. You will meet these five constantly:
 |---|---|---|
 | **Node** | A thing that produces or consumes media. A microphone, a speaker, Firefox's audio, your app. | `PipeWireNode`, `PipeWireNodeProxy` |
 | **Port** | A node's input or output, one per channel for audio. Nodes are linked port to port. | `PipeWirePort`, `PipeWirePortProxy` |
-| **Link** | A connection between one output port and one input port. | `PipeWireLink`, `registry.CreateLink` |
+| **Link** | A connection between one output port and one input port. | `PipeWireLink`, `registry.CreateLinkAsync` |
 | **Device** | The hardware behind nodes: a sound card with profiles and routes. | `PipeWireDevice`, `PipeWireDeviceProxy` |
-| **Metadata** | A key/value store the whole session shares. The default sink lives here. | `PipeWireMetadata`, `registry.BindMetadata` |
+| **Metadata** | A key/value store the whole session shares. The default sink lives here. | `PipeWireMetadata`, `registry.BindMetadataAsync` |
 
 Three more appear in a graph listing and matter less day to day: **Client** (another process
 connected to the daemon), **Module** and **Factory** (what the daemon loaded, and what it can
 create), and **Core** (the connection itself).
 
-Every object has a numeric **id**, unique for as long as it exists and never reused while it does.
-Ids are how you refer to anything: `registry.BindNode(id)`, `CreateLink(outputPortId, inputPortId)`.
+Every object has a numeric **id**, unique while the object exists. The daemon gives the lowest free one to
+the next object, so an id you kept may name something else later; the **serial** is never used again. The
+library takes the object itself, `await registry.BindAsync(node, cancellationToken)` or `CreateLinkAsync(output, input)`, and refuses one
+that is gone.
 
 ## Properties, and media.class
 
@@ -63,13 +65,12 @@ are overriding policy, which is legitimate but is your problem to maintain.
 Session-wide state lives in a metadata store called `default`:
 
 ```csharp
-PipeWireMetadataProxy? store = registry.BindMetadata("default");
+PipeWireMetadataProxy? store = await registry.BindMetadataAsync("default", cancellationToken);
 if (store is not null)
 {
     await using (store)
     {
-        await store.ReadyAsync(cancellationToken);
-        Console.WriteLine($"default sink: {store.DefaultAudioSink?.NameValue}");
+        Console.WriteLine($"default sink: {new PipeWireDefaultDevices(store).AudioSink}");
     }
 }
 ```
@@ -117,24 +118,20 @@ permissions through its proxy:
 ```csharp
 using System.Collections.Immutable;
 
-await using PipeWireClientProxy client = registry.BindClient(clientId);
-await client.ReadyAsync(cancellationToken);
+await using PipeWireClientProxy client = await registry.BindAsync(sandboxed, cancellationToken);
 
 ImmutableArray<PipeWireObjectPermission> current =
-    await client.GetPermissionsAsync(cancellationToken: cancellationToken);
+    await client.GetPermissionsAsync(cancellationToken);
 
 // Deny everything, then grant exactly one node. The default is written for you, which is what
 // makes this the safe shape: nothing is left permitted by omission.
 await client.ConfineToAsync(
-    [new PipeWireObjectPermission(nodeId, PipeWirePermissions.ReadWriteExecuteMetadataLink)],
+    [new PipeWireObjectPermission(speaker, PipeWirePermissions.All)],
     cancellationToken);
 ```
 
-Two things to know. Only one permissions read can be in flight per proxy, because the reply arrives
-on an event with no sequence number and a second reader has no way to tell which answer is its own;
-a second overlapping call is refused rather than given somebody else's result. And the permission
-set to grant is `ReadWriteExecuteMetadataLink`, not `All` - upstream's `PW_PERM_ALL` is `RWXM` and
-leaves `L` out, so `All` silently withholds the right to link.
+Only one permissions read can be in flight per proxy: the reply carries nothing that says which
+request it answers, so a second overlapping call is refused.
 
 Withdrawing read access from a client that already has it can abort a daemon (1.6.9 and earlier); see the remarks
 on `PipeWireClientProxy`.

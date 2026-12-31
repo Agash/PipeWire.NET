@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -29,7 +28,7 @@ public sealed record PipeWireTag(
 
         var pairs = ImmutableArray.CreateBuilder<KeyValuePair<string, string>>();
 
-        if (param[(uint)SpaParamTag.Info] is SpaStruct info)
+        if (param[SpaParamTag.Info] is SpaStruct info)
         {
             // Skips the leading count and reads pairs until they run out.
             int start = !info.Fields.IsDefaultOrEmpty && info.Fields[0] is SpaInt ? 1 : 0;
@@ -41,7 +40,7 @@ public sealed record PipeWireTag(
         }
 
         return new PipeWireTag(
-            (SpaDirection)(param[(uint)SpaParamTag.Direction] is SpaId d ? d.Value : 0),
+            param.Id<SpaDirection>(SpaParamTag.Direction) ?? 0,
             pairs.ToImmutable()
         );
     }
@@ -61,12 +60,8 @@ public sealed record PipeWireTag(
             SpaType.ObjectParamTag,
             SpaParamType.Tag,
             [
-                new SpaPodProperty((uint)SpaParamTag.Direction, 0, new SpaId((uint)Direction)),
-                new SpaPodProperty(
-                    (uint)SpaParamTag.Info,
-                    0,
-                    new SpaStruct(fields.MoveToImmutable())
-                ),
+                new SpaPodProperty(SpaParamTag.Direction, 0, new SpaId(Direction)),
+                new SpaPodProperty(SpaParamTag.Info, 0, new SpaStruct(fields.MoveToImmutable())),
             ]
         );
     }

@@ -21,25 +21,30 @@ namespace PipeWire.NET.Interop;
 [SupportedOSPlatform("linux")]
 internal static class FdInterop
 {
+    // SAFETY: every pointer is to a local that outlives the call, and the descriptor is borrowed for as long.
+
     /// <summary>The lowest descriptor a duplication may return, just above stdio.</summary>
     private const int LowestDuplicate = 3;
 
     /// <summary>Whether <paramref name="fd"/> is a socket that is listening for connections.</summary>
     /// <remarks>False for a non-socket (<c>ENOTSOCK</c>) as well as for a connected socket.</remarks>
-    internal static unsafe bool IsListeningSocket(int fd)
+    internal static bool IsListeningSocket(int fd)
     {
         int listening = 0;
         int size = sizeof(int);
-        if (
-            NativeLibc.getsockopt(
-                fd,
-                NativeLibc.SOL_SOCKET,
-                NativeLibc.SO_ACCEPTCONN,
-                &listening,
-                &size
-            ) < 0
-        )
-            return false;
+        unsafe
+        {
+            if (
+                NativeLibc.getsockopt(
+                    fd,
+                    NativeLibc.SOL_SOCKET,
+                    NativeLibc.SO_ACCEPTCONN,
+                    &listening,
+                    &size
+                ) < 0
+            )
+                return false;
+        }
 
         return listening != 0;
     }
@@ -66,14 +71,17 @@ internal static class FdInterop
     /// </remarks>
     internal static SafeFileHandle DuplicateWithCloseOnExec(int fd)
     {
-        int duplicate = NativeLibc.fcntl(fd, NativeLibc.F_DUPFD_CLOEXEC, LowestDuplicate);
-        if (duplicate < 0)
-            throw new PipeWireInteropException(
-                "fcntl(F_DUPFD_CLOEXEC)",
-                -Marshal.GetLastPInvokeError()
-            );
+        unsafe
+        {
+            int duplicate = NativeLibc.fcntl(fd, NativeLibc.F_DUPFD_CLOEXEC, LowestDuplicate);
+            if (duplicate < 0)
+                throw new PipeWireInteropException(
+                    "fcntl(F_DUPFD_CLOEXEC)",
+                    -Marshal.GetLastPInvokeError()
+                );
 
-        return new SafeFileHandle(duplicate, ownsHandle: true);
+            return new SafeFileHandle(duplicate, ownsHandle: true);
+        }
     }
 
     /// <summary>Runs <paramref name="use"/> on <paramref name="handle"/>'s descriptor.</summary>

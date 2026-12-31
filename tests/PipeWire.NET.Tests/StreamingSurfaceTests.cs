@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -26,44 +26,66 @@ public sealed class StreamingSurfaceTests
     private const string Pipeline =
         "videotestsrc is-live=true pattern=smpte ! video/x-raw,format=BGRA,width=320,height=240,framerate=30/1";
 
-    private static async Task<(PipeWireContext Ctx, GstTestSource Src)> SourceAsync(string name)
-    {
-        GstTestSource.RequireGStreamer();
-        var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync();
-        GstTestSource src = await GstTestSource.StartAsync(
-            ctx,
-            name + "-src",
-            Pipeline,
-            mediaClass: "Video/Source"
-        );
-        return (ctx, src);
-    }
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// A retained frame carries the timestamp a consumer aligns on and the fourcc an importer binds
     /// with. Retention producing frames without those would be pointless.
     /// </summary>
+    /// <summary>
+    /// Handlers already run while a stream connects, before it has a node. What they ask of the node has to have an answer
+    /// then: upstream reads it without looking whether there is one.
+    /// </summary>
+    [TestMethod]
+    public async Task AskingWhoDrives_WhileConnecting_IsAnswered()
+    {
+        await using var ctx = new PipeWireContext("pwnet-early", ConsoleTestLoggerFactory.Instance);
+        await ctx.StartAsync(TestContext.CancellationToken);
+        await using var cap = new PipeWireVideoCapture(ctx, "pwnet-early-sink");
+        var answers = new List<bool>();
+        cap.StateChanged += (_, change) =>
+        {
+            if (change.Current == PipeWireStreamState.Connecting)
+            {
+                cap.TriggerCycle();
+                answers.Add(cap.IsDriving);
+                answers.Add(cap.IsLazy);
+            }
+        };
+
+        cap.Connect(cancellationToken: TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual([false, false], answers);
+    }
+
     [TestMethod]
     [TestCategory("RequiresGStreamer")]
-    public async Task AnOwnedFrame_CarriesWhatAConsumerPullsItFor()
+    public async Task TheLatestFrame_CarriesWhatAConsumerPullsItFor()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-owned");
         await using (ctx)
         await using (src)
         {
-            await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-owned-sink");
-            cap.Retention = FrameRetention.Owned;
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
+            await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-owned-sink")
+            {
+                KeepLatestFrame = true,
+            };
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                cancellationToken: TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
 
             _ = await cap.NextFrame().Within(TimeSpan.FromSeconds(5), cts.Token);
-            _ = cap.TryGetFrame(out PulledVideoFrame? frame);
+            ulong taken;
+            _ = cap.TryGetLatestFrame(out OwnedVideoFrame? kept);
 
-            Assert.IsNotNull(frame, "retention was on but nothing was ever retained");
-            using (frame)
+            Assert.IsNotNull(kept, "the latest frame was to be kept but there is none");
+            using (kept)
             {
+                VideoFrame frame = kept.Frame;
+                taken = frame.SequenceNumber;
                 Assert.AreEqual(320, frame.Width);
                 Assert.AreEqual(240, frame.Height);
                 Assert.AreNotEqual(0UL, frame.SequenceNumber);
@@ -75,35 +97,17 @@ public sealed class StreamingSurfaceTests
             }
 
             // Taking clears it, so the same frame must not come back a second time.
-            bool twice = cap.TryGetFrame(out PulledVideoFrame? again);
-            again?.Dispose();
-            Assert.IsFalse(twice, "a taken frame was handed out again");
-        }
-    }
-
-    /// <summary>Borrowed retention allocates nothing, so it must still deliver a usable frame.</summary>
-    [TestMethod]
-    [TestCategory("RequiresGStreamer")]
-    public async Task ABorrowedFrame_ArrivesAndDescribesItself()
-    {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-        (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-borrow");
-        await using (ctx)
-        await using (src)
-        {
-            await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-borrow-sink");
-            cap.Retention = FrameRetention.Borrowed;
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
-            await cap.WaitForStreamingAsync(cts.Token);
-
-            _ = await cap.NextFrame().Within(TimeSpan.FromSeconds(5), cts.Token);
-            bool got = cap.TryGetBorrowedFrame(out BorrowedVideoFrame frame);
-
-            Assert.IsTrue(got, "borrowed retention was on but nothing was ever retained");
-            Assert.AreEqual(320, frame.Width);
-            Assert.AreEqual(240, frame.Height);
-            Assert.AreNotEqual(DrmFormat.Invalid, frame.DrmFourcc);
-            Assert.IsFalse(cap.TryGetBorrowedFrame(out _), "a taken frame was handed out again");
+            if (cap.TryGetLatestFrame(out OwnedVideoFrame? again))
+            {
+                using (again)
+                {
+                    Assert.AreNotEqual(
+                        taken,
+                        again.Frame.SequenceNumber,
+                        "a taken frame was handed out again"
+                    );
+                }
+            }
         }
     }
 
@@ -115,7 +119,7 @@ public sealed class StreamingSurfaceTests
     [TestCategory("RequiresGStreamer")]
     public async Task AStreamingCapture_ReportsItsQueueAndClock()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-queue");
         await using (ctx)
         await using (src)
@@ -126,11 +130,16 @@ public sealed class StreamingSurfaceTests
             {
                 lock (pts)
                 {
-                    if (pts.Count < 64 && f.PresentationTimestampNs is { } t)
+                    if (pts.Count < 64 && f.Timing.PresentationTime.InNs() is { } t)
+                    {
                         pts.Add(t);
+                    }
                 }
             };
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                cancellationToken: TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
             _ = await pts.Reaching(8).Within(TimeSpan.FromSeconds(5), cts.Token);
 
@@ -144,21 +153,30 @@ public sealed class StreamingSurfaceTests
             // still here. What upstream provides for video is a per-frame header timestamp.
             long[] seen;
             lock (pts)
+            {
                 seen = [.. pts];
+            }
 
-            Assert.IsTrue(
-                seen.Length > 1,
+            Assert.IsGreaterThan(
+                1,
+                seen.Length,
                 $"only {seen.Length} frames carried a presentation time"
             );
-            Assert.IsTrue(
-                seen[^1] > seen[0],
-                $"the frames' presentation times did not advance while streaming ({seen[0]} then {seen[^1]})"
+            Assert.IsGreaterThan(
+                seen[0],
+                seen[^1],
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"the frames' presentation times did not advance while streaming ({seen[0]} then {seen[^1]})"
+                )
             );
 
             // An ordinary consumer is not lazily scheduled, and if it were it would still have to
             // report a queue - the two answers must at least be consistent with each other.
             if (cap.IsLazy)
+            {
                 Assert.IsNotNull(cap.Queue, "a lazy stream must still report its queue");
+            }
         }
     }
 
@@ -167,20 +185,23 @@ public sealed class StreamingSurfaceTests
     [TestCategory("RequiresGStreamer")]
     public async Task UpdatingPropertiesOnALiveStream_IsAccepted()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-props");
         await using (ctx)
         await using (src)
         {
             await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-props-sink");
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                cancellationToken: TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
 
             int changed = cap.UpdateProperties(
                 new Dictionary<string, string> { ["media.name"] = "renamed-while-running" }
             );
 
-            Assert.IsTrue(changed > 0, "the daemon reported no property change");
+            Assert.IsGreaterThan(0, changed, "the daemon reported no property change");
 
             // Still delivering afterwards: a retag must not disturb the link. Counting frames
             // across the change is what shows that, where reading the queue only shows the object
@@ -189,7 +210,7 @@ public sealed class StreamingSurfaceTests
             cap.FrameReady += (_, _) => after.Increment();
             _ = await after.AtLeast(1).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-            Assert.IsTrue(after.Value > 0, "no frame arrived after the stream was retagged");
+            Assert.IsGreaterThan(0, after.Value, "no frame arrived after the stream was retagged");
         }
     }
 
@@ -201,33 +222,39 @@ public sealed class StreamingSurfaceTests
     [TestCategory("RequiresGStreamer")]
     public async Task SkippingFrames_DoesNotStopTheStream()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-skip");
         await using (ctx)
         await using (src)
         {
             var seen = new Tally();
             await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-skip-sink");
-            cap.FrameReady += (s, _) =>
+            cap.FrameReady += (_, frame) =>
             {
                 // Every other frame goes back unused.
                 if (seen.Increment() % 2 == 0)
-                    s.SkipCurrentFrame();
+                {
+                    frame.Skip();
+                }
             };
 
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                cancellationToken: TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
             _ = await seen.AtLeast(5).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-            Assert.IsTrue(seen.Value > 4, "too few frames arrived while skipping half");
+            Assert.IsGreaterThan(4, seen.Value, "too few frames arrived while skipping half");
 
             // And it is still delivering after all that skipping, which returning a buffer unused
             // must not disturb.
             int atRest = seen.Value;
             _ = await seen.AtLeast(atRest + 1).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-            Assert.IsTrue(
-                seen.Value > atRest,
+            Assert.IsGreaterThan(
+                atRest,
+                seen.Value,
                 "frames stopped arriving after buffers were skipped"
             );
         }
@@ -245,38 +272,48 @@ public sealed class StreamingSurfaceTests
     [TestCategory("RequiresGStreamer")]
     public async Task HeldFrames_KeepTheirBuffersWhileTheStreamRuns()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-hold");
         await using (ctx)
         await using (src)
         {
             const int InFlight = 3;
-            Queue<(long Fd, PipeWireFrameHold Hold)> held = new();
+            Queue<(int Fd, OwnedVideoFrame Frame)> held = new();
             var seen = new Tally();
             int reused = 0;
             await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-hold-sink");
-            cap.FrameReady += (s, frame) =>
+            cap.FrameReady += (_, frame) =>
             {
-                long fd = frame.Planes.IsEmpty ? frame.Fd : frame.Planes[0].Fd;
+                int fd = frame.Planes[0].Fd;
                 if (held.Any(h => h.Fd == fd))
                 {
                     reused++;
                 }
 
-                held.Enqueue((fd, s.HoldCurrentFrame()));
+                held.Enqueue((fd, frame.Hold()));
                 if (held.Count > InFlight)
                 {
-                    held.Dequeue().Hold.Dispose();
+                    held.Dequeue().Frame.Dispose();
                 }
 
                 _ = seen.Increment();
             };
 
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                cancellationToken: TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
             _ = await seen.AtLeast(21).Within(TimeSpan.FromSeconds(10), cts.Token);
 
-            Assert.IsTrue(seen.Value > 20, $"{seen.Value} frames arrived with {InFlight} held");
+            Assert.IsGreaterThan(
+                20,
+                seen.Value,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{seen.Value} frames arrived with {InFlight} held"
+                )
+            );
             Assert.AreEqual(0, reused, "a held buffer was delivered again before it was released");
         }
     }
@@ -296,7 +333,7 @@ public sealed class StreamingSurfaceTests
     [TestCategory("RequiresGStreamer")]
     public async Task ARenegotiationAGstProducerMayNotAnswer_LeavesThisSideUsable()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-gstreneg");
         await using (ctx)
         await using (src)
@@ -307,13 +344,16 @@ public sealed class StreamingSurfaceTests
             await using (var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-gstreneg-sink"))
             {
                 cap.FrameReady += (_, _) => frames.Increment();
-                cap.StateChanged += (_, _, state) => last = state;
+                cap.StateChanged += (_, state) => last = state.Current;
 
-                cap.Connect(PipeWireTarget.Id(src.NodeId));
+                cap.Connect(
+                    PipeWireTarget.Id(src.NodeId),
+                    cancellationToken: TestContext.CancellationToken
+                );
                 await cap.WaitForStreamingAsync(cts.Token);
                 _ = await frames.AtLeast(1).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-                Assert.IsTrue(frames.Value > 0, "the gst producer never delivered a frame");
+                Assert.IsGreaterThan(0, frames.Value, "the gst producer never delivered a frame");
 
                 PixelFormat[] formats = [PixelFormat.Bgra];
                 Assert.IsTrue(
@@ -323,7 +363,7 @@ public sealed class StreamingSurfaceTests
 
                 // Long enough for the peer to either re-settle the link or wedge. Either is a pass;
                 // what is not is this side being taken down with it.
-                await Task.Delay(TimeSpan.FromSeconds(3), cts.Token);
+                await Task.Delay(TimeSpan.FromSeconds(3), TimeProvider.System, cts.Token);
 
                 Assert.AreNotEqual(
                     PipeWireStreamState.Error,
@@ -337,7 +377,7 @@ public sealed class StreamingSurfaceTests
             // Teardown of the renegotiating stream completed (the await using above would otherwise
             // still be in it), and the connection still answers afterwards.
             await using var reg = new PipeWireRegistry(ctx);
-            await reg.WaitForInitialEnumerationAsync(cts.Token);
+            await reg.ReadyAsync(cts.Token);
 
             Assert.IsTrue(
                 reg.Current.Nodes.Any(),
@@ -360,7 +400,7 @@ public sealed class StreamingSurfaceTests
     [TestMethod]
     public async Task RequestingADifferentFormat_IsSentAndSurvived()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-surface-reneg",
@@ -377,13 +417,16 @@ public sealed class StreamingSurfaceTests
             30
         );
 
-        src.FillFrame += (_, pixels, _, _, _, _) =>
+        src.FillFrame = buffer =>
         {
-            pixels.Fill(0x40);
+            buffer.Pixels.Fill(0x40);
             return true;
         };
 
-        src.Connect(options: new() { AutoConnect = false });
+        src.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         uint nodeId = await src.WaitForNodeIdAsync(cts.Token);
 
@@ -391,27 +434,36 @@ public sealed class StreamingSurfaceTests
 
         var before = new Tally();
         var afterReneg = new Tally();
-        var renegotiated = false;
+        bool renegotiated = false;
         var states = new ConcurrentQueue<PipeWireStreamState>();
 
         cap.FrameReady += (_, _) =>
         {
             if (Volatile.Read(ref renegotiated))
+            {
                 afterReneg.Increment();
+            }
             else
+            {
                 before.Increment();
+            }
         };
 
-        cap.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [PixelFormat.Bgra] });
+        cap.Connect(
+            PipeWireTarget.Id(nodeId),
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
+        );
         await cap.WaitForStreamingAsync(cts.Token);
         _ = await before.AtLeast(1).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-        Assert.IsTrue(
-            before.Value > 0,
+        Assert.IsGreaterThan(
+            0,
+            before.Value,
             "no frame arrived before the renegotiation, so there was nothing to interrupt"
         );
 
-        cap.StateChanged += (_, _, state) => states.Enqueue(state);
+        cap.StateChanged += (_, state) => states.Enqueue(state.Current);
         Volatile.Write(ref renegotiated, true);
 
         // A range the producer's own 320x240 sits inside, so the peer can re-settle on what it
@@ -429,8 +481,9 @@ public sealed class StreamingSurfaceTests
         // however long this waits.
         _ = await afterReneg.AtLeast(1).Within(TimeSpan.FromSeconds(10), cts.Token);
 
-        Assert.IsTrue(
-            afterReneg.Value > 0,
+        Assert.IsGreaterThan(
+            0,
+            afterReneg.Value,
             "no frame arrived in 10 s after a renegotiation request, so the stream did not survive it; "
                 + $"states since: {string.Join(" -> ", states)}"
         );
@@ -440,21 +493,24 @@ public sealed class StreamingSurfaceTests
     [TestCategory("RequiresGStreamer")]
     public async Task AMemFdFrame_MapsToItsOwnPixelsAtItsOffset()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-memfd");
         await using (ctx)
         await using (src)
         {
             var mapped = new Tally();
-            var other = 0;
+            int other = 0;
             var failures = new List<string>();
 
             await using var cap = new PipeWireVideoCapture(ctx, "pwnet-surface-memfd-sink");
             cap.FrameReady += (_, f) =>
             {
                 if (f.Pixels.IsEmpty)
+                {
                     return;
-                if (f.BufferType != PipeWireBufferType.MemFd || f.Fd < 0)
+                }
+
+                if (f.BufferType != PipeWireBufferType.SharedMemory || f.Planes[0].Fd < 0)
                 {
                     Interlocked.Increment(ref other);
                     return;
@@ -462,30 +518,46 @@ public sealed class StreamingSurfaceTests
 
                 string? wrong = GraphSurfaceTests.CompareMappedPixels(f);
                 if (wrong is null)
+                {
                     mapped.Increment();
+                }
                 else
+                {
                     lock (failures)
+                    {
                         failures.Add(wrong);
+                    }
+                }
             };
 
-            cap.Connect(PipeWireTarget.Id(src.NodeId));
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                cancellationToken: TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
             _ = await mapped.AtLeast(6).Within(TimeSpan.FromSeconds(10), cts.Token);
 
             lock (failures)
-                Assert.AreEqual(0, failures.Count, string.Join("; ", failures.Distinct()));
-            Assert.IsTrue(
-                mapped.Value > 5,
-                $"only {mapped.Value} MemFd frames were mapped ({other} frames of another type), so GStreamer's memfd path was not exercised"
+            {
+                Assert.IsEmpty(failures, string.Join("; ", failures.Distinct()));
+            }
+
+            Assert.IsGreaterThan(
+                5,
+                mapped.Value,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"only {mapped.Value} MemFd frames were mapped ({other} frames of another type), so GStreamer's memfd path was not exercised"
+                )
             );
         }
     }
 
     [TestMethod]
     [TestCategory("RequiresGStreamer")]
-    public async Task APullModeCapture_CanTriggerItsOwnCycles()
+    public async Task ADriverCapture_CanTriggerItsOwnCycles()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40), TimeProvider.System);
         (PipeWireContext ctx, GstTestSource src) = await SourceAsync("pwnet-surface-pull");
         await using (ctx)
         await using (src)
@@ -497,20 +569,24 @@ public sealed class StreamingSurfaceTests
 
             // Subscribed before connecting on purpose: that ordering silently failed when the hook
             // was installed on subscription rather than at core creation.
-            cap.CommandReceived += commands.Add;
+            cap.CommandReceived += (_, command) => commands.Add(command);
             cap.FrameReady += (_, _) => Interlocked.Increment(ref frames);
 
-            cap.Connect(PipeWireTarget.Id(src.NodeId), new() { PullMode = true });
+            cap.Connect(
+                PipeWireTarget.Id(src.NodeId),
+                new() { Driver = true },
+                TestContext.CancellationToken
+            );
             await cap.WaitForStreamingAsync(cts.Token);
 
             // Pulled by hand, the way upstream's pull example does from a timer.
             for (int i = 0; i < 10; i++)
             {
-                cap.TriggerProcess();
-                await Task.Delay(40, cts.Token);
+                cap.TriggerCycle();
+                await Task.Delay(TimeSpan.FromMilliseconds(40), TimeProvider.System, cts.Token);
             }
 
-            Assert.IsTrue(Volatile.Read(ref frames) > 0, "no frames arrived while pulling");
+            Assert.IsGreaterThan(0, Volatile.Read(ref frames), "no frames arrived while pulling");
 
             // The subscription above collected commands and nothing looked at them, which meant the
             // dispatch could have delivered nothing at all and this still passed. A stream that
@@ -522,5 +598,19 @@ public sealed class StreamingSurfaceTests
                     + string.Join(", ", seen.Select(c => c.ToString()).Distinct())
             );
         }
+    }
+
+    private static async Task<(PipeWireContext Ctx, GstTestSource Src)> SourceAsync(string name)
+    {
+        GstTestSource.RequireGStreamer();
+        var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
+        await ctx.StartAsync();
+        GstTestSource src = await GstTestSource.StartAsync(
+            ctx,
+            name + "-src",
+            Pipeline,
+            mediaClass: "Video/Source"
+        );
+        return (ctx, src);
     }
 }

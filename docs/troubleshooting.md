@@ -39,7 +39,7 @@ Everything built on that context is dead once it fires; reconnecting means a new
 
 ## Nothing routes itself
 
-**`registry.BindMetadata("default")` returns null.** There is no `default` metadata store, which
+**`await registry.BindMetadataAsync("default", cancellationToken)` returns null.** There is no `default` metadata store, which
 means no session manager is running. The daemon alone does not create one. Start WirePlumber, or do
 the routing yourself with explicit links.
 
@@ -79,10 +79,10 @@ that has not started yet legitimately sends zeroed buffers.
 ## Objects behaving oddly
 
 **The node I created vanished when my program exited.** That is the default, and usually what you
-want. `WithLinger` opts out; then it is yours to destroy with `registry.DestroyGlobalAsync`, and
+want. `Lingers = true` opts out; then it is yours to destroy with `registry.DestroyAsync`, and
 `registry.LingeringIds` lists what you left behind.
 
-**The node I created is still there after my program exited.** You used `WithLinger` (or a previous
+**The node I created is still there after my program exited.** You used `Lingers` (or a previous
 run did). Destroy it by id, or restart the daemon.
 
 **`InvalidOperationException` when binding my own metadata store.** Deliberate. A proxy to a store
@@ -125,7 +125,7 @@ is merely quiet. See [threading-and-lifetimes.md](threading-and-lifetimes.md).
 ## Tests and CI
 
 **Integration tests hang or interfere with your desktop.** Run them against a private session:
-[running-tests.md](running-tests.md) has the recipe and the categories, including the three that must
+[running-tests.md](running-tests.md) has the recipe and the categories, including the two that must
 be asked for by name because they need a session of their own.
 
 ## Reading an exception
@@ -136,7 +136,7 @@ message:
 ```csharp
 try
 {
-    await registry.CreateLink(outputPortId, inputPortId).ExecuteAsync(cancellationToken);
+    await registry.CreateLinkAsync(output, input, cancellationToken: cancellationToken);
 }
 catch (PipeWireException ex)
 {

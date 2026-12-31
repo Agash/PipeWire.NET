@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -20,7 +19,7 @@ public sealed class PipeWireLogTests : PipeWireTestBase
     [TestMethod]
     public async Task EveryLevel_IsAcceptedAndLeavesTheLibraryUsable()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30), TimeProvider.System);
 
         // Settable before anything exists, which is the point: a caller turning logging up to
         // diagnose a startup failure has nowhere else to put the call.
@@ -33,7 +32,9 @@ public sealed class PipeWireLogTests : PipeWireTestBase
         await ctx.StartAsync(cts.Token);
 
         foreach (PipeWireLogLevel level in Enum.GetValues<PipeWireLogLevel>())
+        {
             PipeWireLog.SetLevel(level);
+        }
 
         // Back to what the process started with. The level is global to the library, so leaving it
         // wherever this test finished changes every test that runs afterwards.
@@ -43,8 +44,8 @@ public sealed class PipeWireLogTests : PipeWireTestBase
 
         // The connection is unharmed by any of it.
         await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
-        Assert.IsTrue(registry.Current.Nodes.Length > 0);
+        await registry.ReadyAsync(cts.Token);
+        Assert.IsNotEmpty(registry.Current.Nodes);
     }
 
     [TestMethod]

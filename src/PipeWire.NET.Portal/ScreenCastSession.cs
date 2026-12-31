@@ -31,28 +31,28 @@ public sealed partial class ScreenCastSession : IAsyncDisposable
         _logger = logger;
     }
 
-    /// <summary>The session's object path on the portal.</summary>
+    /// <summary>Gets the session's object path on the portal.</summary>
     public string Handle { get; }
 
-    /// <summary>The streams, one per source the user picked.</summary>
+    /// <summary>Gets the streams, one per source the user picked.</summary>
     public ImmutableArray<ScreenCastStream> Streams { get; private set; } = [];
 
     /// <summary>
-    /// The token that shares the same sources again without asking
+    /// Gets the token that shares the same sources again without asking
     /// (<see cref="ScreenCastRequest.RestoreToken"/>); null when the choice is not remembered. Each token
     /// is good for one restore.
     /// </summary>
     public string? RestoreToken { get; private set; }
 
     /// <summary>
-    /// Completes when the portal ends the session: the user stopped sharing, or the compositor did.
+    /// Gets a task that completes when the portal ends the session: the user stopped sharing, or the compositor did.
     /// Disposing the session does not complete it.
     /// </summary>
     public Task Closed => _closed.Task;
 
     /// <summary>
     /// Opens the PipeWire remote the streams are on, restricted to them. Pass it to
-    /// <c>PipeWireContext.StartOnFdAsync</c>.
+    /// <c>PipeWireContext.StartAsync</c>.
     /// </summary>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>The remote's descriptor, owned by the caller.</returns>
@@ -115,7 +115,7 @@ public sealed partial class ScreenCastSession : IAsyncDisposable
                 Handle,
                 PortalRequests.SessionInterface,
                 "Closed",
-                (Notification notification) =>
+                notification =>
                 {
                     if (notification.Type == NotificationType.Value && _closed.TrySetResult())
                     {

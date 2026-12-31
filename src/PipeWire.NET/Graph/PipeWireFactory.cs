@@ -10,57 +10,25 @@ namespace PipeWire.NET.Graph;
 /// the daemon being talked to actually has rather than assuming the usual ones are present.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed record PipeWireFactory : IPipeWireObject
+public sealed record PipeWireFactory : PipeWireObject
 {
     internal PipeWireFactory(
-        uint Id,
-        PipeWirePermissions Permissions,
-        uint InterfaceVersion,
-        string? FactoryName,
-        string? TypeName,
-        uint? TypeVersion,
-        uint? ModuleId,
-        PipeWireProperties? Properties = null
+        uint id,
+        PipeWirePermissions permissions,
+        uint interfaceVersion,
+        PipeWireProperties properties
     )
-    {
-        this.Properties = Properties ?? PipeWireProperties.Empty;
-        this.ObjectSerial = this.Properties.Serial;
-        this.Id = Id;
-        this.Permissions = Permissions;
-        this.InterfaceVersion = InterfaceVersion;
-        this.FactoryName = FactoryName;
-        this.TypeName = TypeName;
-        this.TypeVersion = TypeVersion;
-        this.ModuleId = ModuleId;
-    }
-
-    /// <inheritdoc/>
-    public uint Id { get; }
-
-    /// <inheritdoc/>
-    public PipeWireObjectKind Kind => PipeWireObjectKind.Factory;
-
-    /// <inheritdoc/>
-    public PipeWirePermissions Permissions { get; }
-
-    /// <inheritdoc/>
-    public uint InterfaceVersion { get; }
-
-    /// <inheritdoc/>
-    public PipeWireProperties Properties { get; }
-
-    /// <inheritdoc/>
-    public ulong? ObjectSerial { get; }
+        : base(id, permissions, interfaceVersion, properties) { }
 
     /// <summary>The name to pass when creating an object, such as <c>adapter</c> or <c>link-factory</c>.</summary>
-    public string? FactoryName { get; }
+    public string? Name => Properties.Text(PipeWireKeys.FactoryName);
 
     /// <summary>The interface it produces, such as <c>PipeWire:Interface:Node</c>.</summary>
-    public string? TypeName { get; }
+    public string? TypeName => Properties.Text(PipeWireKeys.FactoryTypeName);
 
     /// <summary>The version of that interface it produces.</summary>
-    public uint? TypeVersion { get; }
+    public uint? TypeVersion => Properties.Id(PipeWireKeys.FactoryTypeVersion);
 
     /// <summary>The module that registered it, where the daemon said.</summary>
-    public uint? ModuleId { get; }
+    public uint? ModuleId => Properties.Id(PipeWireKeys.ModuleId);
 }

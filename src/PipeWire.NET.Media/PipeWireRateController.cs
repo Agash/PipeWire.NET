@@ -15,7 +15,7 @@ namespace PipeWire.NET.Media;
 /// </para>
 /// <para>
 /// Feed <see cref="Update"/> the queue error each cycle and pass the result to a stream's
-/// <c>SetRate</c>. Reset with <see cref="SetBandwidth"/> when the error is so large that the filter
+/// <see cref="PipeWireStream.TrySetRate"/>. Reset with <see cref="SetBandwidth"/> when the error is so large that the filter
 /// would take too long to catch up - a reconnect, a seek - rather than letting it converge slowly.
 /// </para>
 /// </remarks>
@@ -27,14 +27,14 @@ public sealed class PipeWireRateController
     /// <summary>The narrowest bandwidth upstream uses; steadiest, slowest to converge.</summary>
     public const double MinBandwidth = 0.016;
 
-    private double _z1,
-        _z2,
-        _z3;
-    private double _w0,
-        _w1,
-        _w2;
+    private double _z1;
+    private double _z2;
+    private double _z3;
+    private double _w0;
+    private double _w1;
+    private double _w2;
 
-    /// <summary>The bandwidth currently in effect.</summary>
+    /// <summary>Gets the bandwidth currently in effect.</summary>
     public double Bandwidth { get; private set; }
 
     /// <summary>
@@ -72,7 +72,7 @@ public sealed class PipeWireRateController
     /// </param>
     /// <returns>
     /// A multiplier around 1.0. PipeWire's transports pass <c>1.0 / correction</c> to
-    /// <c>SetRate</c>; which way round depends on whether the stream is producing or consuming, so
+    /// <see cref="PipeWireStream.TrySetRate"/>; which way round depends on whether the stream is producing or consuming, so
     /// check against a queue that is deliberately too long before trusting the sign.
     /// </returns>
     public double Update(double error)

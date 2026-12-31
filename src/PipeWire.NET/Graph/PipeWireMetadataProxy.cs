@@ -1,12 +1,11 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Globalization;
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
+using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
 
 namespace PipeWire.NET.Graph;
 
@@ -15,14 +14,13 @@ namespace PipeWire.NET.Graph;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Where the system-wide answers live. The <c>default</c> store holds
-/// <c>default.audio.sink</c> and <c>default.audio.source</c> - which device new streams go to - and
-/// <c>settings</c> holds the graph clock rate and quantum.
+/// The session manager's <see langword="default"/> store says which devices new streams go to (<see cref="PipeWireDefaultDevices"/>),
+/// the daemon's <c>settings</c> store holds the clock of the graph (<see cref="PipeWireClockSettings"/>).
 /// </para>
 /// <para>
 /// Entries are plain strings, usually with a JSON value, and need none of the parameter machinery
-/// nodes and devices do. The store pushes every entry it has as soon as the listener attaches, so
-/// <see cref="ReadyAsync"/> is what waits for that first burst before reading.
+/// nodes and devices do. A store another program serves sends its entries through the daemon, so they can
+/// arrive shortly after the bind: follow <see cref="EntryChanged"/>.
 /// </para>
 /// <para>
 /// Writing needs permission the daemon grants to a session manager, not to an ordinary client.
@@ -31,17 +29,25 @@ namespace PipeWire.NET.Graph;
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposable
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed class PipeWireMetadataProxy : PipeWireProxy
 {
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
+
     /// <summary>The subject that means "the daemon", used for settings that are not about one object.</summary>
     public const uint SubjectCore = NativeConstants.PW_ID_CORE;
 
-    private readonly PipeWireContext _ctx;
-    private readonly ILogger _logger;
-    private readonly ConcurrentDictionary<
+    // Replaced as a whole under _clearGate, so a reader on any thread sees a clear done or not done, never half of one.
+    private volatile ImmutableDictionary<
         (uint Subject, string Key),
         PipeWireMetadataEntry
-    > _entries = new();
+    > _entries = ImmutableDictionary<(uint Subject, string Key), PipeWireMetadataEntry>.Empty;
 
     private readonly MetadataReconciler _reconciler = new(TimeSpan.FromSeconds(5));
 
@@ -49,118 +55,60 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
     // apply is optimistic and can land out of order with one, which puts a cleared entry back.
     private long _epoch;
 
-    private BoundProxy? _bound;
-    private volatile bool _disposed;
-
-    private PipeWireMetadataProxy(PipeWireContext ctx, uint id, ILogger logger)
-    {
-        _ctx = ctx;
-        Id = id;
-        _logger = logger;
-    }
-
-    /// <summary>The global id of the store this is bound to.</summary>
-    public uint Id { get; }
+    internal PipeWireMetadataProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger) { }
 
     /// <summary>Raised when an entry is added, changed or removed.</summary>
     /// <remarks>
     /// A removal arrives as an entry whose value is <see langword="null"/>. Handlers run on the
     /// PipeWire loop thread; one that throws is reported and does not stop the others.
     /// </remarks>
-    public event Action<PipeWireMetadataProxy, PipeWireMetadataEntry>? EntryChanged;
+    public event EventHandler<PipeWireMetadataEntry>? EntryChanged;
 
-    internal static unsafe PipeWireMetadataProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version,
-        ILogger logger
+    private protected override string InterfaceType => PipeWireInterfaces.Metadata;
+
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_METADATA;
+
+    private protected override int EventsSize
+    {
+        get
+        {
+            unsafe
+            {
+                return sizeof(pw_metadata_events);
+            }
+        }
+    }
+
+    private protected override unsafe void FillEvents(void* events)
+    {
+        unsafe
+        {
+            var table = (pw_metadata_events*)events;
+            table->version = NativeConstants.PW_VERSION_METADATA_EVENTS;
+            table->property = &OnPropertyCallback;
+        }
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
     )
     {
-        var store = new PipeWireMetadataProxy(ctx, id, logger);
-        store._bound = BoundProxy.Bind(
-            ctx,
-            registry,
-            id,
-            PipeWireKeys.PW_TYPE_INTERFACE_Metadata,
-            version,
-            NativeConstants.PW_VERSION_METADATA,
-            sizeof(pw_metadata_events),
-            events =>
-            {
-                var table = (pw_metadata_events*)events;
-                table->version = NativeConstants.PW_VERSION_METADATA_EVENTS;
-                table->property = &OnPropertyCallback;
-            },
-            static (proxy, hook, events, data) =>
-                Native.pw_metadata_add_listener(
-                    (pw_metadata*)proxy,
-                    (spa_hook*)hook,
-                    (pw_metadata_events*)events,
-                    (void*)data
-                ),
-            store
-        );
-
-        store._bound.Removed = store.RaiseRemoved;
-
-        return store;
-    }
-
-    /// <summary>Raised on the loop thread when the daemon destroys the object behind this proxy.</summary>
-    /// <remarks>
-    /// A bound object can go at any time. The proxy survives as a zombie and every call through it
-    /// fails from here on, so this is the signal to stop using it. A caller watching the whole graph
-    /// sees the same thing through the registry; one holding only this proxy has nothing else.
-    /// </remarks>
-    public event Action? Removed;
-
-    /// <summary>Whether the daemon has destroyed the object behind this proxy.</summary>
-    public bool IsRemoved => _bound?.IsRemoved ?? false;
-
-    private void RaiseRemoved()
-    {
-        Action? handler = Removed;
-        if (handler is null)
-            return;
-
-        // A native callback frame, so nothing may escape it.
-        try
+        unsafe
         {
-            handler();
+            return Native.pw_metadata_add_listener(
+                (pw_metadata*)proxy,
+                hook,
+                (pw_metadata_events*)events,
+                data
+            );
         }
-        catch (Exception)
-        { /* a subscriber that throws must not reach the daemon */
-        }
-    }
-
-    /// <summary>
-    /// Waits for the store to have sent everything it holds.
-    /// </summary>
-    /// <param name="cancellationToken">Abandons the wait.</param>
-    /// <remarks>
-    /// The store starts pushing entries the moment the listener attaches, so reading before this
-    /// completes reports whatever happened to have arrived. Events are ordered, so a core round-trip
-    /// cannot answer before the whole burst has been dispatched.
-    /// <para>
-    /// It orders this connection and nothing else. A store like <c>default</c> is served by the
-    /// session manager, a separate process, so a write by another client travels through it and
-    /// back; no barrier on either client waits for that hop. To observe someone else's write, wait
-    /// for <see cref="EntryChanged"/>, not for this.
-    /// </para>
-    /// </remarks>
-    public Task ReadyAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return CoreSync.RoundTripAsync(_ctx, cancellationToken);
     }
 
     /// <summary>Every entry the store currently holds.</summary>
-    /// <remarks>
-    /// Coherent as it stands: ConcurrentDictionary.Values takes every one of the dictionary's locks
-    /// and returns a collection built there, so this is a point-in-time snapshot rather than a walk
-    /// over something being written. It reads like a live enumeration and is not one.
-    /// </remarks>
     public IReadOnlyCollection<PipeWireMetadataEntry> Entries => [.. _entries.Values];
 
     private static void ThrowIfContainsNul(string? text, string paramName)
@@ -219,7 +167,7 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
         ThrowIfContainsNul(key, nameof(key));
         ThrowIfContainsNul(value, nameof(value));
         ThrowIfContainsNul(type, nameof(type));
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         cancellationToken.ThrowIfCancellationRequested();
 
         // Applied locally rather than waited for. The store does echo every change back, but that
@@ -247,8 +195,7 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
             // Permission is refused out of band, on the core's error stream, so the call returning
             // without a negative code proves nothing on its own - and the write has to go out with
             // the listener already attached, or a refusal answered in between is never seen.
-            Task roundTrip = CoreSync.RoundTripAsync(
-                _ctx,
+            Task roundTrip = RequestAsync(
                 () =>
                 {
                     issued = true;
@@ -318,7 +265,7 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
     }
 
     /// <summary>Serialises the optimistic apply against a store-wide clear.</summary>
-    private readonly object _clearGate = new();
+    private readonly Lock _clearGate = new();
 
     /// <summary>Undoes an optimistic apply the daemon refused.</summary>
     /// <remarks>
@@ -350,176 +297,22 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
                 return;
 
             if (previous is null)
-                _entries.TryRemove((subject, key), out _);
+                _entries = _entries.Remove((subject, key));
             else
-                _entries[(subject, key)] = previous;
-
-            // The subscriber was told the value changed, so it has to be told it changed back. A
-            // removal is reported as an entry with no value, which is how every other removal here
-            // is reported.
-            Raise(previous ?? new PipeWireMetadataEntry(subject, key, null, null));
+                _entries = _entries.SetItem((subject, key), previous);
         }
+
+        // The subscriber was told that the value changed, so it has to be told that it changed back. Outside the gate, as
+        // subscribers are the application's code.
+        Raise(previous ?? new PipeWireMetadataEntry(subject, key, null, null));
     }
 
     private void Apply(PipeWireMetadataEntry entry)
     {
         if (entry.Value is null)
-            _entries.TryRemove((entry.Subject, entry.Key), out _);
+            _entries = _entries.Remove((entry.Subject, entry.Key));
         else
-            _entries[(entry.Subject, entry.Key)] = entry;
-    }
-
-    /// <summary>
-    /// The default audio sink new playback streams are routed to, or <see langword="null"/> if unset.
-    /// </summary>
-    /// <remarks>
-    /// Only meaningful on the <c>default</c> store. The value is JSON of the form
-    /// <c>{ "name": "alsa_output..." }</c>, so <see cref="PipeWireMetadataEntry.NameValue"/> is what
-    /// pulls the node name out of it.
-    /// </remarks>
-    public PipeWireMetadataEntry? DefaultAudioSink => Find("default.audio.sink");
-
-    /// <summary>The default audio source new capture streams are routed from.</summary>
-    /// <inheritdoc cref="DefaultAudioSink" path="/remarks"/>
-    public PipeWireMetadataEntry? DefaultAudioSource => Find("default.audio.source");
-
-    // ------------------------------------------------------------------ the settings store
-
-    /// <summary>The graph's sample rate in Hz, or null when the store does not carry it.</summary>
-    /// <remarks>
-    /// Only meaningful on the <c>settings</c> store, and this is the rate the graph is negotiating
-    /// around rather than the rate it is running at: a driver that cannot follow keeps its own and
-    /// resamples. Unlike the default-device keys, the settings values are bare integers with no
-    /// type, not JSON (<c>pipewire/settings.c:255-275</c>).
-    /// </remarks>
-    public int? ClockRate => Integer("clock.rate");
-
-    /// <summary>The graph's buffer size in samples, or null when the store does not carry it.</summary>
-    /// <inheritdoc cref="ClockRate" path="/remarks"/>
-    public int? ClockQuantum => Integer("clock.quantum");
-
-    /// <summary>The smallest quantum the graph will negotiate down to.</summary>
-    /// <inheritdoc cref="ClockRate" path="/remarks"/>
-    public int? ClockMinQuantum => Integer("clock.min-quantum");
-
-    /// <summary>The largest quantum the graph will negotiate up to.</summary>
-    /// <inheritdoc cref="ClockRate" path="/remarks"/>
-    public int? ClockMaxQuantum => Integer("clock.max-quantum");
-
-    /// <summary>The rate the graph is pinned to, or 0 when it is free to negotiate.</summary>
-    /// <inheritdoc cref="ClockRate" path="/remarks"/>
-    public int? ClockForcedRate => Integer("clock.force-rate");
-
-    /// <summary>The quantum the graph is pinned to, or 0 when it is free to negotiate.</summary>
-    /// <inheritdoc cref="ClockRate" path="/remarks"/>
-    public int? ClockForcedQuantum => Integer("clock.force-quantum");
-
-    /// <summary>Pins the graph to one quantum, or releases it.</summary>
-    /// <param name="samples">The quantum to hold, or 0 to let the graph negotiate again.</param>
-    /// <param name="cancellationToken">Abandons the wait.</param>
-    /// <remarks>
-    /// Affects every client on the machine, not just this one, which is what makes it the setting a
-    /// low-latency application reaches for and the setting most likely to make someone else glitch.
-    /// Release it when finished.
-    /// <para>
-    /// <b>Nothing here is validated for you, and usually not by the daemon either.</b> The range
-    /// check against <see cref="ClockMinQuantum"/> and <see cref="ClockMaxQuantum"/> only runs when
-    /// the session enables <c>settings.check-quantum</c>, which is off by default
-    /// (<c>pipewire/settings.c:178-187</c>): with it off any value is applied as written, and with
-    /// it on an out-of-range value is dropped with an info-level log and no error. Either way the
-    /// write reports success, so read <see cref="ClockForcedQuantum"/> back to find out what
-    /// actually took.
-    /// </para>
-    /// </remarks>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="samples"/> is negative.</exception>
-    public Task SetForcedQuantumAsync(int samples, CancellationToken cancellationToken = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(samples);
-        return SetAsync(
-            "clock.force-quantum",
-            samples.ToString(CultureInfo.InvariantCulture),
-            null,
-            SubjectCore,
-            cancellationToken
-        );
-    }
-
-    /// <summary>Pins the graph to one sample rate, or releases it.</summary>
-    /// <param name="hz">The rate to hold, or 0 to let the graph negotiate again.</param>
-    /// <param name="cancellationToken">Abandons the wait.</param>
-    /// <remarks>
-    /// <inheritdoc cref="SetForcedQuantumAsync" path="/remarks/para"/>
-    /// The rate is checked against the daemon's allowed-rates list rather than a range, and that
-    /// check is likewise gated on <c>settings.check-rate</c> (<c>pipewire/settings.c:171-177</c>);
-    /// read <see cref="ClockForcedRate"/> back to confirm.
-    /// </remarks>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="hz"/> is negative.</exception>
-    public Task SetForcedRateAsync(int hz, CancellationToken cancellationToken = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(hz);
-        return SetAsync(
-            "clock.force-rate",
-            hz.ToString(CultureInfo.InvariantCulture),
-            null,
-            SubjectCore,
-            cancellationToken
-        );
-    }
-
-    /// <summary>Reads a settings value that is a bare integer, or null if it is absent or not one.</summary>
-    private int? Integer(string key) =>
-        Find(key)?.Value is { } raw
-        && int.TryParse(raw, CultureInfo.InvariantCulture, out int value)
-            ? value
-            : null;
-
-    /// <summary>Sets the default audio sink by node name.</summary>
-    /// <param name="nodeName">The <c>node.name</c> of the sink, not its id.</param>
-    /// <param name="cancellationToken">
-    /// Abandons the wait. The request is already on its way, so cancelling does not recall
-    /// it: the daemon can still apply the change after this throws.
-    /// </param>
-    /// <remarks>
-    /// By name rather than by id deliberately, and that is the daemon's choice: ids are reused as
-    /// objects come and go, so a default stored by id would drift onto a different device.
-    /// </remarks>
-    /// <exception cref="ArgumentException"><paramref name="nodeName"/> is null or empty.</exception>
-    public Task SetDefaultAudioSinkAsync(
-        string nodeName,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentException.ThrowIfNullOrEmpty(nodeName);
-        return SetAsync(
-            "default.audio.sink",
-            NameJson(nodeName),
-            "Spa:String:JSON",
-            SubjectCore,
-            cancellationToken
-        );
-    }
-
-    /// <summary>Sets the default audio source by node name.</summary>
-    /// <param name="nodeName">The <c>node.name</c> of the source, not its id.</param>
-    /// <param name="cancellationToken">
-    /// Abandons the wait. The request is already on its way, so cancelling does not recall
-    /// it: the daemon can still apply the change after this throws.
-    /// </param>
-    /// <inheritdoc cref="SetDefaultAudioSinkAsync" path="/remarks"/>
-    /// <exception cref="ArgumentException"><paramref name="nodeName"/> is null or empty.</exception>
-    public Task SetDefaultAudioSourceAsync(
-        string nodeName,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentException.ThrowIfNullOrEmpty(nodeName);
-        return SetAsync(
-            "default.audio.source",
-            NameJson(nodeName),
-            "Spa:String:JSON",
-            SubjectCore,
-            cancellationToken
-        );
+            _entries = _entries.SetItem((entry.Subject, entry.Key), entry);
     }
 
     /// <summary>Removes every entry in the store.</summary>
@@ -530,9 +323,9 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
     /// <exception cref="InvalidOperationException">The daemon refused.</exception>
     public async Task ClearAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-        await CoreSync.RoundTripAsync(_ctx, ClearNative, cancellationToken).ConfigureAwait(false);
+        await RequestAsync(ClearNative, cancellationToken).ConfigureAwait(false);
 
         // The bump and the emptying are one step, under the gate a write takes to apply itself, so
         // a write in flight either lands entirely before this or sees the new epoch and declines.
@@ -544,33 +337,25 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
         lock (_clearGate)
         {
             Interlocked.Increment(ref _epoch);
-            _entries.Clear();
+            _entries = _entries.Clear();
             _reconciler.Clear();
         }
     }
 
-    private unsafe int ClearNative()
+    private int ClearNative()
     {
-        // Referenced for the duration of the call. Destroying a proxy clears its pointer before it
-        // takes the loop lock, so the lock alone does not stop this becoming null mid-call.
-        if (!_bound!.TryUse(out BoundProxy.Use proxy))
-            throw new ObjectDisposedException(nameof(PipeWireMetadataProxy));
-
-        using (proxy)
-        using (_ctx.Lock())
-            return Native.pw_metadata_clear((pw_metadata*)proxy.Object);
+        using NativeCall call = Enter();
+        unsafe
+        {
+            return Native.pw_metadata_clear((pw_metadata*)call.Proxy);
+        }
     }
 
-    private PipeWireMetadataEntry? Find(string key) =>
+    /// <summary>Gets an entry about the daemon, null when the store has none.</summary>
+    internal PipeWireMetadataEntry? Find(string key) =>
         _entries.TryGetValue((SubjectCore, key), out PipeWireMetadataEntry? entry) ? entry : null;
 
-    // Escaped by the JSON writer rather than by hand: a node name may contain control characters,
-    // which JSON requires escaped and a backslash/quote pass leaves raw, producing invalid JSON the
-    // session manager then refuses.
-    private static string NameJson(string nodeName) =>
-        $$"""{ "name": "{{System.Text.Json.JsonEncodedText.Encode(nodeName)}}" }""";
-
-    private unsafe int Write(uint subject, string key, string? type, string? value)
+    private int Write(uint subject, string key, string? type, string? value)
     {
         ReadOnlySpan<byte> keyUtf8 = Encoding.UTF8.GetBytes(key + '\0');
         ReadOnlySpan<byte> typeUtf8 = type is null ? default : Encoding.UTF8.GetBytes(type + '\0');
@@ -578,26 +363,19 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
             ? default
             : Encoding.UTF8.GetBytes(value + '\0');
 
-        // Referenced for the duration of the call. Destroying a proxy clears its pointer before it
-        // takes the loop lock, so the lock alone does not stop this becoming null mid-call.
-        if (!_bound!.TryUse(out BoundProxy.Use proxy))
-            throw new ObjectDisposedException(nameof(PipeWireMetadataProxy));
-
-        using (proxy)
-        using (_ctx.Lock())
+        using NativeCall call = Enter();
+        unsafe
         {
             fixed (byte* k = keyUtf8)
             fixed (byte* t = typeUtf8)
             fixed (byte* v = valueUtf8)
-            {
                 return Native.pw_metadata_set_property(
-                    (pw_metadata*)proxy.Object,
+                    (pw_metadata*)call.Proxy,
                     subject,
                     (sbyte*)k,
-                    type is null ? null : (sbyte*)t,
-                    value is null ? null : (sbyte*)v
+                    (sbyte*)t,
+                    (sbyte*)v
                 );
-            }
         }
     }
 
@@ -625,13 +403,16 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
             // first removal must not still find the others, a state the store never had. They are
             // then reported one at a time, since a consumer that only listens would otherwise never
             // learn that the entries went.
-            List<PipeWireMetadataEntry> cleared = [];
-            foreach ((uint Subject, string Key) existing in _entries.Keys)
+            PipeWireMetadataEntry[] cleared;
+            lock (_clearGate)
             {
-                if (!everySubject && existing.Subject != subject)
-                    continue;
-                if (_entries.TryRemove(existing, out PipeWireMetadataEntry? removed))
-                    cleared.Add(removed);
+                cleared =
+                [
+                    .. _entries.Values.Where(entry => everySubject || entry.Subject == subject),
+                ];
+                _entries = _entries.RemoveRange(
+                    cleared.Select(entry => (entry.Subject, entry.Key))
+                );
             }
 
             foreach (PipeWireMetadataEntry removed in cleared)
@@ -663,15 +444,7 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
             Raise(entry);
     }
 
-    /// <summary>Reports one change to subscribers, isolating a handler that throws.</summary>
-    private void Raise(PipeWireMetadataEntry entry)
-    {
-        SafeCallback.Raise(
-            EntryChanged,
-            h => h(this, entry),
-            ex => LogHandlerFaulted(Id, entry.Key, ex)
-        );
-    }
+    private void Raise(PipeWireMetadataEntry entry) => Raise(EntryChanged, entry);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe int OnPropertyCallback(
@@ -682,60 +455,26 @@ public sealed partial class PipeWireMetadataProxy : IDisposable, IAsyncDisposabl
         sbyte* value
     )
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            var self = (PipeWireMetadataProxy?)GCHandle.FromIntPtr((nint)data).Target;
-            if (self is null || self._disposed)
+            if (FromUserData<PipeWireMetadataProxy>(data) is not { } self)
                 return 0;
 
-            self.OnProperty(subject, Utf8(key), Utf8(type), Utf8(value));
+            try
+            {
+                self.OnProperty(
+                    subject,
+                    DaemonText.String(key),
+                    DaemonText.String(type),
+                    DaemonText.String(value)
+                );
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
+
+            return 0;
         }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
-        }
-
-        return 0;
-
-        static string? Utf8(sbyte* p) =>
-            p is null ? null : Encoding.UTF8.GetString(DaemonText.Bytes((sbyte*)p));
     }
-
-    /// <inheritdoc/>
-    /// <summary>Tears down synchronously. Disposal here does no I/O.</summary>
-    /// <remarks>
-    /// Offered alongside the async form because nothing about this disposal is asynchronous -
-    /// the async method completes synchronously - so a consumer should not be forced to write
-    /// "await using" for it.
-    /// </remarks>
-    public void Dispose() => DisposeCore();
-
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
-    {
-        DisposeCore();
-        return ValueTask.CompletedTask;
-    }
-
-    private void DisposeCore()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        _bound?.Dispose();
-        _bound = null;
-        _entries.Clear();
-        _reconciler.Clear();
-
-        GC.SuppressFinalize(this);
-    }
-
-    [LoggerMessage(
-        EventId = 1220,
-        Level = LogLevel.Error,
-        Message = "an EntryChanged handler for store {StoreId} key {Key} threw"
-    )]
-    private partial void LogHandlerFaulted(uint storeId, string key, Exception exception);
 }

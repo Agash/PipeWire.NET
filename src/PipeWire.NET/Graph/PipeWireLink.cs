@@ -1,6 +1,4 @@
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -8,53 +6,24 @@ namespace PipeWire.NET.Graph;
 /// A link in the local PipeWire graph: a connection between two <see cref="PipeWirePort"/>s.
 /// </summary>
 [SupportedOSPlatform("linux")]
-public sealed record PipeWireLink : IPipeWireObject
+public sealed record PipeWireLink : PipeWireObject
 {
     internal PipeWireLink(
-        uint LinkId,
-        uint InputNodeId,
-        uint InputPortId,
-        uint OutputNodeId,
-        uint OutputPortId,
-        PipeWirePermissions Permissions = PipeWirePermissions.None,
-        uint InterfaceVersion = 0,
-        bool IsPassive = false,
-        uint? FactoryId = null,
-        uint? ClientId = null,
-        PipeWireProperties? Properties = null
+        uint id,
+        PipeWirePermissions permissions,
+        uint interfaceVersion,
+        PipeWireProperties properties
     )
+        : base(id, permissions, interfaceVersion, properties)
     {
-        this.Properties = Properties ?? PipeWireProperties.Empty;
-        this.ObjectSerial = this.Properties.Serial;
-        this.IsPassive = IsPassive;
-        this.FactoryId = FactoryId;
-        this.ClientId = ClientId;
-        this.Permissions = Permissions;
-        this.InterfaceVersion = InterfaceVersion;
-        this.LinkId = LinkId;
-        this.InputNodeId = InputNodeId;
-        this.InputPortId = InputPortId;
-        this.OutputNodeId = OutputNodeId;
-        this.OutputPortId = OutputPortId;
+        InputNodeId = properties.RequiredId(PipeWireKeys.LinkInputNode);
+        InputPortId = properties.RequiredId(PipeWireKeys.LinkInputPort);
+        OutputNodeId = properties.RequiredId(PipeWireKeys.LinkOutputNode);
+        OutputPortId = properties.RequiredId(PipeWireKeys.LinkOutputPort);
     }
 
-    /// <inheritdoc/>
-    public uint Id => LinkId;
-
-    /// <inheritdoc/>
-    public PipeWireObjectKind Kind => PipeWireObjectKind.Link;
-
-    /// <inheritdoc/>
-    public PipeWirePermissions Permissions { get; }
-
-    /// <inheritdoc/>
-    public uint InterfaceVersion { get; }
-
-    /// <inheritdoc/>
-    public PipeWireProperties Properties { get; }
-
-    /// <inheritdoc/>
-    public ulong? ObjectSerial { get; }
+    internal override PipeWireLink WithProperties(PipeWireProperties properties) =>
+        new(Id, Permissions, InterfaceVersion, properties);
 
     /// <summary>
     /// True when the link does not by itself keep its nodes running (<c>link.passive</c>).
@@ -63,16 +32,13 @@ public sealed record PipeWireLink : IPipeWireObject
     /// A passive link carries data when something else already drives the graph, and does not
     /// count as a reason to start it. Monitor and metering links are made this way.
     /// </remarks>
-    public bool IsPassive { get; }
+    public bool IsPassive => Properties.Flag(PipeWireKeys.LinkPassive);
 
     /// <summary>The factory that made this link.</summary>
-    public uint? FactoryId { get; }
+    public uint? FactoryId => Properties.Id(PipeWireKeys.FactoryId);
 
     /// <summary>The client that asked for this link.</summary>
-    public uint? ClientId { get; }
-
-    /// <summary>The PipeWire global id of this link.</summary>
-    public uint LinkId { get; }
+    public uint? ClientId => Properties.Id(PipeWireKeys.ClientId);
 
     /// <summary>The global id of the node this link feeds into.</summary>
     public uint InputNodeId { get; }

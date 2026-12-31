@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 
@@ -21,11 +21,10 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class AudioTimingTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
-
     private const int Rate = 48000;
     private const int Channels = 2;
     private const AudioSampleFormat Format = AudioSampleFormat.F32Le;
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
     /// <summary>
     /// Every audio frame carries the cycle time it was queued in, it advances, and the header
@@ -40,45 +39,58 @@ public sealed class AudioTimingTests : PipeWireTestBase
     [TestMethod]
     public async Task AudioFrames_CarryAdvancingQueuedTimesAndNoHeaderTimestamp()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-audiots",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        string nodeName = $"pwnet-audiots-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-audiots-{Environment.ProcessId}"
+        );
         await using var output = new PipeWireAudioOutput(ctx, nodeName, Rate, Channels, Format);
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
-        await reg.WaitUntilAsync(g => g.Nodes.Any(n => n.NodeName == nodeName), cts.Token);
+        await reg.WaitUntilAsync(g => g.Nodes.Any(n => n.Name == nodeName), cts.Token);
 
         var stamps = new Collected<long>();
-        var missing = 0;
-        var headers = 0;
+        int missing = 0;
+        int headers = 0;
 
         await using var capture = new PipeWireAudioCapture(
             ctx,
-            $"pwnet-audiots-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-audiots-sink-{Environment.ProcessId}"
+            )
         );
         capture.FrameReady += (_, frame) =>
         {
-            if (frame.PresentationTimestampNs is not null)
+            if (frame.Timing.PresentationTime.InNs() is not null)
+            {
                 Interlocked.Increment(ref headers);
-            if (frame.QueuedTimeNs is { } ts && ts > 0)
+            }
+
+            if (frame.Timing.QueuedTime.InNs() is { } ts && ts > 0)
             {
                 lock (stamps)
                 {
                     if (stamps.Count < 32)
+                    {
                         stamps.Add(ts);
+                    }
                 }
             }
             else
@@ -87,30 +99,46 @@ public sealed class AudioTimingTests : PipeWireTestBase
             }
         };
 
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         _ = await stamps.Reaching(8).Within(TimeSpan.FromMilliseconds(3000), cts.Token);
 
         long[] seen;
         lock (stamps)
+        {
             seen = [.. stamps];
+        }
 
-        Assert.IsTrue(
-            seen.Length >= 8,
-            $"only {seen.Length} audio frames carried a timestamp ({missing} carried none)"
+        Assert.IsGreaterThanOrEqualTo(
+            8,
+            seen.Length,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"only {seen.Length} audio frames carried a timestamp ({missing} carried none)"
+            )
         );
 
         // Monotonic and actually moving: a constant value would satisfy "has a timestamp" while
         // being just as useless for alignment.
         for (int i = 1; i < seen.Length; i++)
-            Assert.IsTrue(
-                seen[i] > seen[i - 1],
-                $"timestamp went backwards or stalled at index {i}"
+        {
+            Assert.IsGreaterThan(
+                seen[i - 1],
+                seen[i],
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"timestamp went backwards or stalled at index {i}"
+                )
             );
+        }
 
-        Assert.IsTrue(
-            seen[^1] - seen[0] > 1_000_000,
+        Assert.IsGreaterThan(
+            1_000_000,
+            seen[^1] - seen[0],
             "timestamps advanced by less than a millisecond across eight frames"
         );
 
@@ -134,42 +162,55 @@ public sealed class AudioTimingTests : PipeWireTestBase
     [TestMethod]
     public async Task AnAudioOutput_ReportsANonZeroQueueDepth()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-audioq",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext ctx = session.Context;
+        PipeWireRegistry reg = session.Registry;
 
-        string nodeName = $"pwnet-audioq-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-audioq-{Environment.ProcessId}"
+        );
         int shortestAsk = int.MaxValue;
 
         await using var output = new PipeWireAudioOutput(ctx, nodeName, Rate, Channels, Format);
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
             // The span is already clamped to what the graph asked for, so its length is the
             // observable side of honouring pw_buffer.requested.
-            shortestAsk = Math.Min(shortestAsk, samples.Length);
-            samples.Clear();
-            return samples.Length;
+            shortestAsk = Math.Min(shortestAsk, buffer.Samples.Length);
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
-        await reg.WaitUntilAsync(g => g.Nodes.Any(n => n.NodeName == nodeName), cts.Token);
+        await reg.WaitUntilAsync(g => g.Nodes.Any(n => n.Name == nodeName), cts.Token);
 
         await using var capture = new PipeWireAudioCapture(
             ctx,
-            $"pwnet-audioq-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-audioq-sink-{Environment.ProcessId}"
+            )
         );
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         // A few cycles through, so the queue has been filled and reported.
         for (int i = 0; i < 4; i++)
+        {
             _ = await capture.NextFrame().Within(TimeSpan.FromSeconds(2), cts.Token);
+        }
 
         PipeWireStreamQueue? queue = output.Queue;
         Assert.IsNotNull(queue, "a running output must report its queue");
@@ -179,7 +220,7 @@ public sealed class AudioTimingTests : PipeWireTestBase
             "the output queued audio but reported an empty queue, so the size was never set"
         );
 
-        Assert.IsTrue(shortestAsk > 0 && shortestAsk < int.MaxValue, "the fill callback never ran");
+        Assert.IsTrue(shortestAsk is > 0 and < int.MaxValue, "the fill callback never ran");
         Assert.IsNotNull(output.GraphClock, "a running output should see the graph clock");
     }
 
@@ -190,7 +231,7 @@ public sealed class AudioTimingTests : PipeWireTestBase
     [TestMethod]
     public async Task AnAudioOutput_ReportsItsPlaybackLatency()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-audiolat",
@@ -200,41 +241,53 @@ public sealed class AudioTimingTests : PipeWireTestBase
 
         await using var output = new PipeWireAudioOutput(
             ctx,
-            $"pwnet-audiolat-{Environment.ProcessId}",
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-audiolat-{Environment.ProcessId}"),
             Rate,
             Channels,
             Format
         );
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(
             ctx,
-            $"pwnet-audiolat-sink-{Environment.ProcessId}"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pwnet-audiolat-sink-{Environment.ProcessId}"
+            )
         );
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         // The clock and queue fill in over the first cycles; poll for them rather than guess.
-        using PeriodicTimer poll = new(TimeSpan.FromMilliseconds(20));
+        using PeriodicTimer poll = new(TimeSpan.FromMilliseconds(20), TimeProvider.System);
         TimeSpan? latency = output.PlaybackLatency;
         while (
             (latency is null || latency == TimeSpan.Zero)
             && await poll.WaitForNextTickAsync(cts.Token)
         )
+        {
             latency = output.PlaybackLatency;
+        }
 
         Assert.IsNotNull(latency);
         Assert.IsTrue(
             latency > TimeSpan.Zero && latency < TimeSpan.FromSeconds(1),
             $"latency {latency}"
         );
+        // ! Known once the stream runs.
         PipeWireStreamTime time = output.Time!.Value;
-        Assert.IsTrue(time.GraphTimeNs > 0, "the graph time is on CLOCK_MONOTONIC");
+        Assert.IsTrue(time.GraphTime.InNs() > 0, "the graph time is on CLOCK_MONOTONIC");
         Assert.IsTrue(time.Rate > 0, "the graph rate is known once running");
     }
 }

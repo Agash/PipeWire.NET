@@ -1,23 +1,17 @@
 namespace PipeWire.NET.Media;
 
-/// <summary>
-/// How a frame's pixel/sample data is backed in memory (mirrors <c>spa_data.type</c>).
-/// </summary>
-/// <remarks>
-/// For zero-copy GPU pipelines, check for <see cref="DmaBuf"/> and import
-/// <see cref="VideoFrame.Fd"/> directly into the GPU rather than reading the CPU span.
-/// </remarks>
+/// <summary>What kind of memory a frame is in.</summary>
 public enum PipeWireBufferType
 {
-    /// <summary>Unknown / unmapped.</summary>
-    Unknown,
+    /// <summary>None this library knows.</summary>
+    Unknown = 0,
 
-    /// <summary>Plain host memory pointer (<c>SPA_DATA_MemPtr</c>) - read via the data span.</summary>
-    MemPtr,
+    /// <summary>Memory of this process only.</summary>
+    HostMemory = 1,
 
-    /// <summary>Memory-mapped file descriptor (<c>SPA_DATA_MemFd</c>).</summary>
-    MemFd,
+    /// <summary>Memory shared between processes, behind a file descriptor (a memfd).</summary>
+    SharedMemory = 2,
 
-    /// <summary>DMA-BUF file descriptor (<c>SPA_DATA_DmaBuf</c>) - import the fd for zero-copy.</summary>
-    DmaBuf,
+    /// <summary>Memory of a device, behind a file descriptor. A GPU imports it without a copy.</summary>
+    DmaBuf = 3,
 }

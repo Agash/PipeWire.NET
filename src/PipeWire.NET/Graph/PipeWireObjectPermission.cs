@@ -16,4 +16,11 @@ namespace PipeWire.NET.Graph;
 public readonly record struct PipeWireObjectPermission(
     uint ObjectId,
     PipeWirePermissions Permissions
-);
+)
+{
+    /// <summary>What a client may do with one object of the graph.</summary>
+    /// <param name="target">The object, as the graph has it.</param>
+    /// <param name="permissions">What is permitted.</param>
+    public PipeWireObjectPermission(PipeWireObject target, PipeWirePermissions permissions)
+        : this((target ?? throw new ArgumentNullException(nameof(target))).Id, permissions) { }
+}

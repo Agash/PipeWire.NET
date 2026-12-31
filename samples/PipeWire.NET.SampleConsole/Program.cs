@@ -1,3 +1,4 @@
+#pragma warning disable CA1303 // The texts of a sample are English only.
 using System.Globalization;
 using System.Runtime.Versioning;
 
@@ -22,7 +23,9 @@ internal static class Program
     {
         if (!OperatingSystem.IsLinux())
         {
-            Console.Error.WriteLine("This sample is Linux-only (PipeWire is a Linux daemon).");
+            await Console.Error.WriteLineAsync(
+                "This sample is Linux-only (PipeWire is a Linux daemon)."
+            );
             return UsageError;
         }
 
@@ -52,7 +55,7 @@ internal static class Program
                 "capture-video" => await StreamCommands
                     .CaptureVideoAsync(rest, cts.Token)
                     .ConfigureAwait(false),
-                "filter" => await ServeCommands.FilterAsync(rest, cts.Token).ConfigureAwait(false),
+                "filter" => await FilterCommand.RunAsync(rest, cts.Token).ConfigureAwait(false),
                 "serve" => await ServeCommands.ServeAsync(cts.Token).ConfigureAwait(false),
                 "portal" => await PortalCommands.PortalAsync(cts.Token).ConfigureAwait(false),
                 "screencast" => await PortalCommands
@@ -66,6 +69,63 @@ internal static class Program
         {
             return NothingToDo;
         }
+    }
+
+    // --seconds N, defaulting when absent or unparsable. Never throws on user input.
+    internal static int Seconds(string[] args, int fallback)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (!string.Equals(args[i], "--seconds", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (
+                int.TryParse(
+                    args[i + 1],
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out int seconds
+                )
+                && seconds > 0
+                && seconds <= 3600
+            )
+            {
+                return seconds;
+            }
+
+            Console.Error.WriteLine($"Ignoring bad --seconds value '{args[i + 1]}'.");
+            return fallback;
+        }
+
+        return fallback;
+    }
+
+    internal static bool HasFlag(string[] args, string flag)
+    {
+        foreach (string arg in args)
+        {
+            if (string.Equals(arg, flag, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static string? OptionValue(string[] args, string option)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], option, StringComparison.Ordinal))
+            {
+                return args[i + 1];
+            }
+        }
+
+        return null;
     }
 
     private static int Usage()
@@ -101,54 +161,5 @@ internal static class Program
     {
         Console.Error.WriteLine($"Unknown command '{command}'. Try 'help'.");
         return UsageError;
-    }
-
-    // --seconds N, defaulting when absent or unparsable. Never throws on user input.
-    internal static int Seconds(string[] args, int fallback)
-    {
-        for (int i = 0; i < args.Length - 1; i++)
-        {
-            if (!string.Equals(args[i], "--seconds", StringComparison.Ordinal))
-                continue;
-
-            if (
-                int.TryParse(
-                    args[i + 1],
-                    NumberStyles.Integer,
-                    CultureInfo.InvariantCulture,
-                    out int seconds
-                )
-                && seconds > 0
-                && seconds <= 3600
-            )
-                return seconds;
-
-            Console.Error.WriteLine($"Ignoring bad --seconds value '{args[i + 1]}'.");
-            return fallback;
-        }
-
-        return fallback;
-    }
-
-    internal static bool HasFlag(string[] args, string flag)
-    {
-        foreach (string arg in args)
-        {
-            if (string.Equals(arg, flag, StringComparison.Ordinal))
-                return true;
-        }
-
-        return false;
-    }
-
-    internal static string? OptionValue(string[] args, string option)
-    {
-        for (int i = 0; i < args.Length - 1; i++)
-        {
-            if (string.Equals(args[i], option, StringComparison.Ordinal))
-                return args[i + 1];
-        }
-
-        return null;
     }
 }

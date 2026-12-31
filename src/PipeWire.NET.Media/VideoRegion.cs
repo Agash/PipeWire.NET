@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace PipeWire.NET.Media;
 
 /// <summary>A rectangle within a frame.</summary>
@@ -5,4 +7,5 @@ namespace PipeWire.NET.Media;
 /// <param name="Y">Top edge, in pixels.</param>
 /// <param name="Width">Width in pixels.</param>
 /// <param name="Height">Height in pixels.</param>
-public readonly record struct VideoRegion(int X, int Y, uint Width, uint Height);
+[StructLayout(LayoutKind.Auto)]
+public readonly record struct VideoRegion(int X, int Y, int Width, int Height);

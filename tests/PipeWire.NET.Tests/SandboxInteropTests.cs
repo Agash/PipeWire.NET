@@ -1,9 +1,8 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipes;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 
 namespace PipeWire.NET.Tests;
@@ -34,7 +33,7 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class SandboxInteropTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(40);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(40);
 
     /// <summary>
     /// A descriptor connected to someone else's sandbox is what a portal hands out, and starting
@@ -44,7 +43,7 @@ public sealed class SandboxInteropTests : PipeWireTestBase
     public async Task StartAsync_OverASocketConnectedToAThirdPartySandbox_ReachesTheDaemon()
     {
         CliTool.Require("pw-container");
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using Sandbox sandbox = await Sandbox.StartAsync(cts.Token);
 
@@ -59,13 +58,14 @@ public sealed class SandboxInteropTests : PipeWireTestBase
             "pwnet-sandboxed",
             ConsoleTestLoggerFactory.Instance
         );
-        await context.StartOnFdAsync(socket.SafeHandle, cts.Token);
+        await context.StartAsync(socket.SafeHandle, cts.Token);
 
         await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
 
-        Assert.IsTrue(
-            registry.Current.Nodes.Length >= 0,
+        Assert.IsGreaterThanOrEqualTo(
+            0,
+            registry.Current.Nodes.Length,
             "the sandboxed connection enumerated nothing at all"
         );
 
@@ -83,7 +83,7 @@ public sealed class SandboxInteropTests : PipeWireTestBase
     {
         CliTool.Require("pw-container");
         CliTool.Require("pw-cli");
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using Sandbox sandbox = await Sandbox.StartAsync(cts.Token);
 
@@ -102,25 +102,30 @@ public sealed class SandboxInteropTests : PipeWireTestBase
     public async Task ASandboxWeCreate_AcceptsAThirdPartyClient()
     {
         CliTool.Require("pw-cli");
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var context = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-sandbox-host",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await context.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireContext context = session.Context;
+        PipeWireRegistry registry = session.Registry;
 
         PipeWireSecurityContext? available = registry.Current.SecurityContext;
         if (available is null)
+        {
             Assert.Inconclusive("this daemon exposes no security context.");
+        }
 
-        await using PipeWireSecurityContextProxy control = registry.BindSecurityContext(
-            available!.Id
+        await using PipeWireSecurityContextProxy control = await registry.BindAsync(
+            available,
+            cts.Token
         );
 
-        string path = Path.Combine(Path.GetTempPath(), $"pwnet-sandbox-{Environment.ProcessId}");
+        string path = Path.Combine(
+            Path.GetTempPath(),
+            string.Create(CultureInfo.InvariantCulture, $"pwnet-sandbox-{Environment.ProcessId}")
+        );
         File.Delete(path);
 
         using var listening = new Socket(
@@ -133,7 +138,7 @@ public sealed class SandboxInteropTests : PipeWireTestBase
 
         // A pipe, as pw-container uses: the daemon watches this for hangup to learn the sandbox is
         // gone, and holding the other end is what keeps it alive.
-        using var closeSide = new AnonymousPipeServerStream(
+        await using var closeSide = new AnonymousPipeServerStream(
             PipeDirection.Out,
             HandleInheritability.None
         );
@@ -153,9 +158,9 @@ public sealed class SandboxInteropTests : PipeWireTestBase
 
             string sandboxed = await CoreInfoAsync(path, cts.Token);
 
-            StringAssert.Contains(
-                sandboxed,
+            Assert.Contains(
                 "permissions",
+                sandboxed,
                 "a third-party client could not read the core through our sandbox"
             );
             Assert.IsFalse(
@@ -186,14 +191,24 @@ public sealed class SandboxInteropTests : PipeWireTestBase
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            UseShellExecute = false,
         };
         if (remote is not null)
+        {
             psi.Environment["PIPEWIRE_REMOTE"] = remote;
+        }
 
+        // ! Start returns null only for a document opened by the shell.
         using Process process = Process.Start(psi)!;
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        using var timer = new CancellationTokenSource(
+            TimeSpan.FromSeconds(10),
+            TimeProvider.System
+        );
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            timer.Token
+        );
 
         string output;
         try
@@ -208,8 +223,12 @@ public sealed class SandboxInteropTests : PipeWireTestBase
         }
 
         foreach (string line in output.Split('\n'))
+        {
             if (line.Contains("permissions", StringComparison.Ordinal))
+            {
                 return line.Trim();
+            }
+        }
 
         return output.Trim();
     }
@@ -236,30 +255,51 @@ public sealed class SandboxInteropTests : PipeWireTestBase
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                UseShellExecute = false,
             };
             psi.ArgumentList.Add($"printf %s \"$PIPEWIRE_REMOTE\" > '{marker}'; exec sleep 600");
 
+            // ! Start returns null only for a document opened by the shell.
             Process process = Process.Start(psi)!;
 
             string? path = null;
             using (
-                var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                var timer = new CancellationTokenSource(
+                    TimeSpan.FromSeconds(15),
+                    TimeProvider.System
+                )
+            )
+            using (
+                var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    timer.Token
+                )
             )
             {
-                deadline.CancelAfter(TimeSpan.FromSeconds(15));
                 try
                 {
                     while (path is null)
                     {
                         if (File.Exists(marker))
                         {
-                            string text = File.ReadAllText(marker).Trim();
+                            string text = (
+                                await File.ReadAllTextAsync(marker, cancellationToken)
+                            ).Trim();
                             if (text.Length > 0)
+                            {
                                 path = text;
+                            }
                         }
 
                         if (path is null)
-                            await Task.Delay(100, deadline.Token).ConfigureAwait(false);
+                        {
+                            await Task.Delay(
+                                    TimeSpan.FromMilliseconds(100),
+                                    TimeProvider.System,
+                                    deadline.Token
+                                )
+                                .ConfigureAwait(false);
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -271,19 +311,8 @@ public sealed class SandboxInteropTests : PipeWireTestBase
             }
 
             File.Delete(marker);
+            // ! Asserted above.
             return new Sandbox(process, path!);
-        }
-
-        private static void Kill(Process process)
-        {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            { /* already gone */
-            }
-            process.Dispose();
         }
 
         public async ValueTask DisposeAsync()
@@ -300,6 +329,19 @@ public sealed class SandboxInteropTests : PipeWireTestBase
             {
                 _process.Dispose();
             }
+        }
+
+        private static void Kill(Process process)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            { /* already gone */
+            }
+
+            process.Dispose();
         }
     }
 }

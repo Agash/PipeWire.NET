@@ -1,6 +1,3 @@
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
-
 namespace PipeWire.NET.Media;
 
 /// <summary>
@@ -67,9 +64,9 @@ public static class DrmFormat
             SpaVideoFormat.Bgra => NativeLibdrm.DRM_FORMAT_ARGB8888,
             SpaVideoFormat.Bgrx => NativeLibdrm.DRM_FORMAT_XRGB8888,
             SpaVideoFormat.Argb => NativeLibdrm.DRM_FORMAT_BGRA8888,
-            SpaVideoFormat.XRgb => NativeLibdrm.DRM_FORMAT_BGRX8888,
+            SpaVideoFormat.Xrgb => NativeLibdrm.DRM_FORMAT_BGRX8888,
             SpaVideoFormat.Abgr => NativeLibdrm.DRM_FORMAT_RGBA8888,
-            SpaVideoFormat.XBgr => NativeLibdrm.DRM_FORMAT_RGBX8888,
+            SpaVideoFormat.Xbgr => NativeLibdrm.DRM_FORMAT_RGBX8888,
             SpaVideoFormat.P010_10Le => NativeLibdrm.DRM_FORMAT_P010,
             SpaVideoFormat.Gray8 => NativeLibdrm.DRM_FORMAT_R8,
             SpaVideoFormat.Gray16Le => NativeLibdrm.DRM_FORMAT_R16,

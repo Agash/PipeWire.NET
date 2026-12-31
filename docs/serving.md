@@ -31,26 +31,27 @@ Its ports arrive as separate globals shortly after the node, so wait for them be
 ```csharp
 PipeWireNode sink = await registry.CreateVirtualSinkAsync("My mix", cancellationToken: cancellationToken);
 
-await registry.WaitUntilAsync(g => g.GetPortsForNode(sink.NodeId).Length == 4, cancellationToken);
+await registry.WaitUntilAsync(g => g.GetPortsForNode(sink.Id).Length == 4, cancellationToken);
 ```
 
 A new audio node gets its `Props` from the session manager as WirePlumber notices it: the volume, mute
 and channel map it stored for that name, or unity volumes. That write happens in WirePlumber's own time,
 so values the application sets straight after creating the node can be overwritten.
-`WithoutRestoredProps()` asks it not to (`state.restore-props = false`), as WirePlumber does for its own
+`RestoresVolume = false` asks it not to (`state.restore-props`), as WirePlumber does for its own
 ALSA and Bluetooth nodes.
 
-`CreateVirtualSource` is the same factory with `media.class` set to `Audio/Source`, which is how a
-virtual microphone is built. Both return a builder, so options chain before anything is created:
+`CreateVirtualSourceAsync` is the same factory with `media.class` set to `Audio/Source`, which is how a
+virtual microphone is built. Both take `VirtualNodeOptions`:
 
 ```csharp
-PipeWireNode node = await registry.CreateVirtualSink("Monitor mix")
-                                  .WithName("monitor_mix")
-                                  .WithLinger()
-                                  .ExecuteAsync(cancellationToken);
+PipeWireNode node = await registry.CreateVirtualSinkAsync(
+    "Monitor mix",
+    new() { Name = "monitor_mix", Lingers = true },
+    cancellationToken
+);
 ```
 
-`WithLinger` keeps the node alive after your process disconnects. That is the right choice for a
+`Lingers` keeps the node alive after your process disconnects. That is the right choice for a
 routing setup meant to outlive the app and the wrong one for anything else: a lingering object
 cannot be removed by disconnecting, only by destroying it explicitly. `registry.LingeringIds` lists
 what you left behind.
@@ -62,9 +63,9 @@ callback runs on the realtime thread, so it may not allocate, lock or block.
 
 ```csharp
 await using var screen = new PipeWireVideoOutput(ctx, "sample_screen", 1280, 720);
-screen.FillFrame += (_, pixels, stride, width, height, format) =>
+screen.FillFrame = buffer =>
 {
-    Render(pixels, stride, width, height);
+    Render(buffer.Pixels, buffer.Stride, buffer.Width, buffer.Height);
     return true;          // false publishes nothing this cycle
 };
 
@@ -79,32 +80,37 @@ the counterpart to Spout on Windows and Syphon on macOS.
 
 ## DSP inside the graph
 
-`PipeWireFilter` is a node with the ports you declare, scheduled in the graph like any other. A port
-carries one DSP stream: `AddAudioPort` is mono 32-bit float, and there are `AddVideoPort` (RGBA
-32-bit float, read with `GetPixels`), `AddControlPort`, `AddMidiPort` and `AddUmpPort`. Upstream's
-[filter API](https://docs.pipewire.org/group__pw__filter.html) is the same object.
+`PipeWireFilter` is a node with the ports you add, scheduled in the graph like any other. Each kind of
+port has what it carries:
+
+| Port | Carries | In a cycle |
+|---|---|---|
+| `AddAudioPort` | one channel of 32-bit float samples | `GetSamples` |
+| `AddVideoPort` | RGBA frames, a `Vector4` per pixel | `GetPixels` |
+| `AddEventPort` | MIDI, UMP or control events | `ReadEvents`, `WriteEvents` |
 
 ```csharp
-await using PipeWireFilter filter = PipeWireFilter.Create(ctx, "sample_gain");
-PipeWireFilterPort input = filter.AddAudioPort(PipeWirePortDirection.In, "in");
-PipeWireFilterPort output = filter.AddAudioPort(PipeWirePortDirection.Out, "out");
+await using PipeWireFilter filter = new PipeWireFilter(ctx, "sample_gain");
+PipeWireAudioPort input = filter.AddAudioPort(SpaDirection.Input, "in");
+PipeWireAudioPort output = filter.AddAudioPort(SpaDirection.Output, "out");
 
-filter.ProcessCallback = (_, sampleCount, in _) =>
+filter.ProcessCallback = (_, cycle) =>
 {
-    Span<float> dry = input.GetSamples(sampleCount);
-    Span<float> wet = output.GetSamples(sampleCount);
-    for (uint i = 0; i < sampleCount; i++)
-        wet[(int)i] = dry[(int)i] * 0.5f;
+    Span<float> dry = input.GetSamples(cycle);
+    Span<float> wet = output.GetSamples(cycle);
+    for (int i = 0; i < Math.Min(dry.Length, wet.Length); i++)
+        wet[i] = dry[i] * 0.5f;
 };
 
-await filter.ConnectAsync(PipeWireFilterFlags.RtProcess, cancellationToken);
+await filter.ConnectAsync(cancellationToken: cancellationToken);
 ```
 
 Buffers exist only once the ports are linked; until then the spans come back empty. `samples/`'s
 `filter` command is this, wired to the default sink.
 
-A filter's shape is not fixed at connect: `RemovePort` takes one port out without disturbing the
-others' links, and `UpdateProperties` retags the filter or one of its ports while it runs.
+Ports can be added and removed while the filter runs, and `UpdateProperties` changes the properties of
+the filter or of one port. `PipeWireFilterOptions` has the rest: driving the graph, waiting for
+`TriggerCycle`, starting inactive, and processing on the loop thread, where a handler may allocate.
 
 ## A metadata store of your own
 
@@ -112,13 +118,13 @@ Metadata is how session-wide state is shared. Serving one means other clients re
 through you.
 
 ```csharp
-await using var provider = PipeWireMetadataProvider.Create(ctx, "my-app-state");
-await provider.ReadyAsync(cancellationToken);
+await using var provider = new PipeWireMetadataProvider(ctx, "my-app-state");
 provider.Set("some.key", "\"value\"", "Spa:String:JSON");
+await provider.PublishAsync(cancellationToken);
 ```
 
 One rule with teeth: **you cannot bind a proxy to a store this same connection serves.** The answer
-would have to come from the process that is blocked waiting for it. `registry.BindMetadata` refuses
+would have to come from the process that is blocked waiting for it. `registry.BindMetadataAsync` refuses
 that outright rather than hanging; read your own store through the provider you already hold.
 
 ## A device with profiles and routes
@@ -131,14 +137,12 @@ What it does *not* do is publish the device's child nodes. A real card announces
 through `object_info`, and each of those is a node implementation of its own. A device announcing no
 objects is legal and selectable and carries no audio - for audio, use a virtual sink.
 
-There is also `PipeWireDeviceProvider.FromSpaFactory`, which publishes a device that lives in a SPA
-plugin (`api.v4l2.enum.udev`, `api.bluez5.enum.dbus`) rather than one you implement. Nothing about
-it is yours: the plugin enumerates the hardware and creates the nodes.
-`PipeWireNodeProvider.FromSpaFactory` is the same move for a plugin that provides a node.
+`PipeWirePluginProvider` publishes a device or node that a SPA plugin implements, such as the monitors
+`api.v4l2.enum.udev` and `api.bluez5.enum.dbus`, which enumerate the hardware and create its nodes.
 
 ## Being the node yourself
 
-`PipeWireNodeProvider.Create` is the bottom of the stack: you implement the node, and the graph calls
+`PipeWireNodeProvider` is the bottom of the stack: you implement the node, and the graph calls
 *in* rather than out. Formats, buffer negotiation and the realtime contract are yours. Upstream's
 `export-source` and `export-sink` examples are the same shape.
 
@@ -150,7 +154,7 @@ simply missing leaves the daemon's own accounting wrong - `pw-top` attributes it
 readings below then tell you what the graph is doing with the node, which are different questions:
 
 ```csharp
-using PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+await using var node = new PipeWireNodeProvider(
     ctx, "my-source", PipeWireExportedFormat.AudioF32(48000, 2));
 
 node.ProcessCallback = (self, data) =>
@@ -158,10 +162,12 @@ node.ProcessCallback = (self, data) =>
     int written = WriteTone(data, 48000, 2);
 
     // Nothing ready in time is an xrun, and only this node can report its own.
-    if (written == 0) self.ReportXrun(triggerMicroseconds: 0, delayMicroseconds: 250);
+    if (written == 0) self.ReportXrun(trigger: TimeSpan.Zero, delay: TimeSpan.FromMicroseconds(250));
 
     return written;
 };
+
+await node.PublishAsync(cancellationToken);
 
 if (!node.HasBeenScheduled)
 {

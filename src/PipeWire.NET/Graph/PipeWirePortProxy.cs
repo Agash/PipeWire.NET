@@ -1,10 +1,10 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -21,64 +21,66 @@ namespace PipeWire.NET.Graph;
 /// Read-only, because the interface is. A port has <c>enum_params</c> and <c>subscribe_params</c>
 /// and no <c>set_param</c>: a port's format is decided by the negotiation between the nodes at
 /// either end, not by a third party reaching in to set it. The inherited
-/// <see cref="PipeWireParameterObject.SetParameterAsync"/> therefore fails with ENOTSUP rather
+/// <see cref="PipeWireParameterProxy.SetParameterAsync"/> therefore fails with ENOTSUP rather
 /// than reaching the daemon. Set the parameter on the node instead.
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWirePortProxy : PipeWireParameterObject
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed class PipeWirePortProxy : PipeWireParameterProxy
 {
-    private readonly ILogger _logger;
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
+    internal PipeWirePortProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger) { }
 
-    private PipeWirePortProxy(PipeWireContext ctx, uint id, ILogger logger)
-        : base(ctx, id) => _logger = logger;
+    private protected override string InterfaceType => PipeWireInterfaces.Port;
 
-    internal static unsafe PipeWirePortProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version,
-        ILogger logger,
-        Action<uint, PipeWireProperties>? propertiesObserved = null
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_PORT;
+
+    private protected override int EventsSize
+    {
+        get
+        {
+            unsafe
+            {
+                return sizeof(pw_port_events);
+            }
+        }
+    }
+
+    private protected override unsafe void FillEvents(void* events)
+    {
+        unsafe
+        {
+            var table = (pw_port_events*)events;
+            table->version = NativeConstants.PW_VERSION_PORT_EVENTS;
+            table->info = &OnInfoCallback;
+            table->param = &OnParamCallback;
+        }
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
     )
     {
-        // The observer is in place before the proxy is bound: the first info after a bind is the
-        // only one that carries the object's properties (later ones set no PROPS in their change
-        // mask, so their dictionary arrives empty), and it can arrive the moment the bind is sent.
-        // Assigned after Bind returned, a fast daemon's first info found no observer and the
-        // properties never reached the registry.
-        var control = new PipeWirePortProxy(ctx, id, logger)
+        unsafe
         {
-            PropertiesObserved = propertiesObserved,
-        };
-        control.Attach(
-            BoundProxy.Bind(
-                ctx,
-                registry,
-                id,
-                PipeWireKeys.PW_TYPE_INTERFACE_Port,
-                version,
-                NativeConstants.PW_VERSION_PORT,
-                sizeof(pw_port_events),
-                events =>
-                {
-                    var table = (pw_port_events*)events;
-                    table->version = NativeConstants.PW_VERSION_PORT_EVENTS;
-                    table->info = &OnInfoCallback;
-                    table->param = &OnParamCallback;
-                },
-                static (proxy, hook, events, data) =>
-                    Native.pw_port_add_listener(
-                        (pw_port*)proxy,
-                        (spa_hook*)hook,
-                        (pw_port_events*)events,
-                        (void*)data
-                    ),
-                control
-            )
-        );
-
-        return control;
+            return Native.pw_port_add_listener(
+                (pw_port*)proxy,
+                hook,
+                (pw_port_events*)events,
+                data
+            );
+        }
     }
 
     /// <summary>The format currently negotiated on this port, or none if nothing is negotiated.</summary>
@@ -102,29 +104,19 @@ public sealed partial class PipeWirePortProxy : PipeWireParameterObject
         CancellationToken cancellationToken = default
     ) => EnumerateParametersAsync(SpaParamType.EnumFormat, cancellationToken: cancellationToken);
 
-    /// <summary>The latency the graph has settled on for this port, in both directions.</summary>
+    /// <summary>The settled latency of this port, one per direction.</summary>
     /// <param name="cancellationToken">Abandons the wait.</param>
     /// <remarks>
-    /// Reported per direction, so a full path's latency is the sum along it rather than any single
-    /// port's figure.
-    /// </remarks>
-    public Task<ImmutableArray<SpaObject>> EnumerateLatencyAsync(
-        CancellationToken cancellationToken = default
-    ) => EnumerateParametersAsync(SpaParamType.Latency, cancellationToken: cancellationToken);
-
-    /// <summary>The settled latency of this port, read as a typed value per direction.</summary>
-    /// <param name="cancellationToken">Abandons the wait.</param>
-    /// <remarks>
-    /// The same parameter as <see cref="EnumerateLatencyAsync"/>, read into
-    /// <see cref="PipeWireLatency"/>. An object that is not a latency pod is skipped rather than
-    /// failing the read: the enumeration reports what the port has, and a port is entitled to hold
-    /// something this version does not model.
+    /// The latency of a path is the sum along it.
     /// </remarks>
     public async Task<ImmutableArray<PipeWireLatency>> GetLatenciesAsync(
         CancellationToken cancellationToken = default
     )
     {
-        ImmutableArray<SpaObject> raw = await EnumerateLatencyAsync(cancellationToken)
+        ImmutableArray<SpaObject> raw = await EnumerateParametersAsync(
+                SpaParamType.Latency,
+                cancellationToken: cancellationToken
+            )
             .ConfigureAwait(false);
 
         var latencies = ImmutableArray.CreateBuilder<PipeWireLatency>(raw.Length);
@@ -166,7 +158,13 @@ public sealed partial class PipeWirePortProxy : PipeWireParameterObject
         uint start,
         uint num,
         spa_pod* filter
-    ) => Native.pw_port_enum_params((pw_port*)proxy, seq, id, start, num, filter);
+    )
+    {
+        unsafe
+        {
+            return Native.pw_port_enum_params((pw_port*)proxy, seq, id, start, num, filter);
+        }
+    }
 
     /// <remarks>
     /// ENOTSUP, not a call. <c>pw_port_methods</c> has no <c>set_param</c>: a port's format is
@@ -182,31 +180,31 @@ public sealed partial class PipeWirePortProxy : PipeWireParameterObject
         spa_pod* param
     ) => -95;
 
-    private protected override unsafe int SubscribeParamsNative(
-        void* proxy,
-        uint* ids,
-        uint count
-    ) => Native.pw_port_subscribe_params((pw_port*)proxy, ids, count);
-
-    private protected override void OnHandlerFaulted(Exception exception) =>
-        LogHandlerFaulted(exception);
+    private protected override unsafe int SubscribeParamsNative(void* proxy, uint* ids, uint count)
+    {
+        unsafe
+        {
+            return Native.pw_port_subscribe_params((pw_port*)proxy, ids, count);
+        }
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnInfoCallback(void* data, pw_port_info* info)
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            if (info is not null)
-                if (FromUserData<PipeWirePortProxy>(data) is { } self)
-                {
-                    self.OnInfo(info->@params, info->n_params);
-                    self.OnInfoProperties(info->props);
-                }
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            if (info is null || FromUserData<PipeWirePortProxy>(data) is not { } self)
+                return;
+
+            try
+            {
+                self.OnInfo(info->@params, info->n_params);
+                self.ObserveProperties(info->props);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
     }
 
@@ -220,20 +218,19 @@ public sealed partial class PipeWirePortProxy : PipeWireParameterObject
         spa_pod* param
     )
     {
-        try
+        unsafe
         {
-            FromUserData<PipeWirePortProxy>(data)?.OnParam(seq, param);
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            if (FromUserData<PipeWirePortProxy>(data) is not { } self)
+                return;
+
+            try
+            {
+                self.OnParam(seq, param);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
     }
-
-    [LoggerMessage(
-        EventId = 1230,
-        Level = LogLevel.Warning,
-        Message = "a port parameter handler threw"
-    )]
-    private partial void LogHandlerFaulted(Exception exception);
 }

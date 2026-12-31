@@ -10,57 +10,25 @@ namespace PipeWire.NET.Graph;
 /// which is what to check before using anything version-gated.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed record PipeWireCore : IPipeWireObject
+public sealed record PipeWireCore : PipeWireObject
 {
     internal PipeWireCore(
-        uint Id,
-        PipeWirePermissions Permissions,
-        uint InterfaceVersion,
-        string? CoreName,
-        string? CoreVersion,
-        string? HostName,
-        string? UserName,
-        PipeWireProperties? Properties = null
+        uint id,
+        PipeWirePermissions permissions,
+        uint interfaceVersion,
+        PipeWireProperties properties
     )
-    {
-        this.Properties = Properties ?? PipeWireProperties.Empty;
-        this.ObjectSerial = this.Properties.Serial;
-        this.Id = Id;
-        this.Permissions = Permissions;
-        this.InterfaceVersion = InterfaceVersion;
-        this.CoreName = CoreName;
-        this.CoreVersion = CoreVersion;
-        this.HostName = HostName;
-        this.UserName = UserName;
-    }
-
-    /// <inheritdoc/>
-    public uint Id { get; }
-
-    /// <inheritdoc/>
-    public PipeWireObjectKind Kind => PipeWireObjectKind.Core;
-
-    /// <inheritdoc/>
-    public PipeWirePermissions Permissions { get; }
-
-    /// <inheritdoc/>
-    public uint InterfaceVersion { get; }
-
-    /// <inheritdoc/>
-    public PipeWireProperties Properties { get; }
-
-    /// <inheritdoc/>
-    public ulong? ObjectSerial { get; }
+        : base(id, permissions, interfaceVersion, properties) { }
 
     /// <summary>The daemon instance name, such as <c>pipewire-0</c>.</summary>
-    public string? CoreName { get; }
+    public string? Name => Properties.Text(PipeWireKeys.CoreName);
 
     /// <summary>The daemon version string.</summary>
-    public string? CoreVersion { get; }
+    public string? Version => Properties.Text(PipeWireKeys.CoreVersion);
 
     /// <summary>The host the daemon runs on.</summary>
-    public string? HostName { get; }
+    public string? HostName => Properties.Text(PipeWireKeys.AppProcessHost);
 
     /// <summary>The user it runs as.</summary>
-    public string? UserName { get; }
+    public string? UserName => Properties.Text(PipeWireKeys.AppProcessUser);
 }

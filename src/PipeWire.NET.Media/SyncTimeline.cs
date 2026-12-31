@@ -1,5 +1,3 @@
-using PipeWire.NET.Interop;
-
 namespace PipeWire.NET.Media;
 
 /// <summary>
@@ -31,7 +29,9 @@ internal static class SyncTimeline
     {
         handle = DrmSyncobj.Import(fd, out errno);
         if (handle != 0)
+        {
             return SyncTimelineKind.Syncobj;
+        }
 
         if (Descriptors.IsEventfd(fd))
         {

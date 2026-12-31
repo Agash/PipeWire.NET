@@ -27,7 +27,7 @@ public sealed record PipeWireMetadataEntry(uint Subject, string Key, string? Typ
     /// <see langword="null"/> when the value is absent, is not JSON, or has no <c>name</c> - all of
     /// which are things a daemon may legitimately do, so none of them throw.
     /// </remarks>
-    public string? NameValue
+    internal string? NameValue
     {
         get
         {

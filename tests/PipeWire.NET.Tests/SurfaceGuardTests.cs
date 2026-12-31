@@ -1,6 +1,6 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -28,9 +28,6 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class SurfaceGuardTests : PipeWireTestBase
 {
-    private static PipeWireContext Unstarted() =>
-        new("pwnet-guards", ConsoleTestLoggerFactory.Instance);
-
     /// <summary>Every stream refuses a null error message rather than dereferencing it.</summary>
     [TestMethod]
     public async Task SetError_RefusesANullMessage()
@@ -42,10 +39,22 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         await using var videoIn = new PipeWireVideoCapture(ctx, "pwnet_guard_vi");
         await using var videoOut = new PipeWireVideoOutput(ctx, "pwnet_guard_vo", 64, 64);
 
-        Assert.ThrowsExactly<ArgumentNullException>(() => audioIn.SetError(-5, null!));
-        Assert.ThrowsExactly<ArgumentNullException>(() => audioOut.SetError(-5, null!));
-        Assert.ThrowsExactly<ArgumentNullException>(() => videoIn.SetError(-5, null!));
-        Assert.ThrowsExactly<ArgumentNullException>(() => videoOut.SetError(-5, null!));
+        // ! Refusing null is what is tested.
+        Assert.ThrowsExactly<ArgumentNullException>(() =>
+            audioIn.SetError(-5, null!, TestContext.CancellationToken)
+        );
+        // ! Refusing null is what is tested.
+        Assert.ThrowsExactly<ArgumentNullException>(() =>
+            audioOut.SetError(-5, null!, TestContext.CancellationToken)
+        );
+        // ! Refusing null is what is tested.
+        Assert.ThrowsExactly<ArgumentNullException>(() =>
+            videoIn.SetError(-5, null!, TestContext.CancellationToken)
+        );
+        // ! Refusing null is what is tested.
+        Assert.ThrowsExactly<ArgumentNullException>(() =>
+            videoOut.SetError(-5, null!, TestContext.CancellationToken)
+        );
     }
 
     /// <summary>An unconnected stream reports no faults rather than throwing.</summary>
@@ -63,7 +72,7 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         Assert.IsNull(output.LastProcessError);
         Assert.AreEqual(0, output.ProcessErrorCount);
 
-        output.Dispose();
+        await output.DisposeAsync();
 
         Assert.IsNull(
             output.LastProcessError,
@@ -83,17 +92,33 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         await using var audioIn = new PipeWireAudioCapture(ctx, "pwnet_guard_cai");
         await using var videoIn = new PipeWireVideoCapture(ctx, "pwnet_guard_cvi");
 
+        // ! Refusing null is what is tested.
         Assert.ThrowsExactly<ArgumentNullException>(() =>
-            audioOut.Connect(PipeWireTarget.Node((PipeWireNode)null!))
+            audioOut.Connect(
+                PipeWireTarget.Node(null!),
+                cancellationToken: TestContext.CancellationToken
+            )
         );
+        // ! Refusing null is what is tested.
         Assert.ThrowsExactly<ArgumentNullException>(() =>
-            videoOut.Connect(PipeWireTarget.Node((PipeWireNode)null!))
+            videoOut.Connect(
+                PipeWireTarget.Node(null!),
+                cancellationToken: TestContext.CancellationToken
+            )
         );
+        // ! Refusing null is what is tested.
         Assert.ThrowsExactly<ArgumentNullException>(() =>
-            audioIn.Connect(PipeWireTarget.Node((PipeWireNode)null!))
+            audioIn.Connect(
+                PipeWireTarget.Node(null!),
+                cancellationToken: TestContext.CancellationToken
+            )
         );
+        // ! Refusing null is what is tested.
         Assert.ThrowsExactly<ArgumentNullException>(() =>
-            videoIn.Connect(PipeWireTarget.Node((PipeWireNode)null!))
+            videoIn.Connect(
+                PipeWireTarget.Node(null!),
+                cancellationToken: TestContext.CancellationToken
+            )
         );
     }
 
@@ -107,6 +132,7 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
     {
         await using PipeWireContext ctx = Unstarted();
 
+        // ! Refusing null is what is tested.
         Assert.ThrowsExactly<ArgumentNullException>(() => ctx.UpdateProperties(null!));
 
         Assert.AreEqual(
@@ -129,23 +155,24 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
     {
         await using PipeWireContext ctx = Unstarted();
 
-        await ctx.StartAsync(TestContext.CancellationTokenSource.Token).ConfigureAwait(false);
+        await ctx.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
-        PipeWireNodeProvider node = PipeWireNodeProvider.Create(
+        var node = new PipeWireNodeProvider(
             ctx,
             "pwnet_guard_xrun",
             PipeWireExportedFormat.AudioF32(48000, 1)
         );
+        await node.PublishAsync(TestContext.CancellationToken);
 
         Assert.IsTrue(
-            node.ReportXrun(1000, 100),
+            node.ReportXrun(TimeSpan.FromMilliseconds(1), TimeSpan.FromMicroseconds(100)),
             "an exported node could not report an xrun to the graph that scheduled it"
         );
 
-        node.Dispose();
+        await node.DisposeAsync();
 
         Assert.IsFalse(
-            node.ReportXrun(1000, 100),
+            node.ReportXrun(TimeSpan.FromMilliseconds(1), TimeSpan.FromMicroseconds(100)),
             "a disposed node called through a callback table it no longer owns"
         );
     }
@@ -154,15 +181,8 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
     /// <remarks>
     /// <para>
     /// A stream is constructed long before it is connected, and hosts read these from a settings
-    /// page or a status panel that is up the whole time. Each one is either a reading that means
-    /// "nothing yet" or an order that has nowhere to go, and neither is a caller mistake, so the
-    /// answer has to be a value rather than a throw.
-    /// </para>
-    /// <para>
-    /// The exceptions are the three that cannot answer honestly without a stream - the two waits
-    /// and the control write - which say so with <see cref="InvalidOperationException"/>. Those are
-    /// asserted here too, because "answers" and "refuses clearly" are the same contract seen from
-    /// either side; what neither may do is dereference nothing.
+    /// page or a status panel that is up the whole time. A reading then means "nothing yet". An order
+    /// has nowhere to go and says so with <see cref="InvalidOperationException"/>.
     /// </para>
     /// </remarks>
     [TestMethod]
@@ -170,7 +190,12 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
     {
         await using PipeWireContext ctx = Unstarted();
 
-        var latency = new PipeWireLatency(SpaDirection.Output, 0, 0, 48000, 48000, 0, 10_000_000);
+        var latency = new PipeWireLatency(
+            SpaDirection.Output,
+            MinSamples: 48000,
+            MaxSamples: 48000,
+            MaxTime: Ns.Time(10_000_000)
+        );
         var retag = new Dictionary<string, string> { ["media.name"] = "guarded" };
 
         await using var audioIn = new PipeWireAudioCapture(ctx, "pwnet_guard_sai");
@@ -184,18 +209,26 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
             audioIn.GraphClock,
             audioIn.RateMatch,
             audioIn.Controls,
-            audioIn.GetControl(0)
+            audioIn.GetControl(SpaProp.Volume)
         );
-        audioIn.SkipCurrentFrame();
-        audioIn.TriggerProcess();
-        audioIn.SetError(-5, "no stream");
-        audioIn.SetRate(1.0);
-        audioIn.AnnounceLatency(latency);
-        Assert.AreEqual(0, audioIn.UpdateProperties(retag));
-        await audioIn.TriggerProcessAndWaitAsync();
-        await Refuses(() => audioIn.WaitForStreamingAsync());
-        await Refuses(() => audioIn.WaitForNodeIdAsync());
-        Assert.ThrowsExactly<InvalidOperationException>(() => audioIn.SetControl(0, [1f]));
+        audioIn.TriggerCycle();
+        audioIn.DriveInterval = TimeSpan.FromMilliseconds(10);
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioIn.SetError(-5, "no stream", TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioIn.TrySetRate(1.0, TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioIn.AnnounceLatency(latency, cancellationToken: TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() => audioIn.UpdateProperties(retag));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioIn.SetControl(SpaProp.Volume, [1f], TestContext.CancellationToken)
+        );
+        await Refuses(() => audioIn.RunCycleAsync(TestContext.CancellationToken));
+        await Refuses(() => audioIn.WaitForStreamingAsync(TestContext.CancellationToken));
+        await Refuses(() => audioIn.WaitForNodeIdAsync(TestContext.CancellationToken));
 
         await using var audioOut = new PipeWireAudioOutput(ctx, "pwnet_guard_sao");
         Shared(
@@ -208,19 +241,27 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
             audioOut.GraphClock,
             audioOut.RateMatch,
             audioOut.Controls,
-            audioOut.GetControl(0)
+            audioOut.GetControl(SpaProp.Volume)
         );
-        audioOut.TriggerProcess();
-        audioOut.SetError(-5, "no stream");
-        audioOut.SetRate(1.0);
-        audioOut.AnnounceLatency(latency);
-        Assert.IsFalse(audioOut.DriveAt(TimeSpan.FromMilliseconds(10)));
-        Assert.AreEqual(0, audioOut.UpdateProperties(retag));
-        await audioOut.TriggerProcessAndWaitAsync();
-        await audioOut.DrainAsync();
-        await Refuses(() => audioOut.WaitForStreamingAsync());
-        await Refuses(() => audioOut.WaitForNodeIdAsync());
-        Assert.ThrowsExactly<InvalidOperationException>(() => audioOut.SetControl(0, [1f]));
+        audioOut.TriggerCycle();
+        audioOut.DriveInterval = TimeSpan.FromMilliseconds(10);
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioOut.SetError(-5, "no stream", TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioOut.TrySetRate(1.0, TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioOut.AnnounceLatency(latency, cancellationToken: TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() => audioOut.UpdateProperties(retag));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            audioOut.SetControl(SpaProp.Volume, [1f], TestContext.CancellationToken)
+        );
+        await Refuses(() => audioOut.RunCycleAsync(TestContext.CancellationToken));
+        await Refuses(() => audioOut.DrainAsync(TestContext.CancellationToken));
+        await Refuses(() => audioOut.WaitForStreamingAsync(TestContext.CancellationToken));
+        await Refuses(() => audioOut.WaitForNodeIdAsync(TestContext.CancellationToken));
 
         await using var videoIn = new PipeWireVideoCapture(ctx, "pwnet_guard_svi");
         Shared(
@@ -233,20 +274,30 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
             videoIn.GraphClock,
             videoIn.RateMatch,
             videoIn.Controls,
-            videoIn.GetControl(0)
+            videoIn.GetControl(SpaProp.Volume)
         );
-        videoIn.SkipCurrentFrame();
-        Assert.ThrowsExactly<InvalidOperationException>(() => videoIn.HoldCurrentFrame());
-        videoIn.TriggerProcess();
-        videoIn.SetError(-5, "no stream");
-        Assert.AreEqual(0, videoIn.UpdateProperties(retag));
-        Assert.IsFalse(videoIn.RequestFormat([PixelFormat.Bgrx], 64, 64));
-        Assert.IsFalse(videoIn.TryGetFrame(out PulledVideoFrame? pulled));
-        Assert.IsNull(pulled);
-        await videoIn.TriggerProcessAndWaitAsync();
-        await Refuses(() => videoIn.WaitForStreamingAsync());
-        await Refuses(() => videoIn.WaitForNodeIdAsync());
-        Assert.ThrowsExactly<InvalidOperationException>(() => videoIn.SetControl(0, [1f]));
+        videoIn.TriggerCycle();
+        videoIn.DriveInterval = TimeSpan.FromMilliseconds(10);
+        Assert.IsFalse(videoIn.TryGetLatestFrame(out _));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoIn.SetError(-5, "no stream", TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoIn.TrySetRate(1.0, TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoIn.AnnounceLatency(latency, cancellationToken: TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() => videoIn.UpdateProperties(retag));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoIn.RequestFormat([PixelFormat.Bgrx], 64, 64)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoIn.SetControl(SpaProp.Volume, [1f], TestContext.CancellationToken)
+        );
+        await Refuses(() => videoIn.RunCycleAsync(TestContext.CancellationToken));
+        await Refuses(() => videoIn.WaitForStreamingAsync(TestContext.CancellationToken));
+        await Refuses(() => videoIn.WaitForNodeIdAsync(TestContext.CancellationToken));
 
         await using var videoOut = new PipeWireVideoOutput(ctx, "pwnet_guard_svo", 64, 64);
         Shared(
@@ -259,20 +310,31 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
             videoOut.GraphClock,
             videoOut.RateMatch,
             videoOut.Controls,
-            videoOut.GetControl(0)
+            videoOut.GetControl(SpaProp.Volume)
         );
-        videoOut.TriggerProcess();
-        videoOut.SetError(-5, "no stream");
-        videoOut.SetRate(1.0);
-        videoOut.AnnounceLatency(latency);
-        Assert.IsFalse(videoOut.DriveAt(TimeSpan.FromMilliseconds(10)));
-        Assert.AreEqual(0, videoOut.UpdateProperties(retag));
-        Assert.IsFalse(videoOut.RequestFormat([PixelFormat.Bgrx], 64, 64));
-        await videoOut.TriggerProcessAndWaitAsync();
-        await videoOut.DrainAsync();
-        await Refuses(() => videoOut.WaitForStreamingAsync());
-        await Refuses(() => videoOut.WaitForNodeIdAsync());
-        Assert.ThrowsExactly<InvalidOperationException>(() => videoOut.SetControl(0, [1f]));
+        videoOut.TriggerCycle();
+        videoOut.DriveInterval = TimeSpan.FromMilliseconds(10);
+        Assert.IsFalse(videoOut.TryBeginFrame(out _));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoOut.SetError(-5, "no stream", TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoOut.TrySetRate(1.0, TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoOut.AnnounceLatency(latency, cancellationToken: TestContext.CancellationToken)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() => videoOut.UpdateProperties(retag));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoOut.RequestFormat([PixelFormat.Bgrx], 64, 64)
+        );
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            videoOut.SetControl(SpaProp.Volume, [1f], TestContext.CancellationToken)
+        );
+        await Refuses(() => videoOut.RunCycleAsync(TestContext.CancellationToken));
+        await Refuses(() => videoOut.DrainAsync(TestContext.CancellationToken));
+        await Refuses(() => videoOut.WaitForStreamingAsync(TestContext.CancellationToken));
+        await Refuses(() => videoOut.WaitForNodeIdAsync(TestContext.CancellationToken));
 
         static void Shared(
             uint? nodeId,
@@ -317,59 +379,28 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
 
         // A filter is built on the context's loop, so an unstarted context has nothing to build on.
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            PipeWireFilter.Create(ctx, "pwnet_guard_too_early")
+            new PipeWireFilter(ctx, "pwnet_guard_too_early")
         );
 
-        await ctx.StartAsync(TestContext.CancellationTokenSource.Token).ConfigureAwait(false);
+        await ctx.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
-        using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_guard_filter");
+        await using var filter = new PipeWireFilter(ctx, "pwnet_guard_filter");
 
         Assert.IsNull(filter.NodeId, "an unconnected filter claimed a node id");
         Assert.IsFalse(filter.IsDriving, "an unconnected filter claimed to drive the graph");
         Assert.AreEqual(PipeWireFilterState.Unconnected, filter.State);
         Assert.IsNull(filter.LastProcessError);
         Assert.AreEqual(0, filter.ProcessErrorCount);
-        Assert.AreEqual(0, filter.Ports.Count);
+        Assert.IsEmpty(filter.Ports);
 
-        Assert.ThrowsExactly<InvalidOperationException>(() => filter.WaitForNodeIdAsync());
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            filter.WaitForStreamingAsync(TestContext.CancellationToken)
+        );
+        filter.TriggerCycle();
         Assert.ThrowsExactly<InvalidOperationException>(() => filter.SetError(-5, "not connected"));
-        Assert.ThrowsExactly<InvalidOperationException>(filter.TriggerProcess);
-        Assert.ThrowsExactly<InvalidOperationException>(() => filter.SetActive(true));
+        Assert.ThrowsExactly<InvalidOperationException>(() => filter.SetActive(active: true));
+        // ! Refusing null is what is tested.
         Assert.ThrowsExactly<ArgumentNullException>(() => filter.SetError(-5, null!));
-    }
-
-    /// <summary>A port refuses the accessors that belong to a different kind of port.</summary>
-    /// <remarks>
-    /// Every port is the same type and the format decides what it can do, so this is the only thing
-    /// stopping a caller reading MIDI out of an audio buffer. It has to be the refusal, not the
-    /// reinterpretation.
-    /// </remarks>
-    [TestMethod]
-    [TestCategory("RequiresDaemon")]
-    public async Task APort_RefusesTheAccessorsOfAnotherFormat()
-    {
-        await using PipeWireContext ctx = Unstarted();
-        await ctx.StartAsync(TestContext.CancellationTokenSource.Token).ConfigureAwait(false);
-
-        using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_guard_ports");
-
-        PipeWireFilterPort audio = filter.AddAudioPort(PipeWirePortDirection.Out, "output_FL");
-        PipeWireFilterPort midi = filter.AddMidiPort(PipeWirePortDirection.Out, "events");
-        PipeWireFilterPort video = filter.AddVideoPort(PipeWirePortDirection.Out, "frames");
-
-        Assert.AreEqual(3, filter.Ports.Count);
-
-        Assert.ThrowsExactly<InvalidOperationException>(() => audio.GetPixels(16, 16));
-        Assert.ThrowsExactly<InvalidOperationException>(() => audio.ReadEvents());
-        Assert.ThrowsExactly<InvalidOperationException>(() => audio.WriteEvents([]));
-
-        Assert.ThrowsExactly<InvalidOperationException>(() => midi.GetPixels(16, 16));
-        Assert.ThrowsExactly<InvalidOperationException>(() => video.ReadEvents());
-        Assert.ThrowsExactly<InvalidOperationException>(() => video.WriteEvents([]));
-
-        // A filter's own removal path, on a port it really owns, without a daemon in the way.
-        filter.RemovePort(video);
-        Assert.AreEqual(2, filter.Ports.Count);
     }
 
     /// <summary>The context refuses what it cannot do while it is not connected.</summary>
@@ -390,7 +421,7 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         await ctx.DisposeAsync();
 
         await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
-            async () => await ctx.StartAsync(TestContext.CancellationTokenSource.Token),
+            async () => await ctx.StartAsync(TestContext.CancellationToken),
             "a disposed context was started again"
         );
     }
@@ -414,14 +445,20 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         await using PipeWireContext ctx = Unstarted();
 
         await using var output = new PipeWireVideoOutput(ctx, "pwnet_guard_dmabuf", 64, 64);
+        var memory = new TestAllocator(_ => null);
 
         Assert.ThrowsExactly<ArgumentException>(
-            () => output.ConnectDmaBufWithoutDevice(ReadOnlySpan<long>.Empty),
+            () =>
+                output.ConnectDmaBufWithoutDevice(
+                    memory,
+                    [],
+                    cancellationToken: TestContext.CancellationToken
+                ),
             "a dmabuf connect with no modifiers was allowed to negotiate"
         );
 
         Assert.ThrowsExactly<ArgumentException>(() =>
-            output.ConnectDmaBuf(ReadOnlySpan<DmaBufDeviceOffer>.Empty)
+            output.ConnectDmaBuf(memory, [], cancellationToken: TestContext.CancellationToken)
         );
 
         // The same refusal reached through the sync form, which has state to unwind on the way out.
@@ -433,21 +470,31 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         if (DrmSyncobj.IsAvailable)
         {
             Assert.ThrowsExactly<ArgumentException>(() =>
-                output.ConnectDmaBufWithoutDevice(ReadOnlySpan<long>.Empty, explicitSync: true)
+                output.ConnectDmaBufWithoutDevice(
+                    memory,
+                    [],
+                    explicitSync: true,
+                    TestContext.CancellationToken
+                )
             );
 
             Assert.ThrowsExactly<ArgumentException>(() =>
-                output.ConnectDmaBuf(ReadOnlySpan<DmaBufDeviceOffer>.Empty, explicitSync: true)
+                output.ConnectDmaBuf(memory, [], explicitSync: true, TestContext.CancellationToken)
             );
         }
         else
         {
             Assert.ThrowsExactly<InvalidOperationException>(() =>
-                output.ConnectDmaBufWithoutDevice(ReadOnlySpan<long>.Empty, explicitSync: true)
+                output.ConnectDmaBufWithoutDevice(
+                    memory,
+                    [],
+                    explicitSync: true,
+                    TestContext.CancellationToken
+                )
             );
 
             Assert.ThrowsExactly<InvalidOperationException>(() =>
-                output.ConnectDmaBuf(ReadOnlySpan<DmaBufDeviceOffer>.Empty, explicitSync: true)
+                output.ConnectDmaBuf(memory, [], explicitSync: true, TestContext.CancellationToken)
             );
         }
 
@@ -470,83 +517,76 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
     public async Task AConnectedStream_RefusesASecondConnect()
     {
         await using PipeWireContext ctx = Unstarted();
-        await ctx.StartAsync(TestContext.CancellationTokenSource.Token).ConfigureAwait(false);
+        await ctx.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
 
         await using var videoOut = new PipeWireVideoOutput(ctx, "pwnet_guard_twice_vo", 64, 64);
-        videoOut.FillFrame += (_, pixels, _, _, _, _) =>
+        videoOut.FillFrame = buffer =>
         {
-            pixels.Clear();
+            buffer.Pixels.Clear();
             return true;
         };
-        videoOut.Connect(options: new() { AutoConnect = false });
+        videoOut.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            videoOut.Connect(options: new() { AutoConnect = false })
+            videoOut.Connect(
+                options: new() { AutoConnect = false },
+                cancellationToken: TestContext.CancellationToken
+            )
         );
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            videoOut.ConnectDmaBufWithoutDevice([0L])
+            videoOut.ConnectDmaBufWithoutDevice(
+                new TestAllocator(_ => null),
+                [0L],
+                cancellationToken: TestContext.CancellationToken
+            )
         );
 
         await using var audioOut = new PipeWireAudioOutput(ctx, "pwnet_guard_twice_ao");
-        audioOut.FillSamples += (_, samples, _, _, _) =>
+        audioOut.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
-        audioOut.Connect(options: new() { AutoConnect = false });
+        audioOut.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            audioOut.Connect(options: new() { AutoConnect = false })
+            audioOut.Connect(
+                options: new() { AutoConnect = false },
+                cancellationToken: TestContext.CancellationToken
+            )
         );
 
         await using var audioIn = new PipeWireAudioCapture(ctx, "pwnet_guard_twice_ai");
-        audioIn.Connect(options: new() { AutoConnect = false });
+        audioIn.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            audioIn.Connect(options: new() { AutoConnect = false })
+            audioIn.Connect(
+                options: new() { AutoConnect = false },
+                cancellationToken: TestContext.CancellationToken
+            )
         );
 
         await using var videoIn = new PipeWireVideoCapture(ctx, "pwnet_guard_twice_vi");
-        videoIn.Connect(options: new() { AutoConnect = false });
+        videoIn.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         Assert.ThrowsExactly<InvalidOperationException>(() =>
-            videoIn.Connect(options: new() { AutoConnect = false })
+            videoIn.Connect(
+                options: new() { AutoConnect = false },
+                cancellationToken: TestContext.CancellationToken
+            )
         );
-    }
-
-    /// <summary>A DSP port hands back nothing rather than a span past the end of its buffer.</summary>
-    /// <remarks>
-    /// The size comes from the caller, because a filter with several video ports reads the cycle
-    /// geometry once and sizes each port from it. So a caller asking for more than the graph
-    /// allocated is an ordinary mistake, and the answer is an empty span with the chunk marked
-    /// empty - never a span over memory the port does not own.
-    /// </remarks>
-    [TestMethod]
-    [TestCategory("RequiresDaemon")]
-    public async Task ADspPort_RefusesToHandBackMoreThanItsBufferHolds()
-    {
-        await using PipeWireContext ctx = Unstarted();
-        await ctx.StartAsync(TestContext.CancellationTokenSource.Token).ConfigureAwait(false);
-
-        using PipeWireFilter filter = PipeWireFilter.Create(ctx, "pwnet_guard_dsp");
-        PipeWireFilterPort video = filter.AddVideoPort(PipeWirePortDirection.Out, "frames");
-        PipeWireFilterPort midi = filter.AddMidiPort(PipeWirePortDirection.Out, "events");
-
-        await filter.ConnectAsync(
-            PipeWireFilterFlags.RtProcess,
-            TestContext.CancellationTokenSource.Token
-        );
-
-        // Outside a cycle there is no buffer to dequeue at all, which is the same answer by a
-        // different route and is what a caller reading the geometry too early actually hits.
-        Assert.IsTrue(video.GetPixels(16, 16).IsEmpty);
-        Assert.IsTrue(
-            video.GetPixels(16384, 16384).IsEmpty,
-            "a port handed back a span for a frame far larger than any buffer it has"
-        );
-
-        Assert.IsNull(midi.ReadEvents());
-        Assert.IsFalse(midi.WriteEvents([]));
     }
 
     /// <summary>Metadata refuses a NUL in any field rather than writing a truncated one.</summary>
@@ -566,7 +606,7 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
     [TestCategory("RequiresDaemon")]
     public async Task AMetadataWrite_RefusesANulInAnyField()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30), TimeProvider.System);
 
         // Two connections, because a store cannot be bound through the connection that serves it -
         // the daemon would wait on an answer from a client that has stopped reading. That refusal
@@ -574,24 +614,20 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         await using PipeWireContext serverCtx = Unstarted();
         await serverCtx.StartAsync(cts.Token).ConfigureAwait(false);
 
-        await using var readerCtx = new PipeWireContext(
+        await using GraphSession readerSession = await GraphSession.ConnectAsync(
             "pwnet-guards-reader",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await readerCtx.StartAsync(cts.Token).ConfigureAwait(false);
+        PipeWireRegistry reg = readerSession.Registry;
 
-        await using var reg = new PipeWireRegistry(readerCtx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
-
-        string storeName = $"pwnet-guard-store-{Environment.ProcessId}-{Random.Shared.Next():x}";
-
-        await using PipeWireMetadataProvider provider = PipeWireMetadataProvider.Create(
-            serverCtx,
-            storeName,
-            export: true
+        string storeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-guard-store-{Environment.ProcessId}-{Random.Shared.Next():x}"
         );
 
-        await provider.ReadyAsync(cts.Token);
+        await using var provider = new PipeWireMetadataProvider(serverCtx, storeName, export: true);
+
+        await provider.PublishAsync(cts.Token);
 
         PipeWireMetadataProxy? store = await reg.BindMetadataWhenPresentAsync(
             storeName,
@@ -600,18 +636,20 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
         );
 
         if (store is null)
+        {
             Assert.Inconclusive("the exported store never came back through the registry.");
+        }
 
         await using (store)
         {
-            await store!.ReadyAsync(cts.Token);
+            await store.ReadyAsync(cts.Token);
 
             await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-                await store.SetAsync("pwnet\0key", "v", null, cancellationToken: cts.Token)
+                await store.SetAsync("pwnet\0key", "v", type: null, cancellationToken: cts.Token)
             );
 
             await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
-                await store.SetAsync("pwnet.key", "v\0v", null, cancellationToken: cts.Token)
+                await store.SetAsync("pwnet.key", "v\0v", type: null, cancellationToken: cts.Token)
             );
 
             await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
@@ -624,17 +662,25 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
             // The write path, safe now that the store is ours: a value that is not a number reads
             // back as itself, and the typed readers answer null rather than zero for it, because
             // zero is a rate a caller would act on.
-            await store.SetAsync("clock.rate", "banana", null, cancellationToken: cts.Token);
+            await store.SetAsync("clock.rate", "banana", type: null, cancellationToken: cts.Token);
 
             _ = await store
                 .UntilEntry("clock.rate", v => v is not null)
                 .Within(TimeSpan.FromSeconds(5), cts.Token);
 
             Assert.AreEqual("banana", store.Get("clock.rate"), "the write never came back");
-            Assert.IsNull(store.ClockRate, "a value that is not a number was read as one");
+            Assert.IsNull(
+                new PipeWireClockSettings(store).Rate,
+                "a value that is not a number was read as one"
+            );
 
             // Clearing a key removes it rather than leaving an empty string behind.
-            await store.SetAsync("clock.rate", null, null, cancellationToken: cts.Token);
+            await store.SetAsync(
+                "clock.rate",
+                value: null,
+                type: null,
+                cancellationToken: cts.Token
+            );
 
             _ = await store
                 .UntilEntry("clock.rate", v => v is null)
@@ -643,4 +689,7 @@ public sealed class SurfaceGuardTests : PipeWireTestBase
             Assert.IsNull(store.Get("clock.rate"), "a cleared key was left in the store");
         }
     }
+
+    private static PipeWireContext Unstarted() =>
+        new("pwnet-guards", ConsoleTestLoggerFactory.Instance);
 }

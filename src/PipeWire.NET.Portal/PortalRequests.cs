@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Tmds.DBus.Protocol;
 
@@ -12,6 +13,7 @@ internal static class PortalRequests
     public const string ObjectPath = "/org/freedesktop/portal/desktop";
     public const string RequestInterface = "org.freedesktop.portal.Request";
     public const string SessionInterface = "org.freedesktop.portal.Session";
+
     private const string PropertiesInterface = "org.freedesktop.DBus.Properties";
 
     // A handle token: a valid object path element, unique enough that this connection's requests and
@@ -50,7 +52,7 @@ internal static class PortalRequests
                 static (message, _) =>
                 {
                     Reader reader = message.GetBodyReader();
-                    PortalResponse response = (PortalResponse)reader.ReadUInt32();
+                    var response = (PortalResponse)reader.ReadUInt32();
                     return (
                         message.PathAsString ?? string.Empty,
                         response,
@@ -68,11 +70,12 @@ internal static class PortalRequests
             .ConfigureAwait(false);
         waiter.Expect(path);
 
-        await using CancellationTokenRegistration closing = cancellationToken.Register(() =>
+        CancellationTokenRegistration closing = cancellationToken.Register(() =>
         {
             waiter.Answered.TrySetCanceled(cancellationToken);
             _ = CloseAsync(connection, path, RequestInterface);
         });
+        await using ConfiguredAsyncDisposable closed = closing.ConfigureAwait(false);
         (PortalResponse response, Dictionary<string, VariantValue> results) =
             await waiter.Answered.Task.ConfigureAwait(false);
         return response == PortalResponse.Success
@@ -102,12 +105,13 @@ internal static class PortalRequests
     }
 
     // Reads one property of a portal interface (org.freedesktop.DBus.Properties.Get).
-    public static Task<VariantValue> GetPropertyAsync(
+    public static async Task<VariantValue> GetPropertyAsync(
         DBusConnection connection,
         string @interface,
         string property
     )
     {
+        MessageBuffer request;
         MessageWriter writer = connection.GetMessageWriter();
         try
         {
@@ -120,14 +124,18 @@ internal static class PortalRequests
             );
             writer.WriteString(@interface);
             writer.WriteString(property);
-            return connection.CallMethodAsync(writer.CreateMessage(), static (message, _) =>
-                message.GetBodyReader().ReadVariantValue()
-            );
+            request = writer.CreateMessage();
         }
         finally
         {
             writer.Dispose();
         }
+
+        return await connection
+            .CallMethodAsync(request, static (message, _) =>
+                message.GetBodyReader().ReadVariantValue()
+            )
+            .ConfigureAwait(false);
     }
 
     // Writes an a{sv} of options.
@@ -146,6 +154,19 @@ internal static class PortalRequests
 
         writer.WriteDictionaryEnd(start);
     }
+
+    // Reads a uint result that a portal may omit.
+    public static uint? UInt32(Dictionary<string, VariantValue> results, string key) =>
+        results.TryGetValue(key, out VariantValue value) && value.Type == VariantValueType.UInt32
+            ? value.GetUInt32()
+            : null;
+
+    public static string? String(Dictionary<string, VariantValue> results, string key) =>
+        results.TryGetValue(key, out VariantValue value) && value.Type == VariantValueType.String
+            ? value.GetString()
+            : null;
+
+    public static string Invariant(uint value) => value.ToString(CultureInfo.InvariantCulture);
 
     private static MessageBuffer CloseMessage(
         DBusConnection connection,
@@ -178,32 +199,21 @@ internal static class PortalRequests
             .TrimStart(':')
             .Replace('.', '_');
 
-    // Reads a uint result that a portal may omit.
-    public static uint? UInt32(Dictionary<string, VariantValue> results, string key) =>
-        results.TryGetValue(key, out VariantValue value) && value.Type == VariantValueType.UInt32
-            ? value.GetUInt32()
-            : null;
-
-    public static string? String(Dictionary<string, VariantValue> results, string key) =>
-        results.TryGetValue(key, out VariantValue value) && value.Type == VariantValueType.String
-            ? value.GetString()
-            : null;
-
-    public static string Invariant(uint value) => value.ToString(CultureInfo.InvariantCulture);
-
     // Holds the Response for a request whose path the call has not returned yet.
     private sealed class ResponseWaiter
     {
         private readonly Lock _gate = new();
+#pragma warning disable IDE0028 // The collection expression with a comparer is C# 15, and this also builds as C# 14.
         private readonly Dictionary<
             string,
-            (PortalResponse, Dictionary<string, VariantValue>)
-        > _early = [];
+            (PortalResponse Response, Dictionary<string, VariantValue> Results)
+        > _early = new(StringComparer.Ordinal);
+#pragma warning restore IDE0028
         private string? _path;
 
         public TaskCompletionSource<(
-            PortalResponse,
-            Dictionary<string, VariantValue>
+            PortalResponse Response,
+            Dictionary<string, VariantValue> Results
         )> Answered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public void Receive(
@@ -250,11 +260,16 @@ internal static class PortalRequests
 
         public void Expect(string path)
         {
-            (PortalResponse, Dictionary<string, VariantValue>)? early;
+            (PortalResponse Response, Dictionary<string, VariantValue> Results)? early;
             lock (_gate)
             {
                 _path = path;
-                early = _early.Remove(path, out var answer) ? answer : null;
+                early = _early.Remove(
+                    path,
+                    out (PortalResponse Response, Dictionary<string, VariantValue> Results) answer
+                )
+                    ? answer
+                    : null;
                 _early.Clear();
             }
 

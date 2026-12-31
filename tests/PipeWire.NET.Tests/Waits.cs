@@ -1,3 +1,4 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
 using System.Collections.Immutable;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
@@ -12,6 +13,37 @@ namespace PipeWire.NET.Tests;
 [System.Runtime.Versioning.SupportedOSPlatform("linux")]
 internal static class Waits
 {
+    /// <summary>Waits for a node by its name.</summary>
+    public static Task<PipeWireNode> NodeNamedAsync(
+        this PipeWireRegistry registry,
+        string name,
+        CancellationToken cancellationToken
+    ) =>
+        registry.WaitForAsync(
+            graph =>
+                graph.Nodes.FirstOrDefault(node =>
+                    string.Equals(node.Name, name, StringComparison.Ordinal)
+                ),
+            cancellationToken
+        );
+
+    /// <summary>
+    /// Waits for a node's port. A node is in the graph before its ports, and a session manager has nothing to link before.
+    /// </summary>
+    public static Task<PipeWirePort> PortOfAsync(
+        this PipeWireRegistry registry,
+        PipeWireNode node,
+        SpaDirection direction,
+        CancellationToken cancellationToken
+    ) =>
+        registry.WaitForAsync(
+            graph =>
+                graph.Ports.FirstOrDefault(port =>
+                    port.NodeId == node.Id && port.Direction == direction
+                ),
+            cancellationToken
+        );
+
     /// <summary>Fails the test with <paramref name="because"/> when the wait is cancelled or times out.</summary>
     public static async Task<T> OrFail<T>(this Task<T> wait, string because)
     {
@@ -21,7 +53,7 @@ internal static class Waits
         }
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
-            throw new AssertFailedException(because);
+            throw new AssertFailedException(because, ex);
         }
     }
 
@@ -34,7 +66,7 @@ internal static class Waits
         }
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
-            throw new AssertFailedException(because);
+            throw new AssertFailedException(because, ex);
         }
     }
 
@@ -45,9 +77,9 @@ internal static class Waits
     public static Task NextFrame(this PipeWireVideoCapture capture)
     {
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void OnFrame(PipeWireVideoCapture sender, VideoFrame frame)
+        void OnFrame(object? sender, VideoFrame frame)
         {
-            sender.FrameReady -= OnFrame;
+            capture.FrameReady -= OnFrame;
             arrived.TrySetResult();
         }
 
@@ -66,17 +98,17 @@ internal static class Waits
     )
     {
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void OnChange(PipeWireMetadataProxy sender, PipeWireMetadataEntry entry)
+        void OnChange(object? sender, PipeWireMetadataEntry entry)
         {
-            if (holds(sender.Get(key)))
+            if (holds(store.Get(key)))
             {
-                sender.EntryChanged -= OnChange;
+                store.EntryChanged -= OnChange;
                 reached.TrySetResult();
             }
         }
 
         store.EntryChanged += OnChange;
-        OnChange(store, new PipeWireMetadataEntry(0, key, null, null));
+        OnChange(store, new PipeWireMetadataEntry(0, key, Type: null, Value: null));
         return reached.Task;
     }
 
@@ -91,17 +123,17 @@ internal static class Waits
     )
     {
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void OnChange(PipeWireMetadataProvider sender, PipeWireMetadataEntry entry)
+        void OnChange(object? sender, PipeWireMetadataEntry entry)
         {
-            if (holds(sender.Get(key)))
+            if (holds(provider.Get(key)))
             {
-                sender.EntryChanged -= OnChange;
+                provider.EntryChanged -= OnChange;
                 reached.TrySetResult();
             }
         }
 
         provider.EntryChanged += OnChange;
-        OnChange(provider, new PipeWireMetadataEntry(0, key, null, null));
+        OnChange(provider, new PipeWireMetadataEntry(0, key, Type: null, Value: null));
         return reached.Task;
     }
 
@@ -120,7 +152,7 @@ internal static class Waits
             .OrDefaultWithin(limit, cancellationToken)
             .ConfigureAwait(false)
             is { } store
-            ? registry.BindMetadata(store.Id)
+            ? await registry.BindAsync(store, cancellationToken)
             : null;
 
     /// <summary>
@@ -136,7 +168,8 @@ internal static class Waits
     {
         try
         {
-            return await wait.WaitAsync(limit, cancellationToken).ConfigureAwait(false);
+            return await wait.WaitAsync(limit, TimeProvider.System, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -151,11 +184,11 @@ internal static class Waits
     public static Task Until(this PipeWireVideoCapture capture, Func<bool> condition)
     {
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void OnFrame(PipeWireVideoCapture sender, VideoFrame frame)
+        void OnFrame(object? sender, VideoFrame frame)
         {
             if (condition())
             {
-                sender.FrameReady -= OnFrame;
+                capture.FrameReady -= OnFrame;
                 reached.TrySetResult();
             }
         }
@@ -177,7 +210,7 @@ internal static class Waits
     /// </summary>
     /// <returns>The last reading, settled or not: the caller asserts on it.</returns>
     public static Task<T> SettleAsync<T>(
-        this PipeWireParameterObject target,
+        this PipeWireParameterProxy target,
         SpaParamType watched,
         Func<CancellationToken, Task<T>> read,
         Func<T, bool> settled,
@@ -191,7 +224,7 @@ internal static class Waits
     /// </summary>
     /// <returns>The last reading, settled or not: the caller asserts on it.</returns>
     public static async Task<T> SettleAsync<T>(
-        this IReadOnlyList<PipeWireParameterObject> targets,
+        this IReadOnlyList<PipeWireParameterProxy> targets,
         SpaParamType watched,
         Func<CancellationToken, Task<T>> read,
         Func<T, bool> settled,
@@ -200,8 +233,8 @@ internal static class Waits
     )
     {
         using var changed = new SemaphoreSlim(0);
-        void OnParameter(PipeWireParameterObject sender, SpaObject value) => changed.Release();
-        void OnInfo(PipeWireParameterObject sender) => changed.Release();
+        void OnParameter(object? sender, SpaObject value) => changed.Release();
+        void OnInfo(object? sender, EventArgs e) => changed.Release();
         var before = new ImmutableArray<SpaParamType>[targets.Count];
         for (int i = 0; i < targets.Count; i++)
         {
@@ -213,8 +246,11 @@ internal static class Waits
 
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(limit);
+            using var timer = new CancellationTokenSource(limit, TimeProvider.System);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                timer.Token
+            );
             T last = await read(cancellationToken).ConfigureAwait(false);
             while (!settled(last))
             {
@@ -244,30 +280,38 @@ internal static class Waits
         }
     }
 
-    /// <summary>
-    /// Takes a borrowed frame backed by a descriptor, frame by frame as they arrive, for up to
-    /// <paramref name="limit"/>.
-    /// </summary>
-    public static async Task<(bool Got, BorrowedVideoFrame Frame)> TakeFdBackedAsync(
+    /// <summary>Takes the latest frame that has a descriptor, for up to <paramref name="limit"/>.</summary>
+    public static async Task<OwnedVideoFrame?> TakeSharedAsync(
         this PipeWireVideoCapture capture,
         TimeSpan limit,
         CancellationToken cancellationToken
     )
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(limit);
+        using var timer = new CancellationTokenSource(limit, TimeProvider.System);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            timer.Token
+        );
         while (true)
         {
             Task next = capture.NextFrame();
-            if (capture.TryGetBorrowedFrame(out BorrowedVideoFrame frame) && frame.IsFdBacked)
-                return (true, frame);
+            if (capture.TryGetLatestFrame(out OwnedVideoFrame? frame))
+            {
+                if (!frame.Frame.Planes.IsEmpty)
+                {
+                    return frame;
+                }
+
+                frame.Dispose();
+            }
+
             try
             {
                 await next.WaitAsync(deadline.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                return (false, default);
+                return null;
             }
         }
     }
@@ -276,9 +320,9 @@ internal static class Waits
     public static Task NextFrame(this PipeWireAudioCapture capture)
     {
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void OnFrame(PipeWireAudioCapture sender, AudioFrame frame)
+        void OnFrame(object? sender, AudioFrame frame)
         {
-            sender.FrameReady -= OnFrame;
+            capture.FrameReady -= OnFrame;
             arrived.TrySetResult();
         }
 
@@ -296,8 +340,11 @@ internal static class Waits
         CancellationToken cancellationToken
     )
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(limit);
+        using var timer = new CancellationTokenSource(limit, TimeProvider.System);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            timer.Token
+        );
         try
         {
             await wait(deadline.Token).ConfigureAwait(false);
@@ -326,7 +373,9 @@ internal static class Waits
             lock (items)
             {
                 if (time(items[^1]) > time(items[0]))
+                {
                     return;
+                }
             }
         }
     }
@@ -344,7 +393,9 @@ internal static class Waits
     {
         try
         {
-            await signal.WaitAsync(limit, cancellationToken).ConfigureAwait(false);
+            await signal
+                .WaitAsync(limit, TimeProvider.System, cancellationToken)
+                .ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
@@ -352,74 +403,4 @@ internal static class Waits
             return false;
         }
     }
-}
-
-/// <summary>
-/// A count raised from callbacks and awaited without polling: <see cref="AtLeast"/> completes when
-/// the count reaches a target.
-/// </summary>
-internal sealed class Tally
-{
-    private readonly Lock _gate = new();
-    private readonly List<(int Target, TaskCompletionSource Reached)> _waiters = [];
-    private int _value;
-
-    public int Value => Volatile.Read(ref _value);
-
-    public static implicit operator int(Tally tally) => tally.Value;
-
-    public override string ToString() =>
-        Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-
-    public int Increment() => Add(1);
-
-    public int Add(int amount)
-    {
-        int value = Interlocked.Add(ref _value, amount);
-        lock (_gate)
-        {
-            for (int i = _waiters.Count - 1; i >= 0; i--)
-            {
-                if (value >= _waiters[i].Target)
-                {
-                    _waiters[i].Reached.TrySetResult();
-                    _waiters.RemoveAt(i);
-                }
-            }
-        }
-
-        return value;
-    }
-
-    public Task AtLeast(int target)
-    {
-        lock (_gate)
-        {
-            if (Value >= target)
-                return Task.CompletedTask;
-            var reached = new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously
-            );
-            _waiters.Add((target, reached));
-            return reached.Task;
-        }
-    }
-}
-
-/// <summary>
-/// A list filled from callbacks, under whatever lock they take, whose growth tests await: each
-/// <see cref="Add"/> advances a count that <see cref="Reaching"/> waits on.
-/// </summary>
-internal sealed class Collected<T> : List<T>
-{
-    private readonly Tally _added = new();
-
-    public new void Add(T item)
-    {
-        base.Add(item);
-        _ = _added.Increment();
-    }
-
-    /// <summary>Completes once <paramref name="count"/> items have been added.</summary>
-    public Task Reaching(int count) => _added.AtLeast(count);
 }

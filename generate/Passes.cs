@@ -1,0 +1,283 @@
+// What is generated. A header is named as root:path; the roots are the pinned sources and the system's own
+// headers. ClangSharp emits declarations only from the headers named here, so adding one exposes more.
+static class Passes
+{
+    public const string Library = "libpipewire-0.3";
+    public const string Namespace = "PipeWire.NET.Interop";
+
+    // The structs, enums and functions of libpipewire and SPA. pw_stream itself implements a node
+    // (spa/node/node.h) and wraps it in the adapter factory (impl-factory.h, impl-node.h), which is what an
+    // exported node does here too, so those are part of it.
+    public static readonly Pass Abi = new(
+        "pipewire",
+        "Native",
+        [
+            "spa:spa/control/control.h",
+            "spa:spa/monitor/device.h",
+            "pipewire:pipewire/pipewire.h",
+            "pipewire:pipewire/version.h",
+            "pipewire:pipewire/stream.h",
+            "pipewire:pipewire/core.h",
+            "pipewire:pipewire/context.h",
+            "pipewire:pipewire/main-loop.h",
+            "pipewire:pipewire/thread-loop.h",
+            "pipewire:pipewire/data-loop.h",
+            "pipewire:pipewire/loop.h",
+            "pipewire:pipewire/properties.h",
+            "pipewire:pipewire/proxy.h",
+            "pipewire:pipewire/protocol.h",
+            "pipewire:pipewire/mem.h",
+            "pipewire:pipewire/node.h",
+            "pipewire:pipewire/port.h",
+            "pipewire:pipewire/link.h",
+            "pipewire:pipewire/device.h",
+            "pipewire:pipewire/client.h",
+            "pipewire:pipewire/factory.h",
+            "pipewire:pipewire/module.h",
+            "pipewire:pipewire/permission.h",
+            "pipewire:pipewire/filter.h",
+            "pipewire:pipewire/extensions/metadata.h",
+            "pipewire:pipewire/extensions/profiler.h",
+            "pipewire:pipewire/extensions/security-context.h",
+            "pipewire:pipewire/impl-metadata.h",
+            "pipewire:pipewire/impl-module.h",
+            "pipewire:pipewire/impl-factory.h",
+            "pipewire:pipewire/impl-node.h",
+            "pipewire:pipewire/resource.h",
+            "spa:spa/support/plugin.h",
+            "spa:spa/support/loop.h",
+            "spa:spa/support/system.h",
+            "spa:spa/buffer/buffer.h",
+            "spa:spa/buffer/meta.h",
+            "spa:spa/utils/hook.h",
+            "spa:spa/utils/list.h",
+            "spa:spa/utils/dict.h",
+            "spa:spa/utils/defs.h",
+            "spa:spa/utils/type.h",
+            "spa:spa/pod/pod.h",
+            "spa:spa/pod/builder.h",
+            "spa:spa/pod/body.h",
+            "spa:spa/pod/command.h",
+            "spa:spa/pod/event.h",
+            "spa:spa/param/format.h",
+            "spa:spa/param/param.h",
+            "spa:spa/param/buffers.h",
+            "spa:spa/param/video/raw.h",
+            "spa:spa/param/video/color.h",
+            "spa:spa/param/video/chroma.h",
+            "spa:spa/param/video/multiview.h",
+            "spa:spa/param/video/encoded.h",
+            "spa:spa/param/audio/raw.h",
+            "spa:spa/param/props.h",
+            "spa:spa/param/latency.h",
+            "spa:spa/param/route.h",
+            "spa:spa/param/profile.h",
+            "spa:spa/param/port-config.h",
+            "spa:spa/param/tag.h",
+            "spa:spa/param/dict.h",
+            "spa:spa/param/peer.h",
+            "spa:spa/param/profiler.h",
+            "spa:spa/node/io.h",
+            "spa:spa/node/node.h",
+            "spa:spa/node/command.h",
+        ]
+    )
+    {
+        Excludes =
+        [
+            // FILE*, va_list and the like, which have no form here.
+            "__va_list_tag",
+            "_IO_FILE",
+            "_IO_codecvt",
+            "_IO_marker",
+            "_IO_wide_data",
+            "pw_log_log",
+            "pw_log_log_object",
+            "pw_log_logt",
+            "pw_log_logtv",
+            "pw_log_logv",
+            "pw_log_set_funcs",
+            "pw_log_topic_register_enum",
+            "pw_log_topic_unregister_enum",
+            "pw_logv",
+            "pw_properties_new",
+            "pw_properties_new_va",
+            "pw_properties_serialize_dict",
+            "pw_properties_setva",
+            "pw_vlog",
+            // Deprecated: pw_stream_get_time_n and the position of the cycle have the time.
+            "pw_filter_get_time",
+            "pw_stream_get_time",
+            // Text helpers .NET has.
+            "pw_free_strv",
+            "pw_split_strv",
+            "pw_split_walk",
+            "pw_strip",
+            // Implementing a protocol, and the system interface of a plugin.
+            "pw_protocol_get_implementation",
+            "pw_protocol_implementation",
+            "spa_system_methods",
+            // The pass for libc has the one struct; the waits with a timeout are not used.
+            "itimerspec",
+            "timespec",
+            "pw_thread_loop_get_time",
+            "pw_thread_loop_timed_wait_full",
+            // spa_thread_utils: no loop's thread is managed here.
+            "pw_data_loop_get_thread",
+            "pw_data_loop_set_thread_utils",
+            "pw_thread_loop_set_thread_utils",
+        ],
+        Types = { ["timespec"] = "PosixTimespec" },
+    };
+
+    // Keys, interface names and versions, permission bits and the flags PipeWire writes as macros.
+    public static readonly Pass Constants = new(
+        "pipewire-constants",
+        "NativeConstants",
+        [
+            "pipewire:pipewire/keys.h",
+            "spa:spa/utils/keys.h",
+            "spa:spa/monitor/device.h",
+            "spa:spa/param/audio/raw.h",
+            "spa:spa/node/node.h",
+            "spa:spa/param/param.h",
+            "spa:spa/pod/pod.h",
+            "spa:spa/buffer/buffer.h",
+            "spa:spa/node/io.h",
+            "spa:spa/buffer/meta.h",
+            "spa:spa/utils/result.h",
+            "pipewire:pipewire/permission.h",
+            "spa:spa/utils/defs.h",
+            "spa:spa/support/loop.h",
+            "pipewire:pipewire/type.h",
+            "pipewire:pipewire/capabilities.h",
+            "pipewire:pipewire/core.h",
+            "pipewire:pipewire/node.h",
+            "pipewire:pipewire/port.h",
+            "pipewire:pipewire/link.h",
+            "pipewire:pipewire/device.h",
+            "pipewire:pipewire/client.h",
+            "pipewire:pipewire/factory.h",
+            "pipewire:pipewire/module.h",
+            "pipewire:pipewire/stream.h",
+            "pipewire:pipewire/filter.h",
+            "pipewire:pipewire/proxy.h",
+            "pipewire:pipewire/context.h",
+            "pipewire:pipewire/main-loop.h",
+            "pipewire:pipewire/data-loop.h",
+            "pipewire:pipewire/global.h",
+            "pipewire:pipewire/impl-metadata.h",
+            "pipewire:pipewire/control.h",
+            "pipewire:pipewire/extensions/metadata.h",
+            "pipewire:pipewire/extensions/profiler.h",
+            "pipewire:pipewire/extensions/security-context.h",
+        ]
+    )
+    {
+        Macros = true,
+        Includes =
+        [
+            "PW_KEY_*",
+            "SPA_KEY_*",
+            "PW_VERSION_*",
+            "PW_TYPE_INTERFACE_*",
+            "SPA_NODE_FLAG_*",
+            "SPA_NODE_CHANGE_MASK_*",
+            "SPA_PORT_FLAG_*",
+            "SPA_PORT_CHANGE_MASK_*",
+            "SPA_PARAM_INFO_*",
+            "SPA_POD_PROP_FLAG_*",
+            "SPA_DATA_FLAG_*",
+            "SPA_DEVICE_CHANGE_MASK_*",
+            "SPA_DEVICE_OBJECT_CHANGE_MASK_*",
+            "SPA_IO_CLOCK_FLAG_*",
+            "SPA_IO_VIDEO_SIZE_*",
+            "SPA_IO_SEGMENT_FLAG_*",
+            "SPA_IO_SEGMENT_BAR_FLAG_*",
+            "SPA_IO_SEGMENT_VIDEO_FLAG_*",
+            "SPA_STATUS_*",
+            "SPA_META_HEADER_FLAG_*",
+            "SPA_META_SYNC_TIMELINE_*",
+            "SPA_CHUNK_FLAG_*",
+            "SPA_ASYNC_*",
+            "PW_PERM_*",
+            "PW_ID_*",
+            "SPA_ID_INVALID",
+            "SPA_VERSION_*",
+            "SPA_TYPE_INTERFACE_*",
+            "SPA_RESULT_TYPE_*",
+            "PW_CAPABILITY_*",
+        ],
+    };
+
+    // The part of the C library the hand-written imports need. The functions that report errors through errno
+    // are LibraryImports of their own (Interop/NativeLibc.Imports.cs), which ClangSharp cannot write.
+    public static readonly Pass Libc = new(
+        "libc",
+        "NativeLibc",
+        [
+            "system:asm-generic/errno-base.h",
+            "system:asm-generic/errno.h",
+            "system:bits/fcntl-linux.h",
+            "system:asm-generic/socket.h",
+            "system:sys/sysmacros.h",
+            "system:bits/types/struct_timespec.h",
+            "system:sys/poll.h",
+            "system:bits/poll.h",
+        ]
+    )
+    {
+        Macros = true,
+        Includes =
+        [
+            "ENOENT",
+            "EINTR",
+            "EIO",
+            "EAGAIN",
+            "ENOMEM",
+            "EINVAL",
+            "ENOSPC",
+            "EPIPE",
+            "ENOSYS",
+            "ETIME",
+            "EOPNOTSUPP",
+            "ECONNABORTED",
+            "ECONNRESET",
+            "ENOTCONN",
+            "ENODEV",
+            "EBADF",
+            "F_DUPFD_CLOEXEC",
+            "SOL_SOCKET",
+            "SO_ACCEPTCONN",
+            "O_CLOEXEC",
+            "gnu_dev_makedev",
+            "gnu_dev_major",
+            "gnu_dev_minor",
+            "timespec",
+            "pollfd",
+            "POLLIN",
+            "POLLERR",
+            "POLLHUP",
+            "POLLNVAL",
+        ],
+        Entry = ["errno.h", "fcntl.h", "poll.h", "sys/socket.h", "sys/sysmacros.h", "time.h"],
+        Types = { ["timespec"] = "PosixTimespec", ["pollfd"] = "PosixPollFd" },
+        Libraries =
+        {
+            ["gnu_dev_makedev"] = "libc",
+            ["gnu_dev_major"] = "libc",
+            ["gnu_dev_minor"] = "libc",
+        },
+    };
+
+    // Pixel formats, modifiers and the flags of the timeline calls.
+    public static readonly Pass Libdrm = new(
+        "libdrm",
+        "NativeLibdrm",
+        ["drm:drm.h", "drm:drm_fourcc.h"]
+    )
+    {
+        Macros = true,
+        Includes = ["DRM_FORMAT_*", "DRM_SYNCOBJ_*", "DRM_CAP_SYNCOBJ_TIMELINE"],
+    };
+}

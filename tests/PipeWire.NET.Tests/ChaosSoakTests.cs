@@ -1,8 +1,11 @@
+#pragma warning disable MA0045 // The files are in /proc, which answers from memory.
+#pragma warning disable CA1031 // Whatever is thrown is what the test reports.
+#pragma warning disable CA2025 // The tasks have ended before anything they use is disposed.
 using System.Collections.Concurrent;
-using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
+using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
@@ -29,6 +32,18 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class ChaosSoakTests : PipeWireTestBase
 {
+    /// <summary>The name prefix every object this soak creates carries.</summary>
+    /// <remarks>
+    /// The daemon's side of the census counts only objects with this prefix, which is the whole
+    /// difference between an assertion about this test and an assertion about the machine. The
+    /// suite shares one session and other classes create and destroy nodes throughout, so a
+    /// graph-wide count reads their work as this test's leak.
+    /// </remarks>
+    private const string SoakPrefix = "pwnet_soak";
+
+    /// <summary>The client-name prefix the soak's own connections carry.</summary>
+    private const string SoakClientPrefix = "pwnet-soak";
+
     /// <summary>
     /// How long an actor waits between operations.
     /// </summary>
@@ -45,24 +60,183 @@ public sealed class ChaosSoakTests : PipeWireTestBase
     /// else, so the pause is what keeps the result about the library.
     /// </para>
     /// </remarks>
-    private static readonly TimeSpan ActorPause = TimeSpan.FromMilliseconds(25);
+    private static readonly TimeSpan _actorPause = TimeSpan.FromMilliseconds(25);
 
-    private static readonly TimeSpan Budget = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan _budget = TimeSpan.FromMinutes(3);
 
-    private static async Task<(PipeWireContext Context, PipeWireRegistry Registry)> ConnectAsync(
-        string name,
-        CancellationToken cancellationToken
-    )
+    [TestMethod]
+    [TestCategory("RequiresAudioRoute")]
+    public async Task SeveralActorsChangingOneGraph_LeaveNothingBehindOnEitherSide()
     {
-        var context = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await context.StartAsync(cancellationToken);
-        var registry = new PipeWireRegistry(context);
-        await registry.WaitForInitialEnumerationAsync(cancellationToken);
-        return (context, registry);
-    }
+        PwTools.Require();
 
-    private static string Unique(string p) =>
-        $"{p}_{Environment.ProcessId}_{Random.Shared.Next():x}";
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+
+        // A settled baseline: connect and disconnect once first, so the daemon has already created
+        // and reaped whatever a client of ours costs it. Counting from a cold session would charge
+        // the soak for the first connection's permanent structures.
+        {
+            await using GraphSession warmSession = await GraphSession.ConnectAsync(
+                "pwnet-soak-warm",
+                cts.Token
+            );
+            PipeWireRegistry warmReg = warmSession.Registry;
+            // Fail fast on a routeless session: the soak hammers the daemon faster than
+            // such a session absorbs. Unlinked churn makes 1.0.5-era daemons silently
+            // drop some creates mid-run, which the soak then (correctly) reports as faults.
+            await SessionGates.RequireAudioRouteAsync(warmReg, cts.Token).ConfigureAwait(false);
+
+            PipeWireNode warm = await warmReg.CreateVirtualSinkAsync(
+                "Warm",
+                new() { Name = GraphSession.UniqueName("pwnet_soak_warm") },
+                cts.Token
+            );
+            await warmReg.DestroyAsync(warm.Id, cts.Token);
+        }
+
+        await SettleAsync(cts.Token);
+        Census before = await SettledCensusAsync(cts.Token);
+        HashSet<string> socketsBefore = SocketInodes();
+
+        var faults = new ConcurrentQueue<string>();
+        var created = new ConcurrentBag<ulong>();
+
+        {
+            await using GraphSession ctxASession = await GraphSession.ConnectAsync(
+                "pwnet-soak-a",
+                cts.Token
+            );
+            PipeWireRegistry a = ctxASession.Registry;
+            await using GraphSession ctxBSession = await GraphSession.ConnectAsync(
+                "pwnet-soak-b",
+                cts.Token
+            );
+            PipeWireRegistry b = ctxBSession.Registry;
+            using var timer = new CancellationTokenSource(
+                TimeSpan.FromSeconds(45),
+                TimeProvider.System
+            );
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(
+                cts.Token,
+                timer.Token
+            );
+
+            var maker = Task.Run(
+                () => MakeAndBreakAsync(a, created, faults, stop.Token),
+                CancellationToken.None
+            );
+            var inspector = Task.Run(
+                () => InspectAsync(b, faults, stop.Token),
+                CancellationToken.None
+            );
+            var linker = Task.Run(
+                () => LinkAndUnlinkAsync(a, faults, stop.Token),
+                CancellationToken.None
+            );
+            var external = Task.Run(
+                () => ExternalToolsAsync(b, faults, stop.Token),
+                CancellationToken.None
+            );
+
+            await Task.WhenAll(maker, inspector, linker, external);
+
+            Assert.IsTrue(
+                faults.IsEmpty,
+                $"{faults.Count} actor faults, first: {(faults.TryPeek(out string? f) ? f : string.Empty)}"
+            );
+
+            // Everything this test made, gone, so the census compares like with like. One barrier
+            // for the batch - and only for what is still alive: the maker destroys as it goes, so
+            // nearly all of them are already dead, and re-sending destroys for the rest would
+            // flood the daemon with refusals.
+            //
+            // Matched on serial and destroyed by the id that carries it. An id collected here is
+            // very likely to have been handed to something else by now, and destroying on that
+            // alone reaches into another test's graph; a serial cannot be confused that way, which
+            // is why the name check this used to need is gone.
+            var createdSerials = new HashSet<ulong>(created);
+            var live = new HashSet<uint>();
+            foreach (PipeWireNode n in a.Current.Nodes)
+            {
+                if (n.Serial is { } serial && createdSerials.Contains(serial))
+                {
+                    live.Add(n.Id);
+                }
+            }
+
+            await Task.WhenAll(live.Select(id => a.DestroyAsync(id, cts.Token)));
+
+            await a.ReadyAsync(cts.Token);
+            Assert.IsNotEmpty(
+                a.Current.Nodes,
+                "the graph is empty, so the session did not survive"
+            );
+            await b.ReadyAsync(cts.Token);
+        }
+
+        await SettleAsync(cts.Token);
+
+        // Closing a socket is not instant from this side either: the contexts have gone, but the
+        // descriptors they held can still be on their way out while the daemon already reports the
+        // client gone. Waiting for the count to come back down distinguishes that from a leak,
+        // where it never does, rather than reading whichever moment the census happened to land on.
+        Census after = await SettledCensusAsync(cts.Token);
+
+        TestContext.WriteLine($"soak before: {before}");
+        TestContext.WriteLine($"soak after:  {after}");
+
+        // Our side. Descriptors and threads must come back; the managed heap is allowed to grow,
+        // because the allocator keeps what it has taken and a fixed ceiling would be a flake.
+        Assert.IsLessThanOrEqualTo(
+            before.Fds,
+            after.Fds,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"sockets, pipes and event descriptors grew {before.Fds} -> {after.Fds} and stayed up: "
+            )
+                + DescribeGrowth(before.FdTargets, after.FdTargets)
+                + ". New sockets: "
+                + DescribeSockets(socketsBefore, SocketInodes())
+        );
+        Assert.IsLessThanOrEqualTo(
+            before.Threads,
+            after.Threads,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"PipeWire loop threads grew {before.Threads} -> {after.Threads}, so a loop was left running"
+            )
+        );
+
+        // The daemon's side, which nothing inside this process can see. Both contexts are gone, so
+        // every object and client we accounted for should have gone with them. Counted by name, so
+        // this is about what the soak left behind rather than about what the rest of the suite
+        // happened to be doing at the same moment.
+        Assert.IsLessThanOrEqualTo(
+            before.Clients,
+            after.Clients,
+            $"the daemon still holds {SoakClientPrefix} clients from this run: "
+                + string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{before.Clients} -> {after.Clients}"
+                )
+        );
+        Assert.IsLessThanOrEqualTo(
+            before.Nodes,
+            after.Nodes,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the daemon still holds {SoakPrefix} nodes from this run: {before.Nodes} -> {after.Nodes}"
+            )
+        );
+        Assert.IsLessThanOrEqualTo(
+            before.Links,
+            after.Links,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the daemon still holds {SoakPrefix} links from this run: {before.Links} -> {after.Links}"
+            )
+        );
+    }
 
     /// <summary>Descriptors that could represent something this library failed to release.</summary>
     /// <remarks>
@@ -124,7 +298,9 @@ public sealed class ChaosSoakTests : PipeWireTestBase
                 // part.
                 int colon = target.IndexOf(':', StringComparison.Ordinal);
                 if (colon > 0)
+                {
                     target = target[..colon];
+                }
             }
 
             targets[target] = targets.GetValueOrDefault(target) + 1;
@@ -149,7 +325,9 @@ public sealed class ChaosSoakTests : PipeWireTestBase
                 foreach (string field in line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
                     if (field == inode)
+                    {
                         return true;
+                    }
                 }
             }
         }
@@ -189,7 +367,9 @@ public sealed class ChaosSoakTests : PipeWireTestBase
             }
 
             if (target.StartsWith("socket:", StringComparison.Ordinal))
+            {
                 inodes.Add(target);
+            }
         }
 
         return inodes;
@@ -199,7 +379,9 @@ public sealed class ChaosSoakTests : PipeWireTestBase
     {
         string[] added = [.. after.Except(before)];
         if (added.Length == 0)
+        {
             return "no new sockets";
+        }
 
         var described = new List<string>();
         string[] unix = File.Exists("/proc/net/unix") ? File.ReadAllLines("/proc/net/unix") : [];
@@ -227,7 +409,12 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         IEnumerable<string> grown = after
             .Where(kv => kv.Value > before.GetValueOrDefault(kv.Key))
             .OrderByDescending(kv => kv.Value - before.GetValueOrDefault(kv.Key))
-            .Select(kv => $"{kv.Key} +{kv.Value - before.GetValueOrDefault(kv.Key)}");
+            .Select(kv =>
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{kv.Key} +{kv.Value - before.GetValueOrDefault(kv.Key)}"
+                )
+            );
 
         return string.Join(", ", grown);
     }
@@ -241,7 +428,7 @@ public sealed class ChaosSoakTests : PipeWireTestBase
     /// </remarks>
     private static int LoopThreads()
     {
-        var count = 0;
+        int count = 0;
 
         foreach (string task in Directory.GetDirectories("/proc/self/task"))
         {
@@ -272,40 +459,12 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         return count;
     }
 
-    private readonly record struct Census(
-        int Fds,
-        int Threads,
-        long Heap,
-        int Nodes,
-        int Links,
-        int Clients,
-        Dictionary<string, int> FdTargets
-    )
-    {
-        public override string ToString() =>
-            $"leakable-fds={Fds} loop-threads={Threads} heap={Heap / 1024}KB nodes={Nodes} links={Links} clients={Clients}";
-    }
-
-    /// <summary>The name prefix every object this soak creates carries.</summary>
-    /// <remarks>
-    /// The daemon's side of the census counts only objects with this prefix, which is the whole
-    /// difference between an assertion about this test and an assertion about the machine. The
-    /// suite shares one session and other classes create and destroy nodes throughout, so a
-    /// graph-wide count reads their work as this test's leak.
-    /// </remarks>
-    private const string SoakPrefix = "pwnet_soak";
-
-    /// <summary>The client-name prefix the soak's own connections carry.</summary>
-    private const string SoakClientPrefix = "pwnet-soak";
-
     private static bool IsOurs(PwDump.Entry entry, string key, string prefix) =>
         entry.Prop(key) is { } name && name.StartsWith(prefix, StringComparison.Ordinal);
 
     private static async Task<Census> TakeCensusAsync(CancellationToken ct)
     {
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
+        Garbage.CollectAndFinalize();
 
         PwDump dump = await PwDump.CaptureAsync(ct);
 
@@ -349,161 +508,18 @@ public sealed class ChaosSoakTests : PipeWireTestBase
 
         for (int attempt = 0; attempt < 40; attempt++)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+            await Task.Delay(TimeSpan.FromMilliseconds(250), TimeProvider.System, ct);
 
             Census next = await TakeCensusAsync(ct);
             if (next.Fds == census.Fds && next.Threads == census.Threads)
+            {
                 return next;
+            }
 
             census = next;
         }
 
         return census;
-    }
-
-    [TestMethod]
-    [TestCategory("RequiresAudioRoute")]
-    public async Task SeveralActorsChangingOneGraph_LeaveNothingBehindOnEitherSide()
-    {
-        PwTools.Require();
-
-        using var cts = new CancellationTokenSource(Budget);
-
-        // A settled baseline: connect and disconnect once first, so the daemon has already created
-        // and reaped whatever a client of ours costs it. Counting from a cold session would charge
-        // the soak for the first connection's permanent structures.
-        {
-            (PipeWireContext warmCtx, PipeWireRegistry warmReg) = await ConnectAsync(
-                "pwnet-soak-warm",
-                cts.Token
-            );
-            await using (warmCtx)
-            await using (warmReg)
-            {
-                // Fail fast on a routeless session: the soak hammers the daemon faster than
-                // such a session absorbs. Unlinked churn makes 1.0.5-era daemons silently
-                // drop some creates mid-run, which the soak then (correctly) reports as faults.
-                await SessionGates.RequireAudioRouteAsync(warmReg, cts.Token).ConfigureAwait(false);
-
-                PipeWireNode warm = await warmReg
-                    .CreateVirtualSink("Warm")
-                    .WithName(Unique("pwnet_soak_warm"))
-                    .ExecuteAsync(cts.Token);
-                await warmReg.DestroyGlobalAsync(warm.NodeId, cts.Token);
-            }
-        }
-
-        await SettleAsync(cts.Token);
-        Census before = await SettledCensusAsync(cts.Token);
-        HashSet<string> socketsBefore = SocketInodes();
-
-        var faults = new ConcurrentQueue<string>();
-        var created = new ConcurrentBag<ulong>();
-
-        (PipeWireContext ctxA, PipeWireRegistry a) = await ConnectAsync("pwnet-soak-a", cts.Token);
-        (PipeWireContext ctxB, PipeWireRegistry b) = await ConnectAsync("pwnet-soak-b", cts.Token);
-
-        await using (ctxA)
-        await using (a)
-        await using (ctxB)
-        await using (b)
-        {
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-            stop.CancelAfter(TimeSpan.FromSeconds(45));
-
-            Task maker = Task.Run(
-                () => MakeAndBreakAsync(a, created, faults, stop.Token),
-                CancellationToken.None
-            );
-            Task inspector = Task.Run(
-                () => InspectAsync(b, faults, stop.Token),
-                CancellationToken.None
-            );
-            Task linker = Task.Run(
-                () => LinkAndUnlinkAsync(a, faults, stop.Token),
-                CancellationToken.None
-            );
-            Task external = Task.Run(
-                () => ExternalToolsAsync(b, faults, stop.Token),
-                CancellationToken.None
-            );
-
-            await Task.WhenAll(maker, inspector, linker, external);
-
-            Assert.IsTrue(
-                faults.IsEmpty,
-                $"{faults.Count} actor faults, first: {(faults.TryPeek(out string? f) ? f : string.Empty)}"
-            );
-
-            // Everything this test made, gone, so the census compares like with like. One barrier
-            // for the batch - and only for what is still alive: the maker destroys as it goes, so
-            // nearly all of them are already dead, and re-sending destroys for the rest would
-            // flood the daemon with refusals.
-            //
-            // Matched on serial and destroyed by the id that carries it. An id collected here is
-            // very likely to have been handed to something else by now, and destroying on that
-            // alone reaches into another test's graph; a serial cannot be confused that way, which
-            // is why the name check this used to need is gone.
-            var createdSerials = new HashSet<ulong>(created);
-            var live = new HashSet<uint>();
-            foreach (PipeWireNode n in a.Current.Nodes)
-            {
-                if (n.ObjectSerial is { } serial && createdSerials.Contains(serial))
-                    live.Add(n.NodeId);
-            }
-
-            await a.DestroyGlobalsAsync(live, cts.Token);
-
-            await a.WaitForInitialEnumerationAsync(cts.Token);
-            Assert.IsTrue(
-                a.Current.Nodes.Length > 0,
-                "the graph is empty, so the session did not survive"
-            );
-            await b.WaitForInitialEnumerationAsync(cts.Token);
-        }
-
-        await SettleAsync(cts.Token);
-
-        // Closing a socket is not instant from this side either: the contexts have gone, but the
-        // descriptors they held can still be on their way out while the daemon already reports the
-        // client gone. Waiting for the count to come back down distinguishes that from a leak,
-        // where it never does, rather than reading whichever moment the census happened to land on.
-        Census after = await SettledCensusAsync(cts.Token);
-
-        Console.Error.WriteLine($"soak before: {before}");
-        Console.Error.WriteLine($"soak after:  {after}");
-
-        // Our side. Descriptors and threads must come back; the managed heap is allowed to grow,
-        // because the allocator keeps what it has taken and a fixed ceiling would be a flake.
-        Assert.IsTrue(
-            after.Fds <= before.Fds,
-            $"sockets, pipes and event descriptors grew {before.Fds} -> {after.Fds} and stayed up: "
-                + DescribeGrowth(before.FdTargets, after.FdTargets)
-                + ". New sockets: "
-                + DescribeSockets(socketsBefore, SocketInodes())
-        );
-        Assert.IsTrue(
-            after.Threads <= before.Threads,
-            $"PipeWire loop threads grew {before.Threads} -> {after.Threads}, so a loop was left running"
-        );
-
-        // The daemon's side, which nothing inside this process can see. Both contexts are gone, so
-        // every object and client we accounted for should have gone with them. Counted by name, so
-        // this is about what the soak left behind rather than about what the rest of the suite
-        // happened to be doing at the same moment.
-        Assert.IsTrue(
-            after.Clients <= before.Clients,
-            $"the daemon still holds {SoakClientPrefix} clients from this run: "
-                + $"{before.Clients} -> {after.Clients}"
-        );
-        Assert.IsTrue(
-            after.Nodes <= before.Nodes,
-            $"the daemon still holds {SoakPrefix} nodes from this run: {before.Nodes} -> {after.Nodes}"
-        );
-        Assert.IsTrue(
-            after.Links <= before.Links,
-            $"the daemon still holds {SoakPrefix} links from this run: {before.Links} -> {after.Links}"
-        );
     }
 
     /// <summary>Waits until the daemon's own object counts stop moving.</summary>
@@ -526,10 +542,12 @@ public sealed class ChaosSoakTests : PipeWireTestBase
             );
 
             if (now == previous)
+            {
                 return;
+            }
 
             previous = now;
-            await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+            await Task.Delay(TimeSpan.FromMilliseconds(250), TimeProvider.System, ct);
         }
     }
 
@@ -544,18 +562,24 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(ActorPause, ct);
+                await Task.Delay(_actorPause, TimeProvider.System, ct);
 
                 // No media.class: these are made and unmade continuously, and presenting each one
                 // to the session manager as a routable sink is what fills its event queue with
                 // activations it can never finish.
-                PipeWireNode node = await registry
-                    .CreateVirtualSink("Soak")
-                    .WithName(Unique("pwnet_soak"))
-                    .WithMediaClass("")
-                    .ExecuteAsync(ct);
-                if (node.ObjectSerial is { } serial)
+                PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                    "Soak",
+                    new()
+                    {
+                        Name = GraphSession.UniqueName("pwnet_soak"),
+                        Properties = new Dictionary<string, string> { ["media.class"] = "" },
+                    },
+                    ct
+                );
+                if (node.Serial is { } serial)
+                {
                     created.Add(serial);
+                }
 
                 // ENOENT anywhere in here is the object having gone already, and under a soak
                 // against a live session manager that is legitimate: WirePlumber destroys nodes
@@ -566,21 +590,15 @@ public sealed class ChaosSoakTests : PipeWireTestBase
                 // The id is already in `created`, so the cleanup accounting is unaffected.
                 try
                 {
-                    await using (PipeWireNodeProxy control = registry.BindNode(node.NodeId))
+                    await using PipeWireNodeProxy control = await registry.BindAsync(node, ct);
+                    for (int i = 0; i < 5 && !ct.IsCancellationRequested; i++)
                     {
-                        await control.ReadyAsync(ct);
-                        for (int i = 0; i < 5 && !ct.IsCancellationRequested; i++)
-                            await control.SetVolumeAsync(0.1f * (i + 1), ct);
+                        await control.SetVolumeAsync(0.1f * (i + 1), ct);
                     }
                 }
-                catch (PipeWireException e) when (e.IsObjectGone) { }
-                catch (ArgumentException)
+                catch (PipeWireException e) when (e.IsObjectGone)
                 {
-                    // The same disappearance, noticed here rather than by the daemon: BindNode
-                    // looks the id up in our own snapshot first, so a node reaped between the
-                    // create and the bind fails as an ArgumentException instead of an ENOENT.
-                    // Tolerated for the same reason, and no wider: only the bind can raise it,
-                    // because everything else in this block takes no id.
+                    // Reaped between the create and the bind, or while its volume was being set.
                 }
 
                 // ENOENT is the object having gone already (see above); the destroy below keeps
@@ -588,7 +606,7 @@ public sealed class ChaosSoakTests : PipeWireTestBase
                 // finished binding must still be withdrawn.
                 try
                 {
-                    await registry.DestroyGlobalAsync(node.NodeId, ct);
+                    await registry.DestroyAsync(node.Id, ct);
                 }
                 catch (PipeWireException e) when (e.IsObjectGone) { }
             }
@@ -612,30 +630,28 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(ActorPause, ct);
+                await Task.Delay(_actorPause, TimeProvider.System, ct);
 
                 PipeWireGraphSnapshot graph = registry.Current;
 
                 foreach (PipeWireNode node in graph.Nodes.Take(6))
                 {
                     if (ct.IsCancellationRequested)
+                    {
                         break;
+                    }
 
                     try
                     {
-                        await using PipeWireNodeProxy control = registry.BindNode(node.NodeId);
-                        await control.ReadyAsync(ct);
+                        await using PipeWireNodeProxy control = await registry.BindAsync(node, ct);
                         _ = await control.GetVolumeAsync(ct);
                     }
-                    catch (ArgumentException)
-                    { /* it went away between the snapshot and the bind */
-                    }
                     catch (PipeWireException)
-                    { /* or the daemon refused, which is its right */
+                    { /* it went away between the snapshot and the bind, or the daemon refused */
                     }
                 }
 
-                await registry.WaitForInitialEnumerationAsync(ct);
+                await registry.ReadyAsync(ct);
             }
         }
         catch (OperationCanceledException) { }
@@ -655,7 +671,7 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(ActorPause, ct);
+                await Task.Delay(_actorPause, TimeProvider.System, ct);
 
                 PipeWireGraphSnapshot graph = registry.Current;
 
@@ -663,22 +679,24 @@ public sealed class ChaosSoakTests : PipeWireTestBase
                 // from the whole graph mostly cannot (on a desktop the first pair was MIDI into
                 // audio), so each attempt was a refusal the daemon logs as an error: hundreds per
                 // run, burying any real one, and reaching into the machine's own devices.
-                HashSet<uint> ours = graph
-                    .Nodes.Where(n =>
-                        n.NodeName?.StartsWith(SoakPrefix, StringComparison.Ordinal) == true
-                    )
-                    .Select(n => n.NodeId)
-                    .ToHashSet();
+                HashSet<uint> ours =
+                [
+                    .. graph
+                        .Nodes.Where(n =>
+                            n.Name?.StartsWith(SoakPrefix, StringComparison.Ordinal) == true
+                        )
+                        .Select(n => n.Id),
+                ];
 
                 PipeWirePort? output = graph.Ports.FirstOrDefault(p =>
-                    p.PortDirection == PipeWirePortDirection.Out
+                    p.Direction == SpaDirection.Output
                     && ours.Contains(p.NodeId)
                     && p.DspFormat is not null
                 );
                 PipeWirePort? input = output is null
                     ? null
                     : graph.Ports.FirstOrDefault(p =>
-                        p.PortDirection == PipeWirePortDirection.In
+                        p.Direction == SpaDirection.Input
                         && ours.Contains(p.NodeId)
                         && p.NodeId != output.NodeId
                         && string.Equals(p.DspFormat, output.DspFormat, StringComparison.Ordinal)
@@ -686,17 +704,18 @@ public sealed class ChaosSoakTests : PipeWireTestBase
 
                 if (output is null || input is null)
                 {
-                    await registry.WaitForInitialEnumerationAsync(ct);
+                    await registry.ReadyAsync(ct);
                     continue;
                 }
 
                 try
                 {
-                    PipeWireLink link = await registry.CreateLinkAsync(output, input, ct);
-                    await registry.DestroyGlobalAsync(link.LinkId, ct);
-                }
-                catch (ArgumentException)
-                { /* one of the ports just left with its node */
+                    PipeWireLink link = await registry.CreateLinkAsync(
+                        output,
+                        input,
+                        cancellationToken: ct
+                    );
+                    await registry.DestroyAsync(link.Id, ct);
                 }
                 catch (PipeWireException)
                 {
@@ -728,18 +747,18 @@ public sealed class ChaosSoakTests : PipeWireTestBase
                 // more than four threads sharing one library.
                 await using (
                     PwTools.Loopback loop = await PwTools.StartLoopbackAsync(
-                        Unique("pwnet_soak_lb"),
+                        GraphSession.UniqueName("pwnet_soak_lb"),
                         ct
                     )
                 )
                 {
-                    await registry.WaitForInitialEnumerationAsync(ct);
+                    await registry.ReadyAsync(ct);
                 }
 
                 List<(uint Link, uint Output, uint Input)> links = await PwTools.ListLinksAsync(ct);
                 Assert.IsNotNull(links);
 
-                await registry.WaitForInitialEnumerationAsync(ct);
+                await registry.ReadyAsync(ct);
             }
         }
         catch (OperationCanceledException) { }
@@ -750,5 +769,19 @@ public sealed class ChaosSoakTests : PipeWireTestBase
         {
             faults.Enqueue($"external: {ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    private readonly record struct Census(
+        int Fds,
+        int Threads,
+        long Heap,
+        int Nodes,
+        int Links,
+        int Clients,
+        Dictionary<string, int> FdTargets
+    )
+    {
+        public override string ToString() =>
+            $"leakable-fds={Fds} loop-threads={Threads} heap={Heap / 1024}KB nodes={Nodes} links={Links} clients={Clients}";
     }
 }

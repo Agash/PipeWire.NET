@@ -1,5 +1,5 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -30,28 +30,11 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class SyncLoopTests
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(45);
-
     private const int Rate = 48000;
     private const int Channels = 2;
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(45);
 
-    private static PipeWireAudioOutput SilentOutput(PipeWireContext ctx, string nodeName)
-    {
-        var output = new PipeWireAudioOutput(
-            ctx,
-            nodeName,
-            Rate,
-            Channels,
-            AudioSampleFormat.F32Le
-        );
-        output.FillSamples += (_, samples, _, _, _) =>
-        {
-            samples.Clear();
-            return samples.Length;
-        };
-
-        return output;
-    }
+    public TestContext TestContext { get; set; }
 
     /// <summary>
     /// A latency announced by a stream is the latency the daemon then reports for its node.
@@ -65,12 +48,15 @@ public sealed class SyncLoopTests
     [TestMethod]
     public async Task AnAnnouncedProcessLatency_IsWhatTheDaemonReportsForTheNode()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // Deliberately odd, so a match cannot be a default the daemon already held.
-        const long announcedNs = 17_000_000;
+        const long AnnouncedNs = 17_000_000;
 
-        string nodeName = $"pwnet-latency-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-latency-{Environment.ProcessId}"
+        );
 
         await using var ctx = new PipeWireContext(
             "pwnet-latency",
@@ -79,29 +65,44 @@ public sealed class SyncLoopTests
         await ctx.StartAsync(cts.Token);
 
         await using PipeWireAudioOutput output = SilentOutput(ctx, nodeName);
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         output.AnnounceLatency(
-            new PipeWireLatency(SpaDirection.Output, 0, 0, 0, 0, announcedNs, announcedNs),
-            new PipeWireProcessLatency(0, 0, announcedNs)
+            new PipeWireLatency(
+                SpaDirection.Output,
+                0,
+                0,
+                0,
+                0,
+                Ns.Time(AnnouncedNs),
+                Ns.Time(AnnouncedNs)
+            ),
+            new PipeWireProcessLatency(Time: Ns.Time(AnnouncedNs)),
+            TestContext.CancellationToken
         );
 
         await using var reg = new PipeWireRegistry(ctx);
-        await reg.WaitForInitialEnumerationAsync(cts.Token);
+        await reg.ReadyAsync(cts.Token);
         PipeWireNode node = await reg.WaitForAsync(
                 g =>
                     g.Nodes.FirstOrDefault(x =>
-                        string.Equals(x.NodeName, nodeName, StringComparison.Ordinal)
+                        string.Equals(x.Name, nodeName, StringComparison.Ordinal)
                     ),
                 cts.Token
             )
             .OrFail($"node {nodeName} never appeared");
 
-        await using PipeWireNodeProxy control = reg.BindNode(node.NodeId);
+        await using PipeWireNodeProxy control = await reg.BindAsync(node, cts.Token);
 
         // The announcement may still be on its way: the daemon reports each change to a subscriber.
         var announced = new TaskCompletionSource<PipeWireProcessLatency>(
@@ -109,15 +110,22 @@ public sealed class SyncLoopTests
         );
         control.ParameterChanged += (_, param) =>
         {
-            if (PipeWireProcessLatency.From(param) is { } latency && latency.Ns == announcedNs)
+            if (
+                PipeWireProcessLatency.From(param) is { } latency
+                && latency.Time.InNs() == AnnouncedNs
+            )
+            {
                 announced.TrySetResult(latency);
+            }
         };
         control.SubscribeParameters(SpaParamType.ProcessLatency);
 
         PipeWireProcessLatency? reported = await control.GetProcessLatencyAsync(cts.Token);
-        if (reported?.Ns != announcedNs)
+        if (reported?.Time.InNs() != AnnouncedNs)
+        {
             reported = await announced.Task.OrDefaultWithin(TimeSpan.FromSeconds(4), cts.Token)
                 ?? reported;
+        }
 
         Assert.IsNotNull(
             reported,
@@ -125,8 +133,8 @@ public sealed class SyncLoopTests
         );
 
         Assert.AreEqual(
-            announcedNs,
-            reported!.Ns,
+            AnnouncedNs,
+            reported.Time.InNs(),
             "the announced latency never reached the daemon, so the graph is compensating for a "
                 + "delay it cannot see"
         );
@@ -144,12 +152,15 @@ public sealed class SyncLoopTests
     [TestMethod]
     public async Task AResamplingStream_IsGivenARateMatchArea()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // 44100 against a graph that almost always runs at 48000, so a resampler is inserted.
-        const int offRate = 44100;
+        const int OffRate = 44100;
 
-        string nodeName = $"pwnet-ratematch-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-ratematch-{Environment.ProcessId}"
+        );
 
         await using var ctx = new PipeWireContext(
             "pwnet-ratematch",
@@ -160,29 +171,41 @@ public sealed class SyncLoopTests
         await using var output = new PipeWireAudioOutput(
             ctx,
             nodeName,
-            offRate,
+            OffRate,
             Channels,
             AudioSampleFormat.F32Le
         );
 
         // Real samples, so the resampler has something to resample and the flow can be asserted.
         uint n = 0;
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
-                samples
-            );
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = ++n;
-            return samples.Length;
+            unsafe
+            {
+                Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
+                    buffer.Samples
+                );
+                for (int i = 0; i < floats.Length; i++)
+                {
+                    floats[i] = ++n;
+                }
+            }
+
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         var receivedSamples = new Tally();
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
         capture.FrameReady += (_, f) => receivedSamples.Add(f.Samples.Length / 4);
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
         // The area is set up with the link, before the first cycle delivers anything.
@@ -194,111 +217,25 @@ public sealed class SyncLoopTests
         Assert.IsNotNull(match, "a 44100 stream in a 48000 graph was offered no rate-match area");
 
         Assert.IsTrue(
-            match!.Value.Rate is > 0.5 and < 2.0,
-            $"the rate-match ratio reads {match.Value.Rate}, which is not a resampling ratio - the "
-                + "io area is being read at the wrong offset"
+            match.Value.Rate is > 0.5 and < 2.0,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the rate-match ratio reads {match.Value.Rate}, which is not a resampling ratio - the "
+            ) + "io area is being read at the wrong offset"
         );
 
-        Assert.IsTrue(
-            match.Value.Size < 1_000_000,
+        Assert.IsLessThan(
+            1_000_000L,
+            match.Value.Size,
             $"the rate-match size reads {match.Value.Size}, which is not a quantum"
         );
 
         // And the resampler was actually carrying audio while it reported that.
-        Assert.IsTrue(
-            receivedSamples.Value > 0,
+        Assert.IsGreaterThan(
+            0,
+            receivedSamples.Value,
             "the rate-match area was reported on a stream through which nothing flowed"
         );
-    }
-
-    /// <summary>The frames one stream handled over a window, at each of three corrections.</summary>
-    private sealed record RateSweep(long Neutral, long Below, long Above)
-    {
-        public override string ToString() => $"0.85: {Below}, 1.0: {Neutral}, 1.15: {Above}";
-    }
-
-    /// <summary>
-    /// Runs an off-rate pair, applies 1.0, 0.85 and 1.15 to one of its streams, and counts what that
-    /// stream's application side handled in a fixed window at each.
-    /// </summary>
-    /// <remarks>
-    /// Off the graph rate so a resampler is in the path: <c>pw_stream_set_rate</c> only sets
-    /// <c>rate_match->rate</c> (stream.c), and without a resampler there is nothing to read it.
-    /// </remarks>
-    private static async Task<RateSweep> SweepAsync(
-        string name,
-        bool correctTheOutput,
-        CancellationToken ct
-    )
-    {
-        const int offRate = 44100;
-        string nodeName = $"{name}-{Environment.ProcessId}";
-
-        await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-        await ctx.StartAsync(ct);
-
-        long framesAsked = 0,
-            framesHanded = 0;
-
-        await using var output = new PipeWireAudioOutput(
-            ctx,
-            nodeName,
-            offRate,
-            Channels,
-            AudioSampleFormat.F32Le
-        );
-        output.FillSamples += (_, samples, _, _, _) =>
-        {
-            Interlocked.Add(ref framesAsked, samples.Length / (4 * Channels));
-            samples.Clear();
-            return samples.Length;
-        };
-        output.Connect(options: new() { AutoConnect = false });
-
-        await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
-        capture.FrameReady += (_, f) => Interlocked.Add(ref framesHanded, f.FrameCount);
-        capture.Connect(
-            PipeWireTarget.Id(await output.WaitForNodeIdAsync(ct)),
-            new()
-            {
-                SampleRate = offRate,
-                Channels = Channels,
-                Format = AudioSampleFormat.F32Le,
-            }
-        );
-
-        await capture.WaitForStreamingAsync(ct);
-        await Task.Delay(400, ct);
-
-        if ((correctTheOutput ? output.RateMatch : capture.RateMatch) is null)
-            Assert.Fail(
-                "no resampler on the corrected stream, although it runs off the graph rate"
-            );
-
-        long Read() => Interlocked.Read(ref correctTheOutput ? ref framesAsked : ref framesHanded);
-
-        async Task<long> MeasureAt(double rate)
-        {
-            if (correctTheOutput)
-                output.SetRate(rate);
-            else
-                capture.SetRate(rate);
-            await Task.Delay(250, ct);
-            long before = Read();
-            await Task.Delay(TimeSpan.FromMilliseconds(900), ct);
-            return Read() - before;
-        }
-
-        long neutral = await MeasureAt(1.0);
-        long below = await MeasureAt(0.85);
-        long above = await MeasureAt(1.15);
-        if (correctTheOutput)
-            output.SetRate(1.0);
-        else
-            capture.SetRate(1.0);
-
-        Assert.IsTrue(neutral > 0, "nothing flowed at the neutral rate");
-        return new RateSweep(neutral, below, above);
     }
 
     /// <summary>
@@ -321,13 +258,21 @@ public sealed class SyncLoopTests
     [TestMethod]
     public async Task ARateCorrectionOnAPlaybackStream_ScalesWhatItsProducerIsAskedFor()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         RateSweep r = await SweepAsync("pwnet-setrate-out", correctTheOutput: true, cts.Token);
 
         // 15% either way, so a real effect is far outside cycle-to-cycle jitter.
-        Assert.IsTrue(r.Below > r.Neutral * 1.05, $"0.85 did not ask the producer for more [{r}]");
-        Assert.IsTrue(r.Above < r.Neutral * 0.95, $"1.15 did not ask the producer for less [{r}]");
+        Assert.IsGreaterThan(
+            r.Neutral * 1.05,
+            r.Below,
+            $"0.85 did not ask the producer for more [{r}]"
+        );
+        Assert.IsLessThan(
+            r.Neutral * 0.95,
+            r.Above,
+            $"1.15 did not ask the producer for less [{r}]"
+        );
     }
 
     /// <summary>
@@ -341,16 +286,18 @@ public sealed class SyncLoopTests
     [TestMethod]
     public async Task ARateCorrectionOnACaptureStream_ScalesWhatItIsHanded()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         RateSweep r = await SweepAsync("pwnet-setrate-in", correctTheOutput: false, cts.Token);
 
-        Assert.IsTrue(
-            r.Below < r.Neutral * 0.95,
+        Assert.IsLessThan(
+            r.Neutral * 0.95,
+            r.Below,
             $"0.85 did not hand the capture fewer frames [{r}]"
         );
-        Assert.IsTrue(
-            r.Above > r.Neutral * 1.05,
+        Assert.IsGreaterThan(
+            r.Neutral * 1.05,
+            r.Above,
             $"1.15 did not hand the capture more frames [{r}]"
         );
     }
@@ -376,38 +323,50 @@ public sealed class SyncLoopTests
     {
         PwTop.Require();
 
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string nodeName = $"pwnet-xrun-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-xrun-{Environment.ProcessId}"
+        );
 
         await using var ctx = new PipeWireContext("pwnet-xrun", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
 
         await using PipeWireAudioOutput output = SilentOutput(ctx, nodeName);
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
-        capture.Connect(PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)));
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
+            cancellationToken: TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
 
-        uint nodeId = (await output.WaitForNodeIdAsync(cts.Token));
+        uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
         // Settle, then take a baseline: a node's counter is cumulative and the first cycles after a
         // connect legitimately miss while the graph re-negotiates its quantum.
-        await Task.Delay(700, cts.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(700), TimeProvider.System, cts.Token);
         long? baseline = await PwTop.ErrorsForAsync(nodeId, cts.Token);
 
         Assert.IsNotNull(baseline, $"pw-top did not report node {nodeId}, which is streaming");
 
-        await Task.Delay(2000, cts.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(2000), TimeProvider.System, cts.Token);
         long? after = await PwTop.ErrorsForAsync(nodeId, cts.Token);
 
         Assert.IsNotNull(after, "pw-top stopped reporting the node while it was still streaming");
 
         Assert.AreEqual(
-            baseline!.Value,
-            after!.Value,
-            $"the node accumulated {after.Value - baseline.Value} xruns over two seconds of steady "
+            baseline.Value,
+            after.Value,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the node accumulated {after.Value - baseline.Value} xruns over two seconds of steady "
+            )
                 + "streaming; frames may line up, but the graph is missing its deadline to make that happen"
         );
     }
@@ -424,15 +383,18 @@ public sealed class SyncLoopTests
     [TestMethod]
     public async Task DrainingAnOutput_DeliversTheTailRatherThanDroppingIt()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        string nodeName = $"pwnet-drain-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-drain-{Environment.ProcessId}"
+        );
 
         await using var ctx = new PipeWireContext("pwnet-drain", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
 
         // A finite ramp: the producer emits values 1..N and then silence.
-        const long total = 40000;
+        const long Total = 40000;
         long produced = 0;
         var rampDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var tailSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -445,39 +407,55 @@ public sealed class SyncLoopTests
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
-                samples
-            );
-            for (var i = 0; i < floats.Length; i++)
+            unsafe
             {
-                long n = Interlocked.Increment(ref produced);
-                floats[i] = n <= total ? n : 0f;
-                if (n == total)
-                    rampDone.TrySetResult();
+                Span<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
+                    buffer.Samples
+                );
+                for (int i = 0; i < floats.Length; i++)
+                {
+                    long n = Interlocked.Increment(ref produced);
+                    floats[i] = n <= Total ? n : 0f;
+                    if (n == Total)
+                    {
+                        rampDone.TrySetResult();
+                    }
+                }
             }
 
-            return samples.Length;
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         float highestSeen = 0;
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
         capture.FrameReady += (_, f) =>
         {
-            ReadOnlySpan<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<
-                byte,
-                float
-            >(f.Samples);
-
-            foreach (float v in floats)
+            unsafe
             {
-                if (v > Volatile.Read(ref highestSeen))
-                    Volatile.Write(ref highestSeen, v);
-                if (v >= total - 4096)
-                    tailSeen.TrySetResult();
+                ReadOnlySpan<float> floats = System.Runtime.InteropServices.MemoryMarshal.Cast<
+                    byte,
+                    float
+                >(f.Samples);
+
+                foreach (float v in floats)
+                {
+                    if (v > Volatile.Read(ref highestSeen))
+                    {
+                        Volatile.Write(ref highestSeen, v);
+                    }
+
+                    if (v >= Total - 4096)
+                    {
+                        tailSeen.TrySetResult();
+                    }
+                }
             }
         };
 
@@ -488,7 +466,8 @@ public sealed class SyncLoopTests
                 SampleRate = Rate,
                 Channels = 1,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         await capture.WaitForStreamingAsync(cts.Token);
@@ -496,27 +475,153 @@ public sealed class SyncLoopTests
         // Wait until the producer has emitted the whole ramp, then drain.
         _ = await rampDone.Task.Within(TimeSpan.FromSeconds(4), cts.Token);
 
-        Assert.IsTrue(
-            Interlocked.Read(ref produced) >= total,
+        Assert.IsGreaterThanOrEqualTo(
+            Total,
+            Interlocked.Read(ref produced),
             "the producer never got through the ramp, so there was no tail to drain"
         );
 
-        await output.DrainAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(15), cts.Token);
+        await output
+            .DrainAsync(cts.Token)
+            .WaitAsync(TimeSpan.FromSeconds(15), TimeProvider.System, cts.Token);
 
         // The consumer is handed what the drain flushed on its next cycles.
         _ = await tailSeen.Task.Within(TimeSpan.FromSeconds(2), cts.Token);
 
         float seen = Volatile.Read(ref highestSeen);
 
-        Assert.IsTrue(seen > 0, "the consumer received none of the ramp at all");
+        Assert.IsGreaterThan(0, seen, "the consumer received none of the ramp at all");
 
         // The tail: within one quantum of the end of the ramp. A drain that dropped the queue
         // would leave the consumer short by however much was still buffered.
-        Assert.IsTrue(
-            seen >= total - 4096,
-            $"the consumer's last sample was {seen} of {total}; the drain dropped the tail"
+        Assert.IsGreaterThanOrEqualTo(
+            Total - 4096,
+            seen,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"the consumer's last sample was {seen} of {Total}; the drain dropped the tail"
+            )
         );
 
         Assert.IsNotNull(output.Queue, "the stream stopped answering after being drained");
+    }
+
+    private static PipeWireAudioOutput SilentOutput(PipeWireContext ctx, string nodeName)
+    {
+        var output = new PipeWireAudioOutput(ctx, nodeName, Rate, Channels, AudioSampleFormat.F32Le)
+        {
+            FillSamples = buffer =>
+            {
+                buffer.Samples.Clear();
+                return buffer.Samples.Length;
+            },
+        };
+
+        return output;
+    }
+
+    /// <summary>
+    /// Runs an off-rate pair, applies 1.0, 0.85 and 1.15 to one of its streams, and counts what that
+    /// stream's application side handled in a fixed window at each.
+    /// </summary>
+    /// <remarks>
+    /// Off the graph rate so a resampler is in the path: <c>pw_stream_set_rate</c> only sets
+    /// <c>rate_match->rate</c> (stream.c), and without a resampler there is nothing to read it.
+    /// </remarks>
+    private static async Task<RateSweep> SweepAsync(
+        string name,
+        bool correctTheOutput,
+        CancellationToken ct
+    )
+    {
+        const int OffRate = 44100;
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{name}-{Environment.ProcessId}"
+        );
+
+        await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
+        await ctx.StartAsync(ct);
+
+        long framesAsked = 0,
+            framesHanded = 0;
+
+        await using var output = new PipeWireAudioOutput(
+            ctx,
+            nodeName,
+            OffRate,
+            Channels,
+            AudioSampleFormat.F32Le
+        );
+        output.FillSamples = buffer =>
+        {
+            Interlocked.Add(ref framesAsked, buffer.Samples.Length / (4 * Channels));
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
+        };
+        output.Connect(options: new() { AutoConnect = false }, cancellationToken: ct);
+
+        await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
+        capture.FrameReady += (_, f) => Interlocked.Add(ref framesHanded, f.SamplesPerChannel);
+        capture.Connect(
+            PipeWireTarget.Id(await output.WaitForNodeIdAsync(ct)),
+            new()
+            {
+                SampleRate = OffRate,
+                Channels = Channels,
+                Format = AudioSampleFormat.F32Le,
+            },
+            ct
+        );
+
+        await capture.WaitForStreamingAsync(ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(400), TimeProvider.System, ct);
+
+        if ((correctTheOutput ? output.RateMatch : capture.RateMatch) is null)
+        {
+            Assert.Fail(
+                "no resampler on the corrected stream, although it runs off the graph rate"
+            );
+        }
+
+        long Read() => Interlocked.Read(ref correctTheOutput ? ref framesAsked : ref framesHanded);
+
+        async Task<long> MeasureAt(double rate)
+        {
+            if (correctTheOutput)
+            {
+                _ = output.TrySetRate(rate, ct);
+            }
+            else
+            {
+                _ = capture.TrySetRate(rate, ct);
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(250), TimeProvider.System, ct);
+            long before = Read();
+            await Task.Delay(TimeSpan.FromMilliseconds(900), TimeProvider.System, ct);
+            return Read() - before;
+        }
+
+        long neutral = await MeasureAt(1.0);
+        long below = await MeasureAt(0.85);
+        long above = await MeasureAt(1.15);
+        if (correctTheOutput)
+        {
+            _ = output.TrySetRate(1.0, ct);
+        }
+        else
+        {
+            _ = capture.TrySetRate(1.0, ct);
+        }
+
+        Assert.IsGreaterThan(0, neutral, "nothing flowed at the neutral rate");
+        return new RateSweep(neutral, below, above);
+    }
+
+    /// <summary>The frames one stream handled over a window, at each of three corrections.</summary>
+    private sealed record RateSweep(long Neutral, long Below, long Above)
+    {
+        public override string ToString() => $"0.85: {Below}, 1.0: {Neutral}, 1.15: {Above}";
     }
 }

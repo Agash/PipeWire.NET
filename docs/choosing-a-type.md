@@ -16,7 +16,6 @@ The rule is the suffix, and it is the same for every kind:
 | none (`PipeWireNode`) | reading the registry's record of somebody's object | `pw_node_info`, `pw_link_info`, ... |
 | `Proxy` (`PipeWireNodeProxy`) | a client of somebody else's object | `pw_proxy` and the per-interface proxies (`pw_node`, `pw_metadata`) |
 | `Provider` (`PipeWireNodeProvider`) | the object; the daemon publishes it for you and forwards every request to your process | `pw_core_export`, `pw_impl_node` |
-| `Builder` (`PipeWireNodeBuilder`) | describing an object for the daemon to create, not yet created | factory arguments |
 
 [pipewire-roles.md](pipewire-roles.md) is the long version of why the third row is different in kind
 from the other two, and what it costs to take that role and not perform it;
@@ -29,23 +28,23 @@ from the other two, and what it costs to take that role and not perform it;
 | list what exists | `PipeWireGraphSnapshot` | `registry.Current`, or `registry.WatchAsync` per change |
 | wait for something to exist | the object, or a `PipeWireGraphSnapshot` | `registry.WaitForAsync` / `registry.WaitUntilAsync` |
 | read one object's fields | `PipeWireNode`, `PipeWirePort`, `PipeWireLink`, `PipeWireDevice`, `PipeWireClient`, `PipeWireModule`, `PipeWireFactory`, `PipeWireMetadata`, `PipeWireCore`, `PipeWireProfiler`, `PipeWireSecurityContext` | off the snapshot |
-| set a node's volume or mute | `PipeWireNodeProxy` | `registry.BindNode(id)` |
-| switch a card profile or route | `PipeWireDeviceProxy` | `registry.BindDevice(id)` |
-| read or write the session defaults | `PipeWireMetadataProxy` | `registry.BindMetadata("default")` |
-| change another client's permissions | `PipeWireClientProxy` | `registry.BindClient(id)` |
-| watch a link's state | `PipeWireLinkProxy` | `registry.BindLink(id)` |
-| read a port's params | `PipeWirePortProxy` | `registry.BindPort(id)` |
-| read the daemon's profiler output | `PipeWireProfilerProxy` | `registry.BindProfiler()` |
-| sandbox a child process's access | `PipeWireSecurityContextProxy` | `registry.BindSecurityContext(id)` |
-| create a sink other apps can play into | `PipeWireNodeBuilder` | `registry.CreateVirtualSink(description)` |
-| create a source other apps can record from | `PipeWireNodeBuilder` | `registry.CreateVirtualSource(description)` |
-| link two ports | `PipeWireLinkBuilder` | `registry.CreateLink(outputPortId, inputPortId)` |
-| **be** a node: answer formats, buffers and cycles myself | `PipeWireNodeProvider` | `PipeWireNodeProvider.Create(ctx, name, format)` |
-| publish a node that lives in a SPA plugin | `PipeWireNodeProvider` | `PipeWireNodeProvider.FromSpaFactory(ctx, factory)` |
-| **be** a device: serve profiles and routes | `PipeWireDeviceProvider` | `PipeWireDeviceProvider.Create(ctx, name, description)` |
-| publish a device a SPA monitor plugin enumerates | `PipeWireDeviceProvider` | `PipeWireDeviceProvider.FromSpaFactory(ctx, factory)` |
-| **be** a metadata store other clients read and write | `PipeWireMetadataProvider` | `PipeWireMetadataProvider.Create(ctx, name)` |
-| run DSP inside the graph | `PipeWireFilter` | `PipeWireFilter.Create(ctx, name)` |
+| set a node's volume or mute | `PipeWireNodeProxy` | `await registry.BindAsync(node, cancellationToken)` |
+| switch a card profile or route | `PipeWireDeviceProxy` | `await registry.BindAsync(device, cancellationToken)` |
+| read or write the session defaults | `PipeWireMetadataProxy` | `await registry.BindMetadataAsync("default", cancellationToken)` |
+| change another client's permissions | `PipeWireClientProxy` | `await registry.BindAsync(client, cancellationToken)` |
+| watch a link's state | `PipeWireLinkProxy` | `await registry.BindAsync(link, cancellationToken)` |
+| read a port's params | `PipeWirePortProxy` | `await registry.BindAsync(port, cancellationToken)` |
+| read the daemon's profiler output | `PipeWireProfilerProxy` | `await registry.BindAsync(profiler, cancellationToken)` |
+| sandbox a child process's access | `PipeWireSecurityContextProxy` | `await registry.BindAsync(securityContext, cancellationToken)` |
+| create a sink other apps can play into | `PipeWireNode` | `registry.CreateVirtualSinkAsync(description)` |
+| create a source other apps can record from | `PipeWireNode` | `registry.CreateVirtualSourceAsync(description)` |
+| link two ports | `PipeWireLink` | `registry.CreateLinkAsync(output, input)` |
+| **be** a node: answer formats, buffers and cycles myself | `PipeWireNodeProvider` | `new PipeWireNodeProvider(ctx, name, format)`, then `PublishAsync` |
+| publish a node that lives in a SPA plugin | `PipeWirePluginProvider` | `new PipeWirePluginProvider(ctx, factory, PipeWirePluginInterface.Node)` |
+| **be** a device: serve profiles and routes | `PipeWireDeviceProvider` | `new PipeWireDeviceProvider(ctx, name, description)`, then `PublishAsync` |
+| publish a device a SPA monitor plugin enumerates | `PipeWirePluginProvider` | `new PipeWirePluginProvider(ctx, factory, PipeWirePluginInterface.Device)` |
+| **be** a metadata store other clients read and write | `PipeWireMetadataProvider` | `new PipeWireMetadataProvider(ctx, name)`, then `PublishAsync` |
+| run DSP inside the graph | `PipeWireFilter` | `new PipeWireFilter(ctx, name)` |
 | send or receive media with the library's own policy | `PipeWireAudioCapture` / `PipeWireAudioOutput` / `PipeWireVideoCapture` / `PipeWireVideoOutput` | `new`, then `Connect` |
 
 ## Streams, filters, and being the node
@@ -92,5 +91,5 @@ misdescribes.
 
 You cannot bind a proxy to a store this same connection serves. The daemon will not answer, because
 the answer would have to come from the process that is waiting for it, and the wait is what stops it
-answering. `registry.BindMetadata` refuses this outright rather than hanging; read your own store
+answering. `registry.BindMetadataAsync` refuses this outright rather than hanging; read your own store
 through the provider you already hold.

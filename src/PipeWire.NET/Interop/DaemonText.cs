@@ -1,3 +1,4 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Runtime.Versioning;
 using System.Text;
 
@@ -20,28 +21,40 @@ namespace PipeWire.NET.Interop;
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-internal static unsafe class DaemonText
+internal static class DaemonText
 {
+    // SAFETY: the text ends with a NUL, and no more than a message can hold is searched for it.
+
     /// <summary>How far a scan for the terminator will go before giving up.</summary>
     internal const int MaxBytes = 64 * 1024;
 
     /// <summary>The bytes up to the terminator, or up to <see cref="MaxBytes"/>.</summary>
     /// <param name="text">A NUL-terminated pointer, or null.</param>
-    internal static ReadOnlySpan<byte> Bytes(sbyte* text)
+    /// <safety>The text ends with a NUL and stays as it is while the span is used.</safety>
+    internal static unsafe ReadOnlySpan<byte> Bytes(sbyte* text)
     {
         if (text is null)
             return default;
 
         var bytes = (byte*)text;
         int length = 0;
-        while (length < MaxBytes && bytes[length] != 0)
-            length++;
+        unsafe
+        {
+            while (length < MaxBytes && bytes[length] != 0)
+                length++;
 
-        return new ReadOnlySpan<byte>(bytes, length);
+            return new ReadOnlySpan<byte>(bytes, length);
+        }
     }
 
     /// <summary>The decoded string, or <see langword="null"/> when the pointer is null.</summary>
     /// <param name="text">A NUL-terminated pointer, or null.</param>
-    internal static string? String(sbyte* text) =>
-        text is null ? null : Encoding.UTF8.GetString(Bytes(text));
+    /// <safety>The text is null or ends with a NUL.</safety>
+    internal static unsafe string? String(sbyte* text)
+    {
+        unsafe
+        {
+            return text is null ? null : Encoding.UTF8.GetString(Bytes(text));
+        }
+    }
 }

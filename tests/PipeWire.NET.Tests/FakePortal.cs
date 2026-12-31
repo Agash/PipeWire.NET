@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipes;
 using Tmds.DBus.Protocol;
 
@@ -27,6 +28,8 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
         Address = address;
         _service = service;
     }
+
+    private delegate void WriteResults(ref MessageWriter writer);
 
     public string Address { get; }
 
@@ -75,7 +78,10 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
         // configuration would start the desktop's real portal for a name the stand-in has not claimed.
         string config = System.IO.Path.Combine(
             System.IO.Path.GetTempPath(),
-            $"pipewire-net-portal-{Environment.ProcessId}-{Guid.NewGuid():N}.conf"
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"pipewire-net-portal-{Environment.ProcessId}-{Guid.NewGuid():N}.conf"
+            )
         );
         await File.WriteAllTextAsync(
                 config,
@@ -95,6 +101,7 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                 """
             )
             .ConfigureAwait(false);
+        // ! A missing value fails the test here.
         Process daemon = Process.Start(
             new ProcessStartInfo(
                 daemonPath,
@@ -105,6 +112,7 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                 UseShellExecute = false,
             }
         )!;
+        // ! A missing value fails the test here.
         string address = (
             await daemon.StandardOutput.ReadLineAsync().ConfigureAwait(false)
         )!.Trim();
@@ -160,7 +168,7 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                 break;
             case ("org.freedesktop.portal.Request" or "org.freedesktop.portal.Session", "Close"):
                 _closed.Enqueue(request.PathAsString ?? string.Empty);
-                Reply(context, null);
+                Reply(context, path: null);
                 break;
             case ("org.freedesktop.portal.ScreenCast", "CreateSession"):
             {
@@ -170,7 +178,7 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                 );
                 SessionHandle =
                     $"{Desktop}/session/{SenderOf(request)}/{options["session_handle_token"].GetString()}";
-                Respond(context, request, options, CreateSessionResponse, (ref MessageWriter w) =>
+                Respond(context, request, options, CreateSessionResponse, (ref w) =>
                     WriteString(ref w, "session_handle", SessionHandle)
                 );
                 break;
@@ -183,7 +191,7 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                     request,
                     Record(member, reader.ReadDictionaryOfStringToVariantValue()),
                     SelectSourcesResponse,
-                    null
+                    results: null
                 );
                 break;
             }
@@ -206,7 +214,7 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
                     request,
                     Record(member, reader.ReadDictionaryOfStringToVariantValue()),
                     AccessCameraResponse,
-                    null
+                    results: null
                 );
                 break;
             case (_, "OpenPipeWireRemote"):
@@ -237,7 +245,59 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
         }
     }
 
-    private delegate void WriteResults(ref MessageWriter writer);
+    private static void WriteStream(
+        ref MessageWriter writer,
+        uint node,
+        string id,
+        (int X, int Y) position,
+        (int W, int H) size,
+        uint source,
+        ulong? serial
+    )
+    {
+        writer.WriteStructureStart();
+        writer.WriteUInt32(node);
+        ArrayStart properties = writer.WriteDictionaryStart();
+        WriteString(ref writer, "id", id);
+        writer.WriteDictionaryEntryStart();
+        writer.WriteString("position");
+        writer.WriteVariant(VariantValue.Struct(position.X, position.Y));
+        writer.WriteDictionaryEntryStart();
+        writer.WriteString("size");
+        writer.WriteVariant(VariantValue.Struct(size.W, size.H));
+        writer.WriteDictionaryEntryStart();
+        writer.WriteString("source_type");
+        writer.WriteVariantUInt32(source);
+        if (serial is { } value)
+        {
+            writer.WriteDictionaryEntryStart();
+            writer.WriteString("pipewire-serial");
+            writer.WriteVariantUInt64(value);
+        }
+
+        writer.WriteDictionaryEnd(properties);
+    }
+
+    private static void WriteString(ref MessageWriter writer, string key, string value)
+    {
+        writer.WriteDictionaryEntryStart();
+        writer.WriteString(key);
+        writer.WriteVariantString(value);
+    }
+
+    private static void Reply(MethodContext context, string? path)
+    {
+        using MessageWriter writer = context.CreateReplyWriter(path is null ? null : "o");
+        if (path is not null)
+        {
+            writer.WriteObjectPath(path);
+        }
+
+        context.Reply(writer.CreateMessage());
+    }
+
+    private static string SenderOf(Message request) =>
+        (request.SenderAsString ?? string.Empty).TrimStart(':').Replace('.', '_');
 
     private Dictionary<string, VariantValue> Record(
         string member,
@@ -300,52 +360,12 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
         writer.WriteSignature("a(ua{sv})");
         ArrayStart streams = writer.WriteArrayStart(DBusType.Struct);
         WriteStream(ref writer, 42, "0", (0, 0), (1920, 1080), 1, 1042);
-        WriteStream(ref writer, 43, "1", (1920, 0), (1280, 1024), 2, null);
+        WriteStream(ref writer, 43, "1", (1920, 0), (1280, 1024), 2, serial: null);
         writer.WriteArrayEnd(streams);
         if (RestoreToken is { } restore)
         {
             WriteString(ref writer, "restore_token", restore);
         }
-    }
-
-    private static void WriteStream(
-        ref MessageWriter writer,
-        uint node,
-        string id,
-        (int X, int Y) position,
-        (int W, int H) size,
-        uint source,
-        ulong? serial
-    )
-    {
-        writer.WriteStructureStart();
-        writer.WriteUInt32(node);
-        ArrayStart properties = writer.WriteDictionaryStart();
-        WriteString(ref writer, "id", id);
-        writer.WriteDictionaryEntryStart();
-        writer.WriteString("position");
-        writer.WriteVariant(VariantValue.Struct(position.X, position.Y));
-        writer.WriteDictionaryEntryStart();
-        writer.WriteString("size");
-        writer.WriteVariant(VariantValue.Struct(size.W, size.H));
-        writer.WriteDictionaryEntryStart();
-        writer.WriteString("source_type");
-        writer.WriteVariantUInt32(source);
-        if (serial is { } value)
-        {
-            writer.WriteDictionaryEntryStart();
-            writer.WriteString("pipewire-serial");
-            writer.WriteVariantUInt64(value);
-        }
-
-        writer.WriteDictionaryEnd(properties);
-    }
-
-    private static void WriteString(ref MessageWriter writer, string key, string value)
-    {
-        writer.WriteDictionaryEntryStart();
-        writer.WriteString(key);
-        writer.WriteVariantString(value);
     }
 
     private void ReplyProperty(MethodContext context, string property)
@@ -372,18 +392,4 @@ internal sealed class FakePortal : IPathMethodHandler, IAsyncDisposable
 
         context.Reply(writer.CreateMessage());
     }
-
-    private static void Reply(MethodContext context, string? path)
-    {
-        using MessageWriter writer = context.CreateReplyWriter(path is null ? null : "o");
-        if (path is not null)
-        {
-            writer.WriteObjectPath(path);
-        }
-
-        context.Reply(writer.CreateMessage());
-    }
-
-    private static string SenderOf(Message request) =>
-        (request.SenderAsString ?? string.Empty).TrimStart(':').Replace('.', '_');
 }

@@ -1,11 +1,10 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Text;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -27,19 +26,28 @@ namespace PipeWire.NET.Graph;
 /// session manager's tool, and it acts on whatever client it is pointed at.
 /// </para>
 /// <para>
-/// <strong>On PipeWire 1.6.9 and earlier, withdrawing read access can abort the daemon.</strong> When a change
+/// <strong>On PipeWire 1.6.12 and earlier, withdrawing read access can abort the daemon.</strong> When a change
 /// takes <c>R</c> away, <c>pw_global_update_permissions</c> destroys the client's resources on that
 /// object while walking the object's resource list, called from a walk over every object. A destroy
 /// can take other resources with it, and the object itself when the client exported it, so the walks
 /// continue into destroyed or freed memory (<c>assert(!resource->destroyed)</c>, or a segfault).
 /// Whether it happens depends on what the target holds and serves, the caller's own client included;
-/// the round-trip then never answers and the caller sees a cancellation. Fixed by the upstream patch this
-/// repository carries (<c>repro/libpipewire-permissions.patch</c>).
+/// the round-trip then never answers and the caller sees a cancellation. The patch
+/// <c>eng/patches/libpipewire-permissions.patch</c> of this repository fixes it.
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed class PipeWireClientProxy : PipeWireProxy
 {
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
+
     /// <summary>The object id that means "everything not named individually".</summary>
     /// <remarks>
     /// Permissions are matched most-specific-first, so a default of <c>None</c> plus a handful of
@@ -47,169 +55,88 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
     /// </remarks>
     public const uint AnyObject = uint.MaxValue;
 
-    private readonly PipeWireContext _ctx;
-    private readonly ILogger _logger;
-    private readonly TaskCompletionSource _ready = new(
-        TaskCreationOptions.RunContinuationsAsynchronously
-    );
-
-    private BoundProxy? _bound;
-    private volatile bool _disposed;
-
-    // Written on the loop thread from the info event, read from anywhere.
+    // Written on the loop thread, read from anywhere.
     private volatile PipeWireProperties _properties = PipeWireProperties.Empty;
+    private volatile PipeWireObjectPermission[] _permissions = [];
 
-    // One read at a time: the reply arrives on the loop thread as a permissions event, and the
-    // waiter is completed from there.
-    private readonly Lock _permissionsGate = new();
-    private TaskCompletionSource<ImmutableArray<PipeWireObjectPermission>>? _permissionsWaiter;
-
-    private PipeWireClientProxy(PipeWireContext ctx, uint id, ILogger logger)
-    {
-        _ctx = ctx;
-        Id = id;
-        _logger = logger;
-    }
-
-    /// <summary>The global id of the client this is bound to.</summary>
-    public uint Id { get; }
-
-    internal static unsafe PipeWireClientProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version,
-        ILogger logger,
-        Action<uint, PipeWireProperties>? propertiesObserved = null
-    )
-    {
-        var control = new PipeWireClientProxy(ctx, id, logger)
-        {
-            PropertiesObserved = propertiesObserved,
-        };
-        control._bound = BoundProxy.Bind(
-            ctx,
-            registry,
-            id,
-            PipeWireKeys.PW_TYPE_INTERFACE_Client,
-            version,
-            NativeConstants.PW_VERSION_CLIENT,
-            sizeof(pw_client_events),
-            events =>
-            {
-                var table = (pw_client_events*)events;
-                table->version = NativeConstants.PW_VERSION_CLIENT_EVENTS;
-                table->info = &OnInfoCallback;
-                table->permissions = &OnPermissionsCallback;
-            },
-            static (proxy, hook, events, data) =>
-                Native.pw_client_add_listener(
-                    (pw_client*)proxy,
-                    (spa_hook*)hook,
-                    (pw_client_events*)events,
-                    (void*)data
-                ),
-            control
-        );
-
-        control._bound.Removed = control.RaiseRemoved;
-
-        return control;
-    }
-
-    /// <summary>Raised on the loop thread when the daemon destroys the object behind this proxy.</summary>
-    /// <remarks>
-    /// A bound object can go at any time. The proxy survives as a zombie and every call through it
-    /// fails from here on, so this is the signal to stop using it. A caller watching the whole graph
-    /// sees the same thing through the registry; one holding only this proxy has nothing else.
-    /// </remarks>
-    public event Action? Removed;
-
-    /// <summary>Whether the daemon has destroyed the object behind this proxy.</summary>
-    public bool IsRemoved => _bound?.IsRemoved ?? false;
-
-    private void RaiseRemoved()
-    {
-        Action? handler = Removed;
-        if (handler is null)
-            return;
-
-        // A native callback frame, so nothing may escape it.
-        try
-        {
-            handler();
-        }
-        catch (Exception)
-        { /* a subscriber that throws must not reach the daemon */
-        }
-    }
+    internal PipeWireClientProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger) { }
 
     /// <summary>This client's properties, as the daemon last reported them.</summary>
     /// <remarks>
-    /// Empty until the first <c>info</c> event arrives; <see cref="ReadyAsync"/> waits for it. A
-    /// client's properties change while it runs - an application that retags itself through
+    /// A client's properties change while it runs - an application that retags itself through
     /// <see cref="PipeWireContext.UpdateProperties"/> is the ordinary case - and the daemon sends a
     /// fresh <c>info</c> to every bound resource when they do, which is what keeps this current.
     /// </remarks>
     public PipeWireProperties Properties => _properties;
 
-    /// <summary>Waits for the daemon to send this client's first <c>info</c> event.</summary>
-    /// <param name="cancellationToken">Abandons the wait.</param>
-    /// <remarks>
-    /// Binding is a request; until the daemon answers it there are no properties to read. Every
-    /// other bound type in this library reports readiness the same way.
-    /// </remarks>
-    /// <exception cref="ObjectDisposedException">The proxy has been disposed.</exception>
-    public Task ReadyAsync(CancellationToken cancellationToken = default)
+    private protected override string InterfaceType => PipeWireInterfaces.Client;
+
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_CLIENT;
+
+    private protected override int EventsSize
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return _ready.Task.WaitAsync(cancellationToken);
+        get
+        {
+            unsafe
+            {
+                return sizeof(pw_client_events);
+            }
+        }
     }
 
-    /// <summary>
-    /// Where an <c>info</c> event's properties go, set by the registry that made this object.
-    /// </summary>
-    internal Action<uint, PipeWireProperties>? PropertiesObserved { get; set; }
+    private protected override unsafe void FillEvents(void* events)
+    {
+        unsafe
+        {
+            var table = (pw_client_events*)events;
+            table->version = NativeConstants.PW_VERSION_CLIENT_EVENTS;
+            table->info = &OnInfoCallback;
+            table->permissions = &OnPermissionsCallback;
+        }
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
+    )
+    {
+        unsafe
+        {
+            return Native.pw_client_add_listener(
+                (pw_client*)proxy,
+                hook,
+                (pw_client_events*)events,
+                data
+            );
+        }
+    }
+
+    private protected override void OnProperties(PipeWireProperties properties) =>
+        _properties = properties;
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnInfoCallback(void* data, pw_client_info* info)
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            if (info is null)
-                return;
-            if (GCHandle.FromIntPtr((nint)data).Target is not PipeWireClientProxy self)
-                return;
-            if (self._disposed)
+            if (info is null || FromUserData<PipeWireClientProxy>(data) is not { } self)
                 return;
 
-            if (info->props is not null)
+            try
             {
-                PipeWireProperties properties = PipeWireProperties.From(info->props);
-                self._properties = properties;
-
-                try
-                {
-                    self.PropertiesObserved?.Invoke(self.Id, properties);
-                }
-                catch (Exception ex)
-                {
-                    self.LogHandlerFaulted(self.Id, ex);
-                }
+                self.ObserveProperties(info->props);
             }
-
-            self._ready.TrySetResult();
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
     }
 
     /// <summary>Reads what this client is currently permitted to do.</summary>
-    /// <param name="index">The first entry to read; 0 for the start of the list.</param>
-    /// <param name="count">How many entries to ask for.</param>
     /// <param name="cancellationToken">Abandons the wait for the daemon's answer.</param>
     /// <returns>The entries the daemon answered with, in its order.</returns>
     /// <remarks>
@@ -225,51 +152,22 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
     /// </para>
     /// </remarks>
     /// <exception cref="ObjectDisposedException">The proxy has been disposed.</exception>
-    /// <exception cref="InvalidOperationException">Another read is already in flight.</exception>
     public async Task<ImmutableArray<PipeWireObjectPermission>> GetPermissionsAsync(
-        uint index = 0,
-        uint count = 64,
         CancellationToken cancellationToken = default
     )
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        // The answer is an event, and events are ordered: it has arrived when the round-trip is over.
+        await RequestAsync(RequestPermissions, cancellationToken).ConfigureAwait(false);
+        return [.. _permissions];
+    }
 
-        var waiter = new TaskCompletionSource<ImmutableArray<PipeWireObjectPermission>>(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-
-        lock (_permissionsGate)
+    private int RequestPermissions()
+    {
+        using NativeCall call = Enter();
+        unsafe
         {
-            if (_permissionsWaiter is not null)
-                throw new InvalidOperationException("a permissions read is already in flight.");
-
-            _permissionsWaiter = waiter;
-        }
-
-        try
-        {
-            int res = Read(index, count);
-            if (res < 0)
-                throw new PipeWireException("pw_client_get_permissions", res, Id);
-
-            return await waiter.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            lock (_permissionsGate)
-            {
-                if (ReferenceEquals(_permissionsWaiter, waiter))
-                    _permissionsWaiter = null;
-            }
-        }
-
-        unsafe int Read(uint from, uint howMany)
-        {
-            BoundProxy proxy = _bound
-                ?? throw new ObjectDisposedException(nameof(PipeWireClientProxy));
-
-            using (_ctx.Lock())
-                return Native.pw_client_get_permissions((pw_client*)proxy.Object, from, howMany);
+            // From the first to the last: the daemon cuts the count down to what there is.
+            return Native.pw_client_get_permissions((pw_client*)call.Proxy, 0, uint.MaxValue);
         }
     }
 
@@ -281,32 +179,26 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
         pw_permission* permissions
     )
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            if (GCHandle.FromIntPtr((nint)data).Target is not PipeWireClientProxy self)
+            if (FromUserData<PipeWireClientProxy>(data) is not { } self)
                 return;
 
-            var entries = ImmutableArray.CreateBuilder<PipeWireObjectPermission>((int)count);
-            for (uint i = 0; i < count && permissions is not null; i++)
+            try
             {
-                entries.Add(
-                    new PipeWireObjectPermission(
+                var entries = new PipeWireObjectPermission[permissions is null ? 0 : count];
+                for (int i = 0; i < entries.Length; i++)
+                    entries[i] = new PipeWireObjectPermission(
                         permissions[i].id,
                         (PipeWirePermissions)permissions[i].permissions
-                    )
-                );
+                    );
+
+                self._permissions = entries;
             }
-
-            TaskCompletionSource<ImmutableArray<PipeWireObjectPermission>>? waiter;
-            lock (self._permissionsGate)
-                waiter = self._permissionsWaiter;
-
-            waiter?.TrySetResult(entries.ToImmutable());
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
     }
 
@@ -338,46 +230,32 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
     /// </remarks>
     /// <exception cref="ArgumentException"><paramref name="permissions"/> is empty.</exception>
     /// <exception cref="InvalidOperationException">The daemon refused.</exception>
-    public async Task UpdatePermissionsAsync(
-        ReadOnlyMemory<PipeWireObjectPermission> permissions,
+    public Task UpdatePermissionsAsync(
+        ReadOnlySpan<PipeWireObjectPermission> permissions,
         CancellationToken cancellationToken = default
     )
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (permissions.IsEmpty)
             throw new ArgumentException(
                 "at least one permission is required.",
                 nameof(permissions)
             );
 
-        // Bits the daemon does not define are a caller mistake, not a forward-compatible extension:
-        // permission.h has held the same five since 0.3.77, and a stray bit is either a cast from
-        // the wrong enum or arithmetic that went wrong. Forwarding it asks the daemon to interpret
-        // a number this library cannot describe.
-        //
-        // The mask is RWXML, not All: upstream's PW_PERM_ALL is RWXM and leaves out L, so masking
-        // with All would refuse a link grant that the daemon accepts.
-        const PipeWirePermissions defined = PipeWirePermissions.ReadWriteExecuteMetadataLink;
-
-        foreach (PipeWireObjectPermission entry in permissions.Span)
+        foreach (PipeWireObjectPermission entry in permissions)
         {
-            if ((entry.Permissions & ~defined) == 0)
+            if ((entry.Permissions & ~PipeWirePermissions.All) == 0)
                 continue;
 
             throw new ArgumentException(
                 $"object {entry.ObjectId} carries permission bits this library does not define: "
-                    + $"0x{(uint)(entry.Permissions & ~defined):x}.",
+                    + $"0x{(uint)(entry.Permissions & ~PipeWirePermissions.All):x}.",
                 nameof(permissions)
             );
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // Inside the round-trip: a permission change the daemon refuses is answered out of band,
-        // and a listener attached afterwards can miss it entirely.
-        await CoreSync
-            .RoundTripAsync(_ctx, () => Write(permissions.Span), cancellationToken)
-            .ConfigureAwait(false);
+        PipeWireObjectPermission[] written = permissions.ToArray();
+        return RequestAsync(() => Write(written), cancellationToken);
     }
 
     /// <summary>
@@ -431,20 +309,17 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
     /// <param name="properties">The properties to write.</param>
     /// <param name="cancellationToken">Abandons the wait.</param>
     /// <exception cref="ArgumentNullException"><paramref name="properties"/> is <see langword="null"/>.</exception>
-    public async Task UpdatePropertiesAsync(
+    public Task UpdatePropertiesAsync(
         IReadOnlyDictionary<string, string> properties,
         CancellationToken cancellationToken = default
     )
     {
         ArgumentNullException.ThrowIfNull(properties);
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        await CoreSync
-            .RoundTripAsync(_ctx, () => WriteProperties(properties), cancellationToken)
-            .ConfigureAwait(false);
+        var native = new NativeDictionary(properties);
+        return RequestAsync(() => WriteProperties(native), cancellationToken);
     }
 
-    private unsafe int Write(ReadOnlySpan<PipeWireObjectPermission> permissions)
+    private int Write(ReadOnlySpan<PipeWireObjectPermission> permissions)
     {
         Span<pw_permission> native =
             permissions.Length <= 16
@@ -457,88 +332,29 @@ public sealed partial class PipeWireClientProxy : IDisposable, IAsyncDisposable
             native[i].permissions = (uint)permissions[i].Permissions;
         }
 
-        // Referenced for the duration of the call. Destroying a proxy clears its pointer before it
-        // takes the loop lock, so the lock alone does not stop this becoming null mid-call.
-        if (!_bound!.TryUse(out BoundProxy.Use proxy))
-            throw new ObjectDisposedException(nameof(PipeWireClientProxy));
-
-        using (proxy)
-        using (_ctx.Lock())
+        using NativeCall call = Enter();
+        unsafe
         {
-            fixed (pw_permission* p = native)
+            fixed (pw_permission* entries = native)
                 return Native.pw_client_update_permissions(
-                    (pw_client*)proxy.Object,
+                    (pw_client*)call.Proxy,
                     (uint)native.Length,
-                    p
+                    entries
                 );
         }
     }
 
-    private unsafe int WriteProperties(IReadOnlyDictionary<string, string> properties)
+    private int WriteProperties(NativeDictionary properties)
     {
-        int bytes = 0;
-        foreach ((string key, string value) in properties)
-            bytes += Encoding.UTF8.GetByteCount(key) + Encoding.UTF8.GetByteCount(value) + 2;
-
-        // The dictionary holds raw pointers into these buffers, so they must not move between being
-        // filled and the native call reading them. A stackalloc cannot move; a plain array can, so
-        // the heap fallback allocates out of the pinned object heap rather than the normal one.
-        Span<byte> scratch =
-            bytes <= 1024
-                ? stackalloc byte[bytes]
-                : GC.AllocateUninitializedArray<byte>(bytes, pinned: true);
-        Span<spa_dict_item> items =
-            properties.Count <= 32
-                ? stackalloc spa_dict_item[properties.Count]
-                : GC.AllocateArray<spa_dict_item>(properties.Count, pinned: true);
-
-        var builder = new SpaDictBuilder(scratch, items);
-        foreach ((string key, string value) in properties)
-            builder.Add(key, value);
-
-        // Referenced for the duration of the call. Destroying a proxy clears its pointer before it
-        // takes the loop lock, so the lock alone does not stop this becoming null mid-call.
-        if (!_bound!.TryUse(out BoundProxy.Use proxy))
-            throw new ObjectDisposedException(nameof(PipeWireClientProxy));
-
-        using (proxy)
-        using (_ctx.Lock())
+        using NativeCall call = Enter();
+        unsafe
         {
-            spa_dict dict = builder.Build();
-            return Native.pw_client_update_properties((pw_client*)proxy.Object, &dict);
+            int result = Native.pw_client_update_properties(
+                (pw_client*)call.Proxy,
+                properties.Pointer
+            );
+            GC.KeepAlive(properties);
+            return result;
         }
     }
-
-    /// <summary>Tears the binding down. Disposal here does no I/O.</summary>
-    /// <remarks>
-    /// Offered alongside the async form because nothing about this disposal is asynchronous,
-    /// so a caller should not be forced to write "await using" for it.
-    /// </remarks>
-    public void Dispose() => DisposeCore();
-
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
-    {
-        DisposeCore();
-        return ValueTask.CompletedTask;
-    }
-
-    private void DisposeCore()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        _bound?.Dispose();
-        _bound = null;
-
-        GC.SuppressFinalize(this);
-    }
-
-    [LoggerMessage(
-        EventId = 1250,
-        Level = LogLevel.Warning,
-        Message = "a properties handler for client {ClientId} threw"
-    )]
-    private partial void LogHandlerFaulted(uint clientId, Exception exception);
 }

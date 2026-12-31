@@ -1,7 +1,9 @@
+#pragma warning disable SA1300 // The C functions keep their own names.
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -24,16 +26,16 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
 
     // Each pushed frame is numbered in its first pixel; the consumer sees the numbers in order, every
     // one it gets newly rendered, and the pull handler is never asked for a frame. Pushed faster than a
-    // consumer that needs 30 ms for each takes them, frames are skipped and never queue up behind each other.
+    // consumer that needs 30 ms for each takes them, it continues with the newest and never falls behind.
     [TestMethod]
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
     [TestCategory("RequiresGpu")]
-    [Timeout(60_000)]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task PushedFrames_ReachTheConsumerAsRendered()
     {
-        using GbmAllocator gbm = new("/dev/dri/renderD128");
-        GbmAllocator.Buffer[] buffers = new GbmAllocator.Buffer[PoolSize];
+        using var gbm = GbmAllocator.OpenOrSkip();
+        var buffers = new GbmAllocator.Buffer[PoolSize];
         for (int i = 0; i < PoolSize; i++)
         {
             buffers[i] = gbm.CreateBgra(Width, Height);
@@ -43,7 +45,7 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
         {
             await using PipeWireContext context = new("test", ConsoleTestLoggerFactory.Instance);
             await context.StartAsync(TestContext.CancellationToken);
-            long modifier = (long)GbmAllocator.LinearModifier;
+            const ulong Modifier = GbmAllocator.LinearModifier;
             int pulled = 0;
             await using PipeWireVideoOutput output = new(
                 context,
@@ -56,24 +58,26 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
             {
                 PushFrames = true,
             };
-            output.AllocateDmaBuf += (_, index, _, _, _, _, planes) =>
+            var outputMemory = new TestAllocator(request =>
             {
-                if (index >= PoolSize)
+                if (request.BufferIndex >= PoolSize)
                 {
-                    return 0;
+                    return null;
                 }
 
-                GbmAllocator.Buffer b = buffers[index];
-                planes[0] = new VideoPlane(b.Fd, b.Offset, b.Stride, b.Size);
-                return 1;
-            };
-            output.FillDmaBuf += (_, _) =>
+                GbmAllocator.Buffer b = buffers[request.BufferIndex];
+                return new DmaBufAllocation([
+                    new VideoPlane((int)b.Fd, b.Offset, b.Stride, b.Size),
+                ]);
+            });
+            output.FillDmaBuf = _ =>
             {
                 Interlocked.Increment(ref pulled);
                 return true;
             };
             output.ConnectDmaBufWithoutDevice(
-                [modifier],
+                outputMemory,
+                [Modifier],
                 cancellationToken: TestContext.CancellationToken
             );
             uint node = await output.WaitForNodeIdAsync(TestContext.CancellationToken);
@@ -89,31 +93,40 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
             {
                 if (frame.BufferType == PipeWireBufferType.DmaBuf)
                 {
-                    uint number = FirstPixel(frame.Fd, buffers[0].Size);
-                    mostBehind = Math.Max(mostBehind, Volatile.Read(ref pushed) - number);
+                    uint number = FirstPixel(frame.Planes[0].Fd, buffers[0].Size);
+
+                    // The first frame was waiting while this consumer joined, so its age says nothing.
+                    if (!seen.IsEmpty)
+                    {
+                        mostBehind = Math.Max(mostBehind, Volatile.Read(ref pushed) - number);
+                    }
+
                     seen.Enqueue(number);
                     never.Wait(30, CancellationToken.None);
                 }
             };
             capture.Connect(
                 PipeWireTarget.Id(node),
-                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [modifier] }
+                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [Modifier] },
+                TestContext.CancellationToken
             );
 
-            int skipped = 0;
-            using PeriodicTimer frames = new(TimeSpan.FromMilliseconds(5));
-            using CancellationTokenSource expiry = new(TimeSpan.FromSeconds(20));
+            using PeriodicTimer frames = new(TimeSpan.FromMilliseconds(5), TimeProvider.System);
+            using CancellationTokenSource expiry = new(
+                TimeSpan.FromSeconds(20),
+                TimeProvider.System
+            );
             while (seen.Count < 20 && await frames.WaitForNextTickAsync(expiry.Token))
             {
                 if (!output.TryBeginFrame(out PipeWireOutputFrame frame))
                 {
-                    skipped += output.SharesBuffers ? 1 : 0;
                     continue;
                 }
 
                 using (frame)
                 {
-                    GbmAllocator.Buffer target = buffers[frame.BufferIndex];
+                    // ! Known once the stream runs.
+                    GbmAllocator.Buffer target = buffers[frame.BufferIndex!.Value];
                     WriteFirstPixel(target.Fd, target.Size, ++pushed);
                     frame.Publish();
                 }
@@ -122,18 +135,16 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
             uint[] numbers = [.. seen];
             Assert.IsGreaterThanOrEqualTo(20, numbers.Length);
             Assert.AreEqual(0, Volatile.Read(ref pulled), "the pull handler was asked for a frame");
-            Assert.IsGreaterThan(
-                0,
-                skipped,
-                "frames pushed at 200 Hz to a 30 Hz consumer queued up"
-            );
             Assert.IsLessThanOrEqualTo(2u, mostBehind, "the consumer fell behind");
             for (int i = 1; i < numbers.Length; i++)
             {
                 Assert.IsGreaterThan(
                     numbers[i - 1],
                     numbers[i],
-                    $"frame {i} repeats or reorders: {string.Join(',', numbers)}"
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"frame {i} repeats or reorders: {string.Join(',', numbers)}"
+                    )
                 );
             }
         }
@@ -152,12 +163,12 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
     [TestCategory("RequiresGpu")]
-    [Timeout(60_000)]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task PushedFrames_UnevenlySpaced_AllReachTheConsumer()
     {
         const int Pairs = 40;
-        using GbmAllocator gbm = new("/dev/dri/renderD128");
-        GbmAllocator.Buffer[] buffers = new GbmAllocator.Buffer[PoolSize];
+        using var gbm = GbmAllocator.OpenOrSkip();
+        var buffers = new GbmAllocator.Buffer[PoolSize];
         for (int i = 0; i < PoolSize; i++)
         {
             buffers[i] = gbm.CreateBgra(Width, Height);
@@ -167,7 +178,7 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
         {
             await using PipeWireContext context = new("test", ConsoleTestLoggerFactory.Instance);
             await context.StartAsync(TestContext.CancellationToken);
-            long modifier = (long)GbmAllocator.LinearModifier;
+            const ulong Modifier = GbmAllocator.LinearModifier;
             await using PipeWireVideoOutput output = new(
                 context,
                 "stx-pushed-uneven",
@@ -179,34 +190,41 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
             {
                 PushFrames = true,
             };
-            output.AllocateDmaBuf += (_, index, _, _, _, _, planes) =>
+            var outputMemory = new TestAllocator(request =>
             {
-                if (index >= PoolSize)
+                if (request.BufferIndex >= PoolSize)
                 {
-                    return 0;
+                    return null;
                 }
 
-                GbmAllocator.Buffer b = buffers[index];
-                planes[0] = new VideoPlane(b.Fd, b.Offset, b.Stride, b.Size);
-                return 1;
-            };
+                GbmAllocator.Buffer b = buffers[request.BufferIndex];
+                return new DmaBufAllocation([
+                    new VideoPlane((int)b.Fd, b.Offset, b.Stride, b.Size),
+                ]);
+            });
             output.ConnectDmaBufWithoutDevice(
-                [modifier],
+                outputMemory,
+                [Modifier],
                 cancellationToken: TestContext.CancellationToken
             );
             uint node = await output.WaitForNodeIdAsync(TestContext.CancellationToken);
 
             ConcurrentQueue<uint> seen = new();
             await using PipeWireVideoCapture capture = new(context, "stx-pushed-uneven-sink");
-            capture.FrameReady += (_, frame) => seen.Enqueue(FirstPixel(frame.Fd, buffers[0].Size));
+            capture.FrameReady += (_, frame) =>
+                seen.Enqueue(FirstPixel(frame.Planes[0].Fd, buffers[0].Size));
             capture.Connect(
                 PipeWireTarget.Id(node),
-                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [modifier] }
+                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [Modifier] },
+                TestContext.CancellationToken
             );
 
             // The first frames settle the stream and may be skipped.
-            using CancellationTokenSource expiry = new(TimeSpan.FromSeconds(20));
-            using PeriodicTimer ticks = new(TimeSpan.FromMilliseconds(4));
+            using CancellationTokenSource expiry = new(
+                TimeSpan.FromSeconds(20),
+                TimeProvider.System
+            );
+            using PeriodicTimer ticks = new(TimeSpan.FromMilliseconds(4), TimeProvider.System);
             while (seen.IsEmpty && await ticks.WaitForNextTickAsync(expiry.Token))
             {
                 _ = Push(0);
@@ -244,7 +262,8 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
 
                 using (frame)
                 {
-                    GbmAllocator.Buffer target = buffers[frame.BufferIndex];
+                    // ! Known once the stream runs.
+                    GbmAllocator.Buffer target = buffers[frame.BufferIndex!.Value];
                     WriteFirstPixel(target.Fd, target.Size, value);
                     frame.Publish();
                     return true;
@@ -265,7 +284,7 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
     [TestMethod]
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
-    [Timeout(60_000)]
+    [Timeout(60_000, CooperativeCancellation = true)]
     public async Task PushedFramesInMemory_ReachTheConsumerAsWritten()
     {
         await using PipeWireContext context = new("test", ConsoleTestLoggerFactory.Instance);
@@ -282,7 +301,7 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
         {
             PushFrames = true,
         };
-        output.FillFrame += (_, _, _, _, _, _) =>
+        output.FillFrame = buffer =>
         {
             Interlocked.Increment(ref pulled);
             return true;
@@ -299,14 +318,21 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
         {
             if (frame.Pixels.Length >= 4)
             {
-                seen.Enqueue(MemoryMarshal.Read<uint>(frame.Pixels));
+                unsafe
+                {
+                    seen.Enqueue(MemoryMarshal.Read<uint>(frame.Pixels));
+                }
             }
         };
-        capture.Connect(PipeWireTarget.Id(node), new() { PreferredFormats = [PixelFormat.Bgra] });
+        capture.Connect(
+            PipeWireTarget.Id(node),
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
+        );
 
         uint pushed = 0;
-        using PeriodicTimer frames = new(TimeSpan.FromMilliseconds(20));
-        using CancellationTokenSource expiry = new(TimeSpan.FromSeconds(20));
+        using PeriodicTimer frames = new(TimeSpan.FromMilliseconds(20), TimeProvider.System);
+        using CancellationTokenSource expiry = new(TimeSpan.FromSeconds(20), TimeProvider.System);
         while (seen.Count < 20 && await frames.WaitForNextTickAsync(expiry.Token))
         {
             if (!output.TryBeginFrame(out PipeWireOutputFrame frame))
@@ -316,10 +342,15 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
 
             using (frame)
             {
-                Assert.AreEqual(-1, frame.BufferIndex);
+                Assert.IsNull(frame.BufferIndex);
                 Assert.AreEqual(Width * 4, frame.Stride);
-                Assert.AreEqual(Width * Height * 4, frame.Pixels.Length);
-                MemoryMarshal.Write(frame.Pixels, ++pushed);
+                Assert.HasCount(Width * Height * 4, frame.Pixels);
+                pushed++;
+                unsafe
+                {
+                    MemoryMarshal.Write(frame.Pixels, pushed);
+                }
+
                 frame.Publish();
             }
         }
@@ -332,7 +363,10 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
             Assert.IsGreaterThan(
                 numbers[i - 1],
                 numbers[i],
-                $"frame {i} repeats or reorders: {string.Join(',', numbers)}"
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"frame {i} repeats or reorders: {string.Join(',', numbers)}"
+                )
             );
         }
     }
@@ -360,31 +394,37 @@ public sealed partial class PushedFrameTests : PipeWireTestBase
         Assert.IsFalse(output.TryBeginFrame(out _));
     }
 
-    private static unsafe uint FirstPixel(long fd, uint size)
+    private static uint FirstPixel(long fd, uint size)
     {
-        void* map = mmap(null, size, ProtRead, MapShared, (int)fd, 0);
-        Assert.AreNotEqual((nint)(-1), (nint)map, $"mmap failed: {Marshal.GetLastPInvokeError()}");
-        try
+        unsafe
         {
-            return *(uint*)map;
-        }
-        finally
-        {
-            _ = munmap(map, size);
+            void* map = mmap(addr: null, size, ProtRead, MapShared, (int)fd, 0);
+            Assert.AreNotEqual(-1, (nint)map, $"mmap failed: {Marshal.GetLastPInvokeError()}");
+            try
+            {
+                return *(uint*)map;
+            }
+            finally
+            {
+                _ = munmap(map, size);
+            }
         }
     }
 
-    private static unsafe void WriteFirstPixel(long fd, uint size, uint value)
+    private static void WriteFirstPixel(long fd, uint size, uint value)
     {
-        void* map = mmap(null, size, ProtRead | ProtWrite, MapShared, (int)fd, 0);
-        Assert.AreNotEqual((nint)(-1), (nint)map, $"mmap failed: {Marshal.GetLastPInvokeError()}");
-        try
+        unsafe
         {
-            *(uint*)map = value;
-        }
-        finally
-        {
-            _ = munmap(map, size);
+            void* map = mmap(addr: null, size, ProtRead | ProtWrite, MapShared, (int)fd, 0);
+            Assert.AreNotEqual(-1, (nint)map, $"mmap failed: {Marshal.GetLastPInvokeError()}");
+            try
+            {
+                *(uint*)map = value;
+            }
+            finally
+            {
+                _ = munmap(map, size);
+            }
         }
     }
 

@@ -1,6 +1,7 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -29,161 +30,10 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
 {
-    private const int Width = 320,
-        Height = 240,
-        PoolCap = 16;
-    private static readonly long Linear = (long)GbmAllocator.LinearModifier;
-
-    /// <summary>What one run saw.</summary>
-    private sealed record Outcome(
-        int Frames,
-        int DmaBufFrames,
-        int SyncFrames,
-        DrmDevice? OutputDevice,
-        DrmDevice? CaptureDevice,
-        ImmutableArray<DrmDevice?> HandedToAllocator
-    );
-
-    private static DrmDevice Phantom(uint minor) => DrmDevice.FromNumbers(226, minor);
-
-    /// <summary>The render node the buffers are allocated on, and an allocator for it.</summary>
-    private static (DrmDevice Device, GbmAllocator Gbm) RealDevice()
-    {
-        ImmutableArray<DrmDevice> nodes = DrmDevice.EnumerateRenderNodes();
-        if (nodes.IsEmpty)
-            Assert.Inconclusive("No GPU render node - skipping device-ID negotiation.");
-
-        try
-        {
-            return (nodes[0], new GbmAllocator(nodes[0].RenderNodePath!));
-        }
-        catch (Exception ex)
-        {
-            Assert.Inconclusive(
-                $"libgbm unavailable ({ex.Message}) - skipping device-ID negotiation."
-            );
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// A producer and a consumer on one context, connected however the test says, streamed until
-    /// enough DMA-BUF frames arrived or the budget ran out.
-    /// </summary>
-    private static async Task<Outcome> StreamAsync(
-        string name,
-        GbmAllocator gbm,
-        Action<PipeWireVideoOutput> connectOutput,
-        Action<PipeWireVideoCapture, uint> connectCapture,
-        bool explicitSync = false,
-        int wantFrames = 10,
-        TimeSpan? budget = null
-    )
-    {
-        var buffers = new List<GbmAllocator.Buffer>();
-        var handed = new List<DrmDevice?>();
-        int frames = 0,
-            syncFrames = 0;
-        var dmaBufFrames = new Tally();
-        long stamped = 0;
-
-        int Back(int index, DrmDevice? device, Span<VideoPlane> planes)
-        {
-            lock (handed)
-                handed.Add(device);
-            if (index >= PoolCap)
-                return 0;
-            while (buffers.Count <= index)
-                buffers.Add(gbm.CreateBgra(Width, Height));
-            GbmAllocator.Buffer b = buffers[index];
-            planes[0] = new VideoPlane(b.Fd, b.Offset, b.Stride, b.Size);
-            return 1;
-        }
-
-        try
-        {
-            await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
-            await ctx.StartAsync();
-
-            await using var output = new PipeWireVideoOutput(
-                ctx,
-                $"{name}-src",
-                Width,
-                Height,
-                [PixelFormat.Bgra],
-                30
-            );
-            if (explicitSync)
-            {
-                output.AllocateDmaBufSync += (
-                    _,
-                    index,
-                    _,
-                    _,
-                    _,
-                    device,
-                    planes,
-                    out acquireFd,
-                    out releaseFd
-                ) =>
-                {
-                    acquireFd = -1;
-                    releaseFd = -1;
-                    return Back(index, device, planes);
-                };
-                output.FillDmaBuf += (sender, index) =>
-                {
-                    long point = Interlocked.Increment(ref stamped);
-                    sender.StampSyncPoints(index, (ulong)point, (ulong)point);
-                    return true;
-                };
-            }
-            else
-            {
-                output.AllocateDmaBuf += (_, index, _, _, _, device, planes) =>
-                    Back(index, device, planes);
-                output.FillDmaBuf += (_, _) => true;
-            }
-
-            connectOutput(output);
-
-            using var idCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            uint nodeId = await output.WaitForNodeIdAsync(idCts.Token);
-
-            await using var capture = new PipeWireVideoCapture(ctx, $"{name}-sink");
-            capture.FrameReady += (_, frame) =>
-            {
-                Interlocked.Increment(ref frames);
-                if (frame.BufferType == PipeWireBufferType.DmaBuf)
-                    dmaBufFrames.Increment();
-                if (frame.SyncTimeline is not null)
-                    Interlocked.Increment(ref syncFrames);
-            };
-            connectCapture(capture, nodeId);
-
-            _ = await dmaBufFrames
-                .AtLeast(wantFrames)
-                .Within(budget ?? TimeSpan.FromSeconds(10), CancellationToken.None);
-
-            ImmutableArray<DrmDevice?> allocated;
-            lock (handed)
-                allocated = [.. handed];
-
-            return new Outcome(
-                Volatile.Read(ref frames),
-                dmaBufFrames.Value,
-                Volatile.Read(ref syncFrames),
-                output.NegotiatedDevice,
-                capture.NegotiatedDevice,
-                allocated
-            );
-        }
-        finally
-        {
-            foreach (GbmAllocator.Buffer b in buffers)
-                b.Dispose();
-        }
-    }
+    private const int Width = 320;
+    private const int Height = 240;
+    private const int PoolCap = 16;
+    private const ulong Linear = GbmAllocator.LinearModifier;
 
     [TestMethod]
     [TestCategory("Integration")]
@@ -200,11 +50,15 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
             Outcome o = await StreamAsync(
                 "pwnet-devid-both",
                 gbm,
-                output =>
-                    output.ConnectDmaBuf([
-                        new DmaBufDeviceOffer(Phantom(250), PixelFormat.Bgra, [Linear]),
-                        new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear]),
-                    ]),
+                (output, memory) =>
+                    output.ConnectDmaBuf(
+                        memory,
+                        [
+                            new DmaBufDeviceOffer(Phantom(250), PixelFormat.Bgra, [Linear]),
+                            new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear]),
+                        ],
+                        cancellationToken: TestContext.CancellationToken
+                    ),
                 (capture, node) =>
                     capture.Connect(
                         PipeWireTarget.Id(node),
@@ -216,16 +70,22 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
                                 new DmaBufDeviceOffer(Phantom(251), PixelFormat.Bgra, [Linear]),
                                 new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear]),
                             ],
-                        }
+                        },
+                        TestContext.CancellationToken
                     )
             );
 
-            Assert.IsTrue(
-                o.DmaBufFrames >= 10,
-                $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+            Assert.IsGreaterThanOrEqualTo(
+                10,
+                o.DmaBufFrames,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+                )
             );
             Assert.AreEqual(real, o.OutputDevice, "the producer's negotiated device");
             Assert.AreEqual(real, o.CaptureDevice, "the consumer's negotiated device");
+            // ! A device with a render node was picked for this test.
             Assert.AreEqual(
                 real.RenderNodePath,
                 o.OutputDevice!.Value.RenderNodePath,
@@ -253,18 +113,27 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
             Outcome o = await StreamAsync(
                 "pwnet-devid-oldsink",
                 gbm,
-                output =>
-                    output.ConnectDmaBuf([new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear])]),
+                (output, memory) =>
+                    output.ConnectDmaBuf(
+                        memory,
+                        [new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear])],
+                        cancellationToken: TestContext.CancellationToken
+                    ),
                 (capture, node) =>
                     capture.Connect(
                         PipeWireTarget.Id(node),
-                        new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [Linear] }
+                        new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [Linear] },
+                        TestContext.CancellationToken
                     )
             );
 
-            Assert.IsTrue(
-                o.DmaBufFrames >= 10,
-                $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+            Assert.IsGreaterThanOrEqualTo(
+                10,
+                o.DmaBufFrames,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+                )
             );
             Assert.IsNull(
                 o.OutputDevice,
@@ -294,7 +163,12 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
             Outcome o = await StreamAsync(
                 "pwnet-devid-oldsrc",
                 gbm,
-                output => output.ConnectDmaBufWithoutDevice([Linear]),
+                (output, memory) =>
+                    output.ConnectDmaBufWithoutDevice(
+                        memory,
+                        [Linear],
+                        cancellationToken: TestContext.CancellationToken
+                    ),
                 (capture, node) =>
                     capture.Connect(
                         PipeWireTarget.Id(node),
@@ -305,13 +179,18 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
                             [
                                 new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear]),
                             ],
-                        }
+                        },
+                        TestContext.CancellationToken
                     )
             );
 
-            Assert.IsTrue(
-                o.DmaBufFrames >= 10,
-                $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+            Assert.IsGreaterThanOrEqualTo(
+                10,
+                o.DmaBufFrames,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+                )
             );
             Assert.IsNull(o.OutputDevice);
             Assert.IsNull(o.CaptureDevice);
@@ -326,17 +205,21 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
     {
         (DrmDevice real, GbmAllocator gbm) = RealDevice();
         if (!DrmSyncobj.IsAvailable)
+        {
             Assert.Inconclusive("No render node supports syncobj timelines.");
+        }
 
         using (gbm)
         {
             Outcome o = await StreamAsync(
                 "pwnet-devid-sync",
                 gbm,
-                output =>
+                (output, memory) =>
                     output.ConnectDmaBuf(
+                        memory,
                         [new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear])],
-                        explicitSync: true
+                        explicitSync: true,
+                        TestContext.CancellationToken
                     ),
                 (capture, node) =>
                     capture.Connect(
@@ -349,18 +232,27 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
                                 new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear]),
                             ],
                             RequestExplicitSync = true,
-                        }
+                        },
+                        TestContext.CancellationToken
                     ),
                 explicitSync: true
             );
 
-            Assert.IsTrue(
-                o.DmaBufFrames >= 10,
-                $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+            Assert.IsGreaterThanOrEqualTo(
+                10,
+                o.DmaBufFrames,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"expected DMA-BUF frames, got {o.DmaBufFrames} of {o.Frames}"
+                )
             );
-            Assert.IsTrue(
-                o.SyncFrames >= 10,
-                $"expected frames carrying timelines, got {o.SyncFrames} of {o.Frames}"
+            Assert.IsGreaterThanOrEqualTo(
+                10,
+                o.SyncFrames,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"expected frames carrying timelines, got {o.SyncFrames} of {o.Frames}"
+                )
             );
             Assert.AreEqual(real, o.OutputDevice);
             Assert.AreEqual(real, o.CaptureDevice);
@@ -388,8 +280,12 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
             Outcome o = await StreamAsync(
                 "pwnet-devid-disjoint",
                 gbm,
-                output =>
-                    output.ConnectDmaBuf([new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear])]),
+                (output, memory) =>
+                    output.ConnectDmaBuf(
+                        memory,
+                        [new DmaBufDeviceOffer(real, PixelFormat.Bgra, [Linear])],
+                        cancellationToken: TestContext.CancellationToken
+                    ),
                 (capture, node) =>
                     capture.Connect(
                         PipeWireTarget.Id(node),
@@ -400,7 +296,8 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
                             [
                                 new DmaBufDeviceOffer(Phantom(252), PixelFormat.Bgra, [Linear]),
                             ],
-                        }
+                        },
+                        TestContext.CancellationToken
                     ),
                 wantFrames: 1,
                 budget: TimeSpan.FromSeconds(4)
@@ -415,4 +312,146 @@ public sealed class DeviceIdNegotiationEndToEndTests : PipeWireTestBase
             );
         }
     }
+
+    private static DrmDevice Phantom(uint minor) => DrmDevice.FromNumbers(226, minor);
+
+    /// <summary>The render node the buffers are allocated on, and an allocator for it.</summary>
+    private static (DrmDevice Device, GbmAllocator Gbm) RealDevice()
+    {
+        ImmutableArray<DrmDevice> nodes = DrmDevice.EnumerateRenderNodes();
+        if (nodes.IsEmpty)
+        {
+            Assert.Inconclusive("No GPU render node - skipping device-ID negotiation.");
+        }
+
+        // ! A device from the list of render nodes has one.
+        return (nodes[0], GbmAllocator.OpenOrSkip(nodes[0].RenderNodePath!));
+    }
+
+    /// <summary>
+    /// A producer and a consumer on one context, connected however the test says, streamed until
+    /// enough DMA-BUF frames arrived or the budget ran out.
+    /// </summary>
+    private static async Task<Outcome> StreamAsync(
+        string name,
+        GbmAllocator gbm,
+        Action<PipeWireVideoOutput, IDmaBufAllocator> connectOutput,
+        Action<PipeWireVideoCapture, uint> connectCapture,
+        bool explicitSync = false,
+        int wantFrames = 10,
+        TimeSpan? budget = null
+    )
+    {
+        var buffers = new List<GbmAllocator.Buffer>();
+        var handed = new List<DrmDevice?>();
+        int frames = 0,
+            syncFrames = 0;
+        var dmaBufFrames = new Tally();
+        long stamped = 0;
+
+        var memory = new TestAllocator(request =>
+        {
+            lock (handed)
+            {
+                handed.Add(request.Device);
+            }
+
+            if (request.BufferIndex >= PoolCap)
+            {
+                return null;
+            }
+
+            while (buffers.Count <= request.BufferIndex)
+            {
+                buffers.Add(gbm.CreateBgra(Width, Height));
+            }
+
+            GbmAllocator.Buffer b = buffers[request.BufferIndex];
+            return new DmaBufAllocation([new VideoPlane((int)b.Fd, b.Offset, b.Stride, b.Size)]);
+        });
+
+        try
+        {
+            await using var ctx = new PipeWireContext(name, ConsoleTestLoggerFactory.Instance);
+            await ctx.StartAsync();
+
+            await using var output = new PipeWireVideoOutput(
+                ctx,
+                $"{name}-src",
+                Width,
+                Height,
+                [PixelFormat.Bgra],
+                30
+            );
+            output.FillDmaBuf = index =>
+            {
+                if (explicitSync)
+                {
+                    long point = Interlocked.Increment(ref stamped);
+                    output.StampSyncPoints(index, (ulong)point, (ulong)point);
+                }
+
+                return true;
+            };
+            connectOutput(output, memory);
+
+            using var idCts = new CancellationTokenSource(
+                TimeSpan.FromSeconds(10),
+                TimeProvider.System
+            );
+            uint nodeId = await output.WaitForNodeIdAsync(idCts.Token);
+
+            await using var capture = new PipeWireVideoCapture(ctx, $"{name}-sink");
+            capture.FrameReady += (_, frame) =>
+            {
+                Interlocked.Increment(ref frames);
+                if (frame.BufferType == PipeWireBufferType.DmaBuf)
+                {
+                    dmaBufFrames.Increment();
+                }
+
+                if (frame.SyncTimeline is not null)
+                {
+                    Interlocked.Increment(ref syncFrames);
+                }
+            };
+            connectCapture(capture, nodeId);
+
+            _ = await dmaBufFrames
+                .AtLeast(wantFrames)
+                .Within(budget ?? TimeSpan.FromSeconds(10), CancellationToken.None);
+
+            ImmutableArray<DrmDevice?> allocated;
+            lock (handed)
+            {
+                allocated = [.. handed];
+            }
+
+            return new Outcome(
+                Volatile.Read(ref frames),
+                dmaBufFrames.Value,
+                Volatile.Read(ref syncFrames),
+                output.NegotiatedDevice,
+                capture.NegotiatedDevice,
+                allocated
+            );
+        }
+        finally
+        {
+            foreach (GbmAllocator.Buffer b in buffers)
+            {
+                b.Dispose();
+            }
+        }
+    }
+
+    /// <summary>What one run saw.</summary>
+    private sealed record Outcome(
+        int Frames,
+        int DmaBufFrames,
+        int SyncFrames,
+        DrmDevice? OutputDevice,
+        DrmDevice? CaptureDevice,
+        ImmutableArray<DrmDevice?> HandedToAllocator
+    );
 }

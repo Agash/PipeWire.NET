@@ -1,75 +1,47 @@
 namespace PipeWire.NET.Media;
 
-/// <summary>
-/// Where the pointer is, and optionally what it looks like.
-/// </summary>
+/// <summary>The pointer of a screencast, which comes beside the picture.</summary>
 /// <remarks>
-/// A screencast delivers the cursor as metadata rather than painting it into the frame, so a
-/// consumer can draw it at its own rate - or not at all. For a transport that matters twice over:
-/// the cursor moves far more often than the screen changes, and a receiver that renders it locally
-/// gets a pointer that tracks the mouse rather than the frame rate.
-/// <para>
-/// The bitmap is sent only when it changes, so <see cref="Pixels"/> is usually empty even while
-/// the position keeps moving. A consumer is expected to keep the last one it saw.
-/// </para>
+/// It moves more often than the screen changes. Its own picture comes only when it changes, so keep the last one for each
+/// <see cref="Id"/>.
 /// </remarks>
 public readonly ref struct VideoCursor
 {
-    internal VideoCursor(
-        uint id,
-        int x,
-        int y,
-        int hotspotX,
-        int hotspotY,
-        PixelFormat format,
-        uint width,
-        uint height,
-        int stride,
-        ReadOnlySpan<byte> pixels
-    )
+    internal VideoCursor(scoped in VideoCursorInfo info, ReadOnlySpan<byte> pixels)
     {
-        Id = id;
-        X = x;
-        Y = y;
-        HotspotX = hotspotX;
-        HotspotY = hotspotY;
-        Format = format;
-        Width = width;
-        Height = height;
-        Stride = stride;
+        Info = info;
         Pixels = pixels;
     }
 
-    /// <summary>The cursor's id. Changes when the pointer image changes.</summary>
-    public uint Id { get; }
+    /// <summary>Gets which picture the pointer has.</summary>
+    public uint Id => Info.Id;
 
-    /// <summary>Horizontal position on screen.</summary>
-    public int X { get; }
+    /// <summary>Gets where the pointer is, in pixels from the left.</summary>
+    public int X => Info.X;
 
-    /// <summary>Vertical position on screen.</summary>
-    public int Y { get; }
+    /// <summary>Gets where the pointer is, in pixels from the top.</summary>
+    public int Y => Info.Y;
 
-    /// <summary>Horizontal offset of the hotspot within the bitmap.</summary>
-    public int HotspotX { get; }
+    /// <summary>Gets the point of the picture that is at the position, from the left.</summary>
+    public int HotspotX => Info.HotspotX;
 
-    /// <summary>Vertical offset of the hotspot within the bitmap.</summary>
-    public int HotspotY { get; }
+    /// <summary>Gets the point of the picture that is at the position, from the top.</summary>
+    public int HotspotY => Info.HotspotY;
 
-    /// <summary>The bitmap's pixel format, when one is present.</summary>
-    public PixelFormat Format { get; }
+    /// <summary>Gets the pixel format of the picture, <see cref="PixelFormat.Unknown"/> when none came.</summary>
+    public PixelFormat Format => Info.Format;
 
-    /// <summary>Bitmap width in pixels, or 0 when no bitmap came with this frame.</summary>
-    public uint Width { get; }
+    /// <summary>Gets the width of the picture in pixels.</summary>
+    public int Width => Info.Width;
 
-    /// <summary>Bitmap height in pixels, or 0 when no bitmap came with this frame.</summary>
-    public uint Height { get; }
+    /// <summary>Gets the height of the picture in pixels.</summary>
+    public int Height => Info.Height;
 
-    /// <summary>Bytes per row of the bitmap.</summary>
-    public int Stride { get; }
+    /// <summary>Gets the bytes per row of the picture.</summary>
+    public int Stride => Info.Stride;
 
-    /// <summary>
-    /// The bitmap's pixels, empty when this frame carried no new one.
-    /// </summary>
-    /// <remarks>Valid only for the duration of the frame handler, like the frame's own data.</remarks>
+    /// <summary>Gets the pixels of the picture, empty when no new one came. Valid as long as the frame.</summary>
     public ReadOnlySpan<byte> Pixels { get; }
+
+    internal VideoCursorInfo Info { get; }
 }

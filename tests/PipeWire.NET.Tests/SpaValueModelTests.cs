@@ -1,6 +1,5 @@
-using System.Collections.Immutable;
+#pragma warning disable CA1508 // Comparing with null is what is tested.
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
@@ -10,10 +9,10 @@ namespace PipeWire.NET.Tests;
 /// </summary>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed class SpaValueModelTests : PipeWireTestBase
 {
     // ------------------------------------------------------------------ structural equality
-
     [TestMethod]
     public void TwoValuesWithTheSameContents_AreEqualEvenThoughTheirArraysAreNot()
     {
@@ -31,24 +30,24 @@ public sealed class SpaValueModelTests : PipeWireTestBase
             new SpaStruct([new SpaInt(1), new SpaString("x")])
         );
         Assert.AreEqual(
-            new SpaChoice(SpaChoiceType.Enum, SpaType.Id, [new SpaId(7)]),
-            new SpaChoice(SpaChoiceType.Enum, SpaType.Id, [new SpaId(7)])
+            new SpaChoice(SpaChoiceType.Enum, SpaType.Id, [new SpaId(SpaIdValue.FromRaw(7))]),
+            new SpaChoice(SpaChoiceType.Enum, SpaType.Id, [new SpaId(SpaIdValue.FromRaw(7))])
         );
         Assert.AreEqual(
-            new SpaSequence(1, [new SpaControl(0, 2, new SpaFloat(0.5f))]),
-            new SpaSequence(1, [new SpaControl(0, 2, new SpaFloat(0.5f))])
+            new SpaSequence(1, [new SpaControl(0, SpaControlType.Properties, new SpaFloat(0.5f))]),
+            new SpaSequence(1, [new SpaControl(0, SpaControlType.Properties, new SpaFloat(0.5f))])
         );
         Assert.AreEqual(new SpaUnknown((SpaType)999, [4, 5]), new SpaUnknown((SpaType)999, [4, 5]));
         Assert.AreEqual(
             new SpaObject(
                 SpaType.ObjectProps,
                 SpaParamType.Props,
-                [new SpaPodProperty(1, 0, new SpaFloat(1f))]
+                [new SpaPodProperty(SpaKey.FromRaw(1), SpaPodPropFlags.None, new SpaFloat(1f))]
             ),
             new SpaObject(
                 SpaType.ObjectProps,
                 SpaParamType.Props,
-                [new SpaPodProperty(1, 0, new SpaFloat(1f))]
+                [new SpaPodProperty(SpaKey.FromRaw(1), SpaPodPropFlags.None, new SpaFloat(1f))]
             )
         );
     }
@@ -83,7 +82,7 @@ public sealed class SpaValueModelTests : PipeWireTestBase
         // anything else.
         Assert.AreNotEqual(
             new SpaArray(SpaType.Int, [new SpaInt(1)]),
-            new SpaArray(SpaType.Id, [new SpaId(1)])
+            new SpaArray(SpaType.Id, [new SpaId(SpaIdValue.FromRaw(1))])
         );
 
         // Same three values, different kind: the kind is what says how to read the positions, so
@@ -106,7 +105,7 @@ public sealed class SpaValueModelTests : PipeWireTestBase
             new SpaObject(SpaType.ObjectProps, SpaParamType.Format, [])
         );
 
-        Assert.AreNotEqual(new SpaUnknown((SpaType)1, [1]), new SpaUnknown((SpaType)2, [1]));
+        Assert.AreNotEqual(new SpaUnknown(SpaType.None, [1]), new SpaUnknown(SpaType.Bool, [1]));
         Assert.AreNotEqual(new SpaSequence(1, []), new SpaSequence(2, []));
     }
 
@@ -141,13 +140,12 @@ public sealed class SpaValueModelTests : PipeWireTestBase
     {
         var bytes = new SpaBytes([1]);
 
-        Assert.IsFalse(bytes.Equals(null));
+        Assert.IsFalse(bytes.Equals(other: null));
         Assert.AreNotEqual<SpaValue>(bytes, new SpaBitmap([1]));
-        Assert.AreNotEqual<SpaValue>(new SpaInt(1), new SpaId(1));
+        Assert.AreNotEqual<SpaValue>(new SpaInt(1), new SpaId(SpaIdValue.FromRaw(1)));
     }
 
     // ------------------------------------------------------------------ the pod types nothing sends
-
     [TestMethod]
     public void TheRarerPodTypes_StillRoundTrip()
     {
@@ -159,8 +157,8 @@ public sealed class SpaValueModelTests : PipeWireTestBase
             new SpaSequence(
                 1,
                 [
-                    new SpaControl(0, 2, new SpaFloat(0.5f)),
-                    new SpaControl(480, 2, new SpaFloat(1.0f)),
+                    new SpaControl(0, SpaControlType.Properties, new SpaFloat(0.5f)),
+                    new SpaControl(480, SpaControlType.Properties, new SpaFloat(1.0f)),
                 ]
             ),
             new SpaNestedPod(new SpaInt(42)),
@@ -185,7 +183,7 @@ public sealed class SpaValueModelTests : PipeWireTestBase
         var pointer = new SpaPointer(SpaType.PointerBuffer, 0xDEADBEEF);
 
         Assert.IsTrue(SpaPod.TryParse(SpaPod.ToBytes(pointer), out SpaValue? read));
-        var parsed = (SpaPointer)read!;
+        SpaPointer parsed = Assert.IsInstanceOfType<SpaPointer>(read);
         Assert.AreEqual(SpaType.PointerBuffer, parsed.PointerType);
         Assert.AreEqual(0xDEADBEEFul, parsed.Address);
     }
@@ -212,7 +210,7 @@ public sealed class SpaValueModelTests : PipeWireTestBase
     public void EveryValueReportsItsOwnPodType()
     {
         Assert.AreEqual(SpaType.None, SpaNone.Instance.Type);
-        Assert.AreEqual(SpaType.Bool, new SpaBool(true).Type);
+        Assert.AreEqual(SpaType.Bool, new SpaBool(Value: true).Type);
         Assert.AreEqual(SpaType.Bitmap, new SpaBitmap([]).Type);
         Assert.AreEqual(SpaType.Sequence, new SpaSequence(0, []).Type);
         Assert.AreEqual(SpaType.Pointer, new SpaPointer(SpaType.None, 0).Type);
@@ -225,34 +223,33 @@ public sealed class SpaValueModelTests : PipeWireTestBase
     }
 
     // ------------------------------------------------------------------ the typed key and id wrappers
-
     [TestMethod]
     public void AKeyConvertsFromEveryEnumThatCanNameOne()
     {
         // The point of SpaKey: which enum a property key comes from depends on the object it is in,
         // so no single enum can type the parameter. Each of these must reach the same numeric key.
-        AssertKey(SpaFormat.VideoSize, (uint)SpaFormat.VideoSize);
-        AssertKey(SpaProp.ChannelVolumes, (uint)SpaProp.ChannelVolumes);
-        AssertKey(SpaPropInfo.Type, (uint)SpaPropInfo.Type);
-        AssertKey(SpaParamBuffers.Size, (uint)SpaParamBuffers.Size);
-        AssertKey(SpaParamMeta.Type, (uint)SpaParamMeta.Type);
-        AssertKey(SpaParamRoute.Index, (uint)SpaParamRoute.Index);
-        AssertKey(SpaParamProfile.Name, (uint)SpaParamProfile.Name);
-        AssertKey(SpaParamLatency.MinRate, (uint)SpaParamLatency.MinRate);
+        AssertKey(SpaFormat.VideoSize, SpaFormat.VideoSize);
+        AssertKey(SpaProp.ChannelVolumes, SpaProp.ChannelVolumes);
+        AssertKey(SpaPropInfo.Type, SpaPropInfo.Type);
+        AssertKey(SpaParamBuffers.Size, SpaParamBuffers.Size);
+        AssertKey(SpaParamMeta.Type, SpaParamMeta.Type);
+        AssertKey(SpaParamRoute.Index, SpaParamRoute.Index);
+        AssertKey(SpaParamProfile.Name, SpaParamProfile.Name);
+        AssertKey(SpaParamLatency.MinRate, SpaParamLatency.MinRate);
 
-        static void AssertKey(SpaKey key, uint expected) => Assert.AreEqual(expected, key.Value);
+        static void AssertKey<TEnum>(SpaKey key, TEnum expected)
+            where TEnum : unmanaged, Enum => Assert.AreEqual(expected, key.As<TEnum>());
     }
 
     [TestMethod]
     public void KeysCompareAgainstTheEnumTheyCameFrom_WithoutACast()
     {
         // The reader hands back a SpaKey; comparing it to the enum a caller means is the whole
-        // reason it converts implicitly in both directions.
+        // reason every enum converts to it.
         SpaKey key = SpaFormat.VideoFormat;
 
         Assert.IsTrue(key == SpaFormat.VideoFormat);
         Assert.IsFalse(key == SpaFormat.VideoSize);
-        Assert.AreEqual((uint)SpaFormat.VideoFormat, (uint)key);
         Assert.AreEqual(SpaFormat.VideoFormat, key.As<SpaFormat>());
     }
 
@@ -281,7 +278,7 @@ public sealed class SpaValueModelTests : PipeWireTestBase
     {
         // A newer daemon can send a member this version predates. That must not throw - it is a
         // newer PipeWire, not a corrupt one - and it must not silently equal a real member either.
-        SpaIdValue unknown = SpaIdValue.FromRaw(0x7FFF_0001);
+        var unknown = SpaIdValue.FromRaw(0x7FFF_0001);
 
         SpaVideoFormat read = unknown.As<SpaVideoFormat>();
         Assert.AreEqual(0x7FFF_0001u, (uint)read);
@@ -305,22 +302,22 @@ public sealed class SpaValueModelTests : PipeWireTestBase
             SpaType.ObjectProps,
             SpaParamType.Props,
             [
-                new SpaPodProperty((uint)SpaProp.Volume, 0, new SpaFloat(0.5f)),
+                new SpaPodProperty(SpaProp.Volume, SpaPodPropFlags.None, new SpaFloat(0.5f)),
                 new SpaPodProperty(
-                    (uint)SpaProp.Mute,
+                    SpaProp.Mute,
                     SpaPodPropFlags.Readonly,
-                    new SpaBool(false)
+                    new SpaBool(Value: false)
                 ),
             ]
         );
 
         Assert.AreEqual(new SpaFloat(0.5f), props[SpaProp.Volume]);
+        // ! The object was built with this property.
         Assert.AreEqual(SpaPodPropFlags.Readonly, props.Find(SpaProp.Mute)!.Flags);
-        Assert.IsNull(props[SpaProp.LatencyOffsetNsec]);
+        Assert.IsNull(props[SpaProp.LatencyOffsetNanoseconds]);
     }
 
     // ------------------------------------------------------------------ choice arity
-
     [TestMethod]
     public void ARangeChoiceWithoutItsThreeValues_IsRefused()
     {
@@ -331,7 +328,7 @@ public sealed class SpaValueModelTests : PipeWireTestBase
             _ = new SpaChoice(SpaChoiceType.Range, SpaType.Int, [new SpaInt(1), new SpaInt(0)])
         );
 
-        StringAssert.Contains(e.Message, "exactly 3");
+        Assert.Contains("exactly 3", e.Message);
     }
 
     [TestMethod]

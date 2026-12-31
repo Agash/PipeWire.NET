@@ -1,87 +1,65 @@
 namespace PipeWire.NET.Interop;
 
 /// <summary>
-/// Invokes subscriber delegates so that one that throws cannot take the others with it.
+/// Raises events from the PipeWire loop thread, so that a handler that throws neither ends the process nor keeps the
+/// others from being called.
 /// </summary>
 /// <remarks>
-/// Events are raised from the PipeWire loop thread, inside a native callback frame. An exception
-/// leaving that frame aborts the process rather than unwinding, and one handler throwing must not
-/// stop the rest from being told.
+/// The loop thread is inside a native callback, and an exception that leaves one aborts the process.
 /// </remarks>
 internal static class SafeCallback
 {
-    /// <summary>Invokes each subscriber, reporting any that throws to <paramref name="onFault"/>.</summary>
-    /// <param name="handlers">The event's delegate, or null when nothing is subscribed.</param>
-    /// <param name="invoke">Calls one subscriber.</param>
-    /// <param name="onFault">Records a subscriber that threw. Must not throw itself.</param>
-    internal static void Raise<TDelegate>(
-        TDelegate? handlers,
-        Action<TDelegate> invoke,
-        Action<Exception> onFault
-    )
-        where TDelegate : Delegate
+    /// <summary>Calls each handler of an event without arguments.</summary>
+    /// <param name="handlers">The event, or null when nobody listens.</param>
+    /// <param name="sender">The object that raises it.</param>
+    /// <param name="onFault">Records what a handler threw. Must not throw itself.</param>
+    internal static void Raise(EventHandler? handlers, object sender, Action<Exception> onFault)
     {
         if (handlers is null)
             return;
 
-        foreach (Delegate handler in handlers.GetInvocationList())
+        foreach (EventHandler handler in Delegate.EnumerateInvocationList(handlers))
         {
             try
             {
-                invoke((TDelegate)handler);
+                handler(sender, EventArgs.Empty);
             }
-            catch (Exception ex)
+#pragma warning disable CA1031 // An exception that leaves a native callback ends the process; the caller records it.
+            catch (Exception exception)
+#pragma warning restore CA1031
             {
-                // The reporter runs on the same native frame, so it has the same obligation.
-                try
-                {
-                    onFault(ex);
-                }
-                catch (Exception)
-                { /* Deliberately not logged: nothing left that could report it. */
-                }
+                onFault(exception);
             }
         }
     }
 
-    /// <summary>The same, with the event's arguments passed rather than captured.</summary>
-    /// <typeparam name="TDelegate">The event's delegate type.</typeparam>
-    /// <typeparam name="TState">What the invocation needs, passed through untouched.</typeparam>
-    /// <param name="handlers">The event's delegate, or null when nothing is subscribed.</param>
-    /// <param name="state">Handed to <paramref name="invoke"/> and <paramref name="onFault"/>.</param>
-    /// <param name="invoke">Calls one subscriber. Pass a static lambda.</param>
-    /// <param name="onFault">Records a subscriber that threw. Must not throw itself.</param>
-    /// <remarks>
-    /// The overload above closes over whatever the caller's lambdas reference, which is two
-    /// allocations on every raise. These run on the loop thread, so the state form exists for the
-    /// paths that fire per graph change or per processing cycle rather than per user action.
-    /// </remarks>
-    internal static void Raise<TDelegate, TState>(
-        TDelegate? handlers,
-        TState state,
-        Action<TDelegate, TState> invoke,
-        Action<TState, Exception> onFault
+    /// <summary>Calls each handler of an event.</summary>
+    /// <typeparam name="T">What the event carries.</typeparam>
+    /// <param name="handlers">The event, or null when nobody listens.</param>
+    /// <param name="sender">The object that raises it.</param>
+    /// <param name="value">What the event carries.</param>
+    /// <param name="onFault">Records what a handler threw. Must not throw itself.</param>
+    internal static void Raise<T>(
+        EventHandler<T>? handlers,
+        object sender,
+        T value,
+        Action<Exception> onFault
     )
-        where TDelegate : Delegate
     {
         if (handlers is null)
             return;
 
-        foreach (Delegate handler in handlers.GetInvocationList())
+        foreach (EventHandler<T> handler in Delegate.EnumerateInvocationList(handlers))
         {
             try
             {
-                invoke((TDelegate)handler, state);
+                handler(sender, value);
             }
-            catch (Exception ex)
+#pragma warning disable CA1031 // An exception that leaves a native callback ends the process; the caller records it.
+            catch (Exception exception)
+#pragma warning restore CA1031
             {
-                try
-                {
-                    onFault(state, ex);
-                }
-                catch (Exception)
-                { /* Deliberately not logged: nothing left that could report it. */
-                }
+                onFault(exception);
             }
         }
     }

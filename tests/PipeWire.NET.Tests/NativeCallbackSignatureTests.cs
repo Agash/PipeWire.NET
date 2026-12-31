@@ -1,7 +1,7 @@
+#pragma warning disable RS0030 // The rule holds for every type of the assembly, including ones added later.
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace PipeWire.NET.Tests;
 
@@ -11,7 +11,7 @@ namespace PipeWire.NET.Tests;
 /// <remarks>
 /// <para>
 /// An <see cref="UnmanagedCallersOnlyAttribute"/> method must have a blittable signature, and whether
-/// C's <c>bool</c> is blittable depends on the assembly: only under
+/// C's <see langword="bool"/> is blittable depends on the assembly: only under
 /// <see cref="DisableRuntimeMarshallingAttribute"/>. A method that breaks the rule compiles, and the
 /// runtime refuses it only when native code calls it - before its body runs, so its own try/catch
 /// cannot help. The exception then unwinds through the native frame that called it, skipping that
@@ -29,7 +29,7 @@ namespace PipeWire.NET.Tests;
 [TestClass]
 public sealed class NativeCallbackSignatureTests
 {
-    private static readonly Assembly[] Shipped =
+    private static readonly Assembly[] _shipped =
     [
         typeof(Graph.PipeWireRegistry).Assembly,
         typeof(Media.PipeWireAudioCapture).Assembly,
@@ -38,7 +38,7 @@ public sealed class NativeCallbackSignatureTests
     [TestMethod]
     public void EveryShippedAssembly_DisablesRuntimeMarshalling()
     {
-        foreach (Assembly assembly in Shipped)
+        foreach (Assembly assembly in _shipped)
         {
             Assert.IsNotNull(
                 assembly.GetCustomAttribute<DisableRuntimeMarshallingAttribute>(),
@@ -53,10 +53,9 @@ public sealed class NativeCallbackSignatureTests
     {
         var offenders = new List<string>();
 
-        foreach (Assembly assembly in Shipped)
+        foreach (Assembly assembly in _shipped)
         {
-            bool relaxed =
-                assembly.GetCustomAttribute<DisableRuntimeMarshallingAttribute>() is not null;
+            bool relaxed = assembly.IsDefined(typeof(DisableRuntimeMarshallingAttribute));
 
             foreach (Type type in assembly.GetTypes())
             {
@@ -69,8 +68,10 @@ public sealed class NativeCallbackSignatureTests
                     )
                 )
                 {
-                    if (method.GetCustomAttribute<UnmanagedCallersOnlyAttribute>() is null)
+                    if (!method.IsDefined(typeof(UnmanagedCallersOnlyAttribute)))
+                    {
                         continue;
+                    }
 
                     IEnumerable<Type> types = method
                         .GetParameters()
@@ -79,15 +80,16 @@ public sealed class NativeCallbackSignatureTests
                     foreach (Type t in types)
                     {
                         if (!Acceptable(t, relaxed))
+                        {
                             offenders.Add($"{type.FullName}.{method.Name}: {t.Name}");
+                        }
                     }
                 }
             }
         }
 
-        Assert.AreEqual(
-            0,
-            offenders.Count,
+        Assert.IsEmpty(
+            offenders,
             "these native callbacks would be refused when called, unwinding through the native frame "
                 + "that called them:\n"
                 + string.Join("\n", offenders)
@@ -97,13 +99,25 @@ public sealed class NativeCallbackSignatureTests
     private static bool Acceptable(Type t, bool relaxed)
     {
         if (t == typeof(void) || t.IsPointer || t.IsFunctionPointer || t.IsUnmanagedFunctionPointer)
+        {
             return true;
+        }
+
         if (t == typeof(bool) || t == typeof(char))
+        {
             return relaxed;
+        }
+
         if (t.IsPrimitive || t.IsEnum)
+        {
             return true;
+        }
+
         if (t.IsValueType)
+        {
             return IsUnmanagedStruct(t);
+        }
+
         return false;
     }
 

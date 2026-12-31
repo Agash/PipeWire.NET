@@ -1,7 +1,9 @@
+#pragma warning disable CA2025 // The tasks have ended before anything they use is disposed.
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
+#pragma warning disable RS0030 // Every exception type is constructed the way a caller may, whichever types there are.
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Microsoft.Win32.SafeHandles;
 using PipeWire.NET.Interop;
 using PipeWire.NET.Media;
@@ -14,14 +16,17 @@ namespace PipeWire.NET.Tests;
 /// </summary>
 [TestClass]
 [SupportedOSPlatform("linux")]
+[OSCondition(OperatingSystems.Linux)]
 public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
 {
+    private const int FGetFd = 1;
+    private const int FdCloexec = 1;
+
     /// <summary>
     /// The duplicate must not survive an exec. Checked against the kernel rather than against the
     /// flag we passed, because the flag being wrong is the failure.
     /// </summary>
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     public void ADuplicatedPlaneDescriptor_CarriesCloseOnExec()
     {
         string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -29,60 +34,30 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
         try
         {
             using SafeFileHandle file = File.OpenHandle(path);
-            var plane = new VideoPlane(file.DangerousGetHandle(), Offset: 0, Stride: 4, Size: 1);
-
-            using SafeDescriptorHandle copy = plane.DuplicateFd();
-
-            int flags = Fcntl(copy.Descriptor, FGetFd);
-            Assert.IsTrue(flags >= 0, "F_GETFD failed on the duplicate");
-            Assert.AreEqual(
-                FdCloexec,
-                flags & FdCloexec,
-                "the duplicate would be inherited across exec"
+            var plane = new VideoPlane(
+                (int)file.DangerousGetHandle(),
+                Offset: 0,
+                Stride: 4,
+                Size: 1
             );
+
+            using SafeFileHandle copy = plane.DuplicateFd();
+
+            unsafe
+            {
+                int flags = Fcntl((int)copy.DangerousGetHandle(), FGetFd);
+                Assert.IsGreaterThanOrEqualTo(0, flags, "F_GETFD failed on the duplicate");
+                Assert.AreEqual(
+                    FdCloexec,
+                    flags & FdCloexec,
+                    "the duplicate would be inherited across exec"
+                );
+            }
         }
         finally
         {
             File.Delete(path);
         }
-    }
-
-    [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
-    public void ADescriptorHandle_ClosesWhatItOwnsAndRefusesToHandOutAClosedOne()
-    {
-        string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
-        File.WriteAllText(path, "x");
-        try
-        {
-            using SafeFileHandle file = File.OpenHandle(path);
-            SafeDescriptorHandle owned = new VideoPlane(
-                file.DangerousGetHandle(),
-                0,
-                4,
-                1
-            ).DuplicateFd();
-            int raw = owned.Descriptor;
-
-            Assert.IsTrue(Fcntl(raw, FGetFd) >= 0, "the duplicate is not open");
-            owned.Dispose();
-
-            Assert.IsTrue(owned.IsClosed);
-            Assert.ThrowsExactly<ObjectDisposedException>(() => _ = owned.Descriptor);
-        }
-        finally
-        {
-            File.Delete(path);
-        }
-    }
-
-    [TestMethod]
-    public void ADescriptorHandleOverNothing_IsInvalidAndSafeToDispose()
-    {
-        using var none = new SafeDescriptorHandle();
-
-        Assert.IsTrue(none.IsInvalid);
-        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = none.Descriptor);
     }
 
     [TestMethod]
@@ -97,10 +72,12 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
         ];
 
         foreach (PipeWireException e in all)
+        {
             Assert.IsInstanceOfType<PipeWireException>(
                 e,
                 $"{e.GetType().Name} is outside the hierarchy"
             );
+        }
 
         Assert.IsInstanceOfType<PipeWireConnectionException>(all[0]);
         Assert.IsInstanceOfType<PipeWireConnectionException>(all[1]);
@@ -121,12 +98,12 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
 
         Assert.AreEqual("create", refused.Operation);
         Assert.AreEqual(-13, refused.Result);
-        Assert.AreEqual((uint)7, refused.ObjectId);
+        Assert.AreEqual(7u, refused.ObjectId);
         Assert.AreEqual("no permission", refused.DaemonMessage);
         Assert.IsTrue(refused.IsPermissionDenied);
-        StringAssert.Contains(refused.Message, "EACCES");
-        StringAssert.Contains(refused.Message, "object 7");
-        StringAssert.Contains(refused.Message, "no permission");
+        Assert.Contains("EACCES", refused.Message);
+        Assert.Contains("object 7", refused.Message);
+        Assert.Contains("no permission", refused.Message);
 
         var closed = new PipeWireConnectionClosedException("request", -32, 0, "connection error");
         Assert.IsTrue(closed.IsDisconnected);
@@ -136,7 +113,7 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
         Assert.AreEqual(-12, local.Result);
         Assert.IsNull(local.ObjectId);
         Assert.IsNull(local.DaemonMessage);
-        StringAssert.Contains(local.Message, "ENOMEM");
+        Assert.Contains("ENOMEM", local.Message);
     }
 
     /// <summary>
@@ -160,13 +137,16 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
                 ]
         )
         {
+            // ! Only Nullable<T> gives null.
             var bare = (PipeWireException)Activator.CreateInstance(type)!;
             Assert.AreEqual("unknown", bare.Operation, type.Name);
 
+            // ! Only Nullable<T> gives null.
             var described = (PipeWireException)Activator.CreateInstance(type, "boom")!;
             Assert.AreEqual("boom", described.Message, type.Name);
             Assert.AreEqual("unknown", described.Operation, type.Name);
 
+            // ! Only Nullable<T> gives null.
             var wrapped = (PipeWireException)Activator.CreateInstance(type, "boom", inner)!;
             Assert.AreSame(inner, wrapped.InnerException, type.Name);
         }
@@ -174,7 +154,6 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
 
     /// <summary>A borrowed handle is held for the whole call, not just until the first await.</summary>
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     public async Task BorrowAsync_HoldsTheHandleUntilTheWorkCompletes()
     {
         using var listening = new Socket(
@@ -191,7 +170,10 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
         {
             Assert.AreEqual(first, second);
             await released.Task.ConfigureAwait(false);
-            openDuringAwait = Fcntl(first, FGetFd) >= 0;
+            unsafe
+            {
+                openDuringAwait = Fcntl(first, FGetFd) >= 0;
+            }
         });
 
         released.SetResult();
@@ -201,7 +183,6 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
     }
 
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux)]
     public void Borrow_ReturnsWhatTheWorkProducedAndReleasesAfterwards()
     {
         using var socket = new Socket(
@@ -216,9 +197,6 @@ public sealed partial class DescriptorAndExceptionTests : PipeWireTestBase
         Assert.IsFalse(socket.SafeHandle.IsClosed, "the borrow must not close what it borrowed");
     }
 
-    private const int FGetFd = 1;
-    private const int FdCloexec = 1;
-
     [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
-    private static partial int Fcntl(int fd, int cmd);
+    private static unsafe partial int Fcntl(int fd, int cmd);
 }

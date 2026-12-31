@@ -1,147 +1,141 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
+using Microsoft.Win32.SafeHandles;
 
 namespace PipeWire.NET.Interop;
 
-/// <summary>
-/// Owns the <c>pw_core</c> connection.
-/// </summary>
+/// <summary>Owns the <c>pw_core</c> connection.</summary>
 /// <remarks>
-/// <para>
-/// Sits between the loop and the proxies in the ownership chain, because that is the real native
-/// dependency: a proxy belongs to a core, and a core runs on a loop.
-/// </para>
-/// <para>
-/// Disconnecting a core walks every proxy still registered against it, logs
-/// <c>leaked proxy</c> and abandons it - the memory is never freed and the server-side object is
-/// never properly destroyed. It is not a use-after-free, because <c>destroy_proxy</c> sets
-/// <c>p-&gt;core = NULL</c> and every dereference guards on it, but it does leak. Holding a
-/// reference from each proxy defers the disconnect until they have all gone, so each is destroyed
-/// through its own handle first and the core has nothing left to abandon.
-/// </para>
+/// Every proxy holds a reference on it: disconnecting abandons the proxies that are still there, with a <c>leaked proxy</c>
+/// in the log and their memory never freed. The listeners go first, because their hooks are linked into the memory
+/// disconnecting frees.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-internal sealed unsafe class PipeWireCoreHandle : SafeHandle
+internal sealed class PipeWireCoreHandle : PipeWireObjectHandle
 {
-    private readonly PipeWireLoopHandle _loop;
-    private readonly PipeWireContextHandle _context;
-    private bool _loopReferenced;
-    private bool _contextReferenced;
-
-    internal PipeWireCoreHandle(
-        pw_core* core,
+    // SAFETY: the handle keeps the native object, and its memory for listeners, until it is destroyed under the
+    // loop's lock.
+    private unsafe PipeWireCoreHandle(
+        pw_core* native,
         PipeWireLoopHandle loop,
         PipeWireContextHandle context
     )
-        : base((IntPtr)core, ownsHandle: true)
-    {
-        ArgumentNullException.ThrowIfNull(loop);
-        ArgumentNullException.ThrowIfNull(context);
+        : base((nint)native, loop, context) { }
 
-        // pw_context_destroy disconnects every core it owns, so the context has to outlive us.
-        // Rolled back explicitly: if the second reference throws, the first is already taken and
-        // the constructor never completes, so nothing would ever release it.
-        _loop = loop;
-        _context = context;
-        try
+    /// <safety>
+    /// The pointer is valid while the handle is: the caller holds the loop's lock, or is on the loop.
+    /// </safety>
+    internal unsafe pw_core* Core => (pw_core*)handle;
+
+    /// <summary>Connects to a daemon, or makes this process its own.</summary>
+    /// <param name="context">The context, with its modules loaded.</param>
+    /// <param name="loop">Its loop.</param>
+    /// <param name="name">What the client calls itself.</param>
+    /// <param name="inProcess">Whether the graph is this process's own.</param>
+    /// <param name="socket">A socket that is connected to the daemon, borrowed, or null for the daemon of the session.</param>
+    /// <exception cref="PipeWireConnectFailedException">There is no daemon, or it refused.</exception>
+    internal static PipeWireCoreHandle Connect(
+        PipeWireContextHandle context,
+        PipeWireLoopHandle loop,
+        string name,
+        bool inProcess,
+        SafeHandle? socket
+    )
+    {
+        // A copy, because the connection closes the descriptor it runs over.
+        using SafeFileHandle? duplicate = socket is null
+            ? null
+            : FdInterop.Borrow(socket, FdInterop.DuplicateWithCloseOnExec);
+        unsafe
         {
-            loop.DangerousAddRef(ref _loopReferenced);
-            context.DangerousAddRef(ref _contextReferenced);
+            Native.pw_thread_loop_lock(loop.Loop);
+            try
+            {
+                // The connection takes the properties, on failure too.
+                pw_properties* properties = NativeDictionary.CopyToProperties([
+                    new(PipeWireKeys.AppName, name),
+                ]);
+                pw_core* core;
+                if (duplicate is not null)
+                {
+                    core = Native.pw_context_connect_fd(
+                        context.Context,
+                        (int)duplicate.DangerousGetHandle(),
+                        properties,
+                        user_data_size: 0
+                    );
+                }
+                else if (inProcess)
+                {
+                    core = Native.pw_context_connect_self(
+                        context.Context,
+                        properties,
+                        user_data_size: 0
+                    );
+                }
+                else
+                {
+                    core = Native.pw_context_connect(
+                        context.Context,
+                        properties,
+                        user_data_size: 0
+                    );
+                }
+
+                int error = Marshal.GetLastSystemError();
+                if (core is null)
+                {
+                    throw new PipeWireConnectFailedException(
+                        duplicate is null ? "pw_context_connect" : "pw_context_connect_fd",
+                        -error,
+                        objectId: null,
+                        duplicate is null
+                            ? "is the PipeWire daemon running (pipewire.service, wireplumber.service)?"
+                            : "the descriptor has to be a socket that is connected to a PipeWire daemon."
+                    );
+                }
+
+                // The connection's from here on.
+                duplicate?.SetHandleAsInvalid();
+                return new PipeWireCoreHandle(core, loop, context);
+            }
+            finally
+            {
+                loop.Unlock();
+            }
         }
-        catch
+    }
+
+    /// <summary>Closes the socket to the daemon, whatever still holds the connection's memory.</summary>
+    /// <remarks>
+    /// A stream or proxy the application has not disposed keeps the connection object, but the loop that would answer the
+    /// daemon has stopped. With the socket open the daemon would keep the client and its nodes in the graph, and the
+    /// session manager, which waits for a node to answer when it configures it, would wait for the rest of its life.
+    /// </remarks>
+    /// <param name="loop">The loop.</param>
+    internal void HangUp(PipeWireLoopHandle loop)
+    {
+        unsafe
         {
-            if (_contextReferenced)
+            // Takes the descriptor out of the connection, which disconnects it and leaves its objects valid.
+            Native.pw_thread_loop_lock(loop.Loop);
+            int socket = Native.pw_core_steal_fd(Core);
+            loop.Unlock();
+            if (socket >= 0)
             {
-                context.DangerousRelease();
-                _contextReferenced = false;
+                _ = NativeLibc.close(socket);
             }
-            if (_loopReferenced)
-            {
-                loop.DangerousRelease();
-                _loopReferenced = false;
-            }
-            throw;
         }
     }
 
     /// <inheritdoc/>
-    public override bool IsInvalid => handle == IntPtr.Zero;
-
-    internal pw_core* Core => (pw_core*)handle;
-
-    // Set by deterministic disposal before the base runs. The finalizer must never block on the
-    // loop mutex, so only a deterministic release destroys inline; an abandoned handle goes to
-    // the reaper, which owns every reference from there and waits whatever the loop needs.
-    private bool _deterministic;
-    private bool _enqueued;
-
-    protected override void Dispose(bool disposing)
+    private protected override void Destroy()
     {
-        if (disposing)
-            _deterministic = true;
-        base.Dispose(disposing);
-    }
-
-    /// <inheritdoc/>
-    protected override bool ReleaseHandle()
-    {
-        if (!_deterministic && !_enqueued && NeedsLoop(out nint loop))
+        unsafe
         {
-            _enqueued = true;
-            NativeReaper.Enqueue(this, loop, ReleaseHandle);
-            return true;
+            RemoveListeners();
+            _ = Native.pw_core_disconnect(Core);
         }
-
-        return ReleaseCore();
-    }
-
-    private bool NeedsLoop(out nint loop)
-    {
-        loop = 0;
-        if (handle == IntPtr.Zero || !_loopReferenced || _loop.IsInvalid)
-            return false;
-        loop = (nint)_loop.Loop;
-        return loop != 0;
-    }
-
-    private bool ReleaseCore()
-    {
-        var core = (pw_core*)handle;
-        handle = IntPtr.Zero;
-
-        try
-        {
-            // Disconnecting talks to the daemon and touches loop-owned state, so it runs under the
-            // loop lock like every other core operation.
-            if (core is not null && _loopReferenced && !_loop.IsInvalid)
-            {
-                pw_thread_loop* loop = _loop.Loop;
-                Native.pw_thread_loop_lock(loop);
-                try
-                {
-                    Native.pw_core_disconnect(core);
-                }
-                finally
-                {
-                    _loop.Unlock(loop);
-                }
-            }
-        }
-        finally
-        {
-            if (_contextReferenced)
-            {
-                _context.DangerousRelease();
-                _contextReferenced = false;
-            }
-            if (_loopReferenced)
-            {
-                _loop.DangerousRelease();
-                _loopReferenced = false;
-            }
-        }
-        return true;
     }
 }

@@ -1,10 +1,10 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -23,217 +23,192 @@ namespace PipeWire.NET.Graph;
 /// </para>
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWireDeviceProxy : PipeWireParameterObject
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed class PipeWireDeviceProxy : PipeWireParameterProxy
 {
-    private readonly ILogger _logger;
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
+    internal PipeWireDeviceProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger) { }
 
-    private PipeWireDeviceProxy(PipeWireContext ctx, uint id, ILogger logger)
-        : base(ctx, id) => _logger = logger;
+    private protected override string InterfaceType => PipeWireInterfaces.Device;
 
-    internal static unsafe PipeWireDeviceProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version,
-        ILogger logger,
-        Action<uint, PipeWireProperties>? propertiesObserved = null
-    )
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_DEVICE;
+
+    private protected override int EventsSize
     {
-        // The observer is in place before the proxy is bound: the first info after a bind is the
-        // only one that carries the object's properties (later ones set no PROPS in their change
-        // mask, so their dictionary arrives empty), and it can arrive the moment the bind is sent.
-        // Assigned after Bind returned, a fast daemon's first info found no observer and the
-        // properties never reached the registry.
-        var control = new PipeWireDeviceProxy(ctx, id, logger)
+        get
         {
-            PropertiesObserved = propertiesObserved,
-        };
-        control.Attach(
-            BoundProxy.Bind(
-                ctx,
-                registry,
-                id,
-                PipeWireKeys.PW_TYPE_INTERFACE_Device,
-                version,
-                NativeConstants.PW_VERSION_DEVICE,
-                sizeof(pw_device_events),
-                events =>
-                {
-                    var table = (pw_device_events*)events;
-                    table->version = NativeConstants.PW_VERSION_DEVICE_EVENTS;
-                    table->info = &OnInfoCallback;
-                    table->param = &OnParamCallback;
-                },
-                static (proxy, hook, events, data) =>
-                    Native.pw_device_add_listener(
-                        (pw_device*)proxy,
-                        (spa_hook*)hook,
-                        (pw_device_events*)events,
-                        (void*)data
-                    ),
-                control
-            )
-        );
-
-        return control;
+            unsafe
+            {
+                return sizeof(pw_device_events);
+            }
+        }
     }
 
-    /// <summary>Every profile this device offers, such as the configurations of a sound card.</summary>
+    private protected override unsafe void FillEvents(void* events)
+    {
+        unsafe
+        {
+            var table = (pw_device_events*)events;
+            table->version = NativeConstants.PW_VERSION_DEVICE_EVENTS;
+            table->info = &OnInfoCallback;
+            table->param = &OnParamCallback;
+        }
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
+    )
+    {
+        unsafe
+        {
+            return Native.pw_device_add_listener(
+                (pw_device*)proxy,
+                hook,
+                (pw_device_events*)events,
+                data
+            );
+        }
+    }
+
+    /// <summary>Every profile the device offers.</summary>
     /// <param name="cancellationToken">Abandons the wait.</param>
-    public Task<ImmutableArray<SpaObject>> EnumerateProfilesAsync(
+    public async Task<ImmutableArray<PipeWireProfile>> EnumerateProfilesAsync(
         CancellationToken cancellationToken = default
-    ) => EnumerateParametersAsync(SpaParamType.EnumProfile, cancellationToken: cancellationToken);
+    )
+    {
+        ImmutableArray<SpaObject> offered = await EnumerateParametersAsync(
+                SpaParamType.EnumProfile,
+                cancellationToken: cancellationToken
+            )
+            .ConfigureAwait(false);
+        return [.. offered.Select(PipeWireProfile.From).OfType<PipeWireProfile>()];
+    }
 
-    /// <summary>The profile the device is currently using, or <see langword="null"/> if it has none.</summary>
+    /// <summary>The profile the device uses, or <see langword="null"/> if it has none.</summary>
     /// <param name="cancellationToken">Abandons the wait.</param>
-    public Task<SpaObject?> GetProfileAsync(CancellationToken cancellationToken = default) =>
-        GetParameterAsync(SpaParamType.Profile, cancellationToken);
+    public async Task<PipeWireProfile?> GetProfileAsync(
+        CancellationToken cancellationToken = default
+    ) =>
+        PipeWireProfile.From(
+            await GetParameterAsync(SpaParamType.Profile, cancellationToken).ConfigureAwait(false)
+        );
 
-    /// <summary>
-    /// Switches the device to a profile, by the index reported in
-    /// <see cref="EnumerateProfilesAsync"/>.
-    /// </summary>
-    /// <param name="index">The profile index.</param>
+    /// <summary>Switches the device to another profile.</summary>
+    /// <param name="profile">The profile, one of those from <see cref="EnumerateProfilesAsync"/>.</param>
     /// <param name="save">
-    /// Whether the session manager should remember this profile for the device, so it survives a
-    /// reboot. Off by default: persisting is right for a choice a person made and wrong for one a
-    /// program made on its own, and only the caller knows which this is.
+    /// Whether the session manager remembers it for the device, over a restart too. Right for a choice a person made, wrong
+    /// for one a program made by itself.
     /// </param>
-    /// <param name="cancellationToken">
-    /// Abandons the wait. The request is already on its way, so cancelling does not recall
-    /// it: the daemon can still apply the change after this throws.
-    /// </param>
+    /// <param name="cancellationToken">Abandons the wait. The daemon can still make the change.</param>
     /// <remarks>
     /// <para>
-    /// Destructive to the graph: the nodes the old profile provided are removed and the new
-    /// profile's appear, so anything holding node ids across this call must re-resolve them.
+    /// The nodes of the old profile leave the graph and those of the new one appear, so a node held across this call is
+    /// gone.
     /// </para>
     /// <para>
-    /// Let the card settle on the new profile before switching it again. Two profile changes in
-    /// quick succession strand the intermediate profile's nodes in the graph for the rest of the
-    /// session; that is the daemon's behaviour, not this library's, and waiting for the new nodes
-    /// to appear is what avoids it.
+    /// Wait for the new nodes before switching again. The daemon leaves the nodes of a profile that was replaced too early
+    /// in the graph for the rest of the session.
     /// </para>
     /// </remarks>
     public Task SetProfileAsync(
-        int index,
+        PipeWireProfile profile,
         bool save = false,
         CancellationToken cancellationToken = default
-    ) =>
-        SetParameterAsync(
+    )
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        return SetParameterAsync(
             SpaParamType.Profile,
             new SpaObject(
                 SpaType.ObjectParamProfile,
                 SpaParamType.Profile,
                 [
-                    new SpaPodProperty(SpaParamProfile.Index, 0, new SpaInt(index)),
+                    new SpaPodProperty(SpaParamProfile.Index, 0, new SpaInt(profile.Index)),
                     new SpaPodProperty(SpaParamProfile.Save, 0, new SpaBool(save)),
                 ]
             ),
             cancellationToken
         );
+    }
 
     /// <summary>Every route the device offers: its jacks, speakers and microphones.</summary>
     /// <param name="cancellationToken">Abandons the wait.</param>
-    public Task<ImmutableArray<SpaObject>> EnumerateRoutesAsync(
+    public Task<ImmutableArray<PipeWireRoute>> EnumerateRoutesAsync(
         CancellationToken cancellationToken = default
-    ) => EnumerateParametersAsync(SpaParamType.EnumRoute, cancellationToken: cancellationToken);
+    ) => ReadRoutesAsync(SpaParamType.EnumRoute, cancellationToken);
 
-    /// <summary>The routes currently in use, one per direction the profile provides.</summary>
+    /// <summary>The routes in use, with their volumes.</summary>
     /// <param name="cancellationToken">Abandons the wait.</param>
-    public Task<ImmutableArray<SpaObject>> GetActiveRoutesAsync(
+    public Task<ImmutableArray<PipeWireRoute>> GetActiveRoutesAsync(
         CancellationToken cancellationToken = default
-    ) => EnumerateParametersAsync(SpaParamType.Route, cancellationToken: cancellationToken);
+    ) => ReadRoutesAsync(SpaParamType.Route, cancellationToken);
 
-    /// <summary>
-    /// Selects a route for one of the device's ports.
-    /// </summary>
-    /// <param name="routeIndex">The route index, from <see cref="EnumerateRoutesAsync"/>.</param>
-    /// <param name="devicePort">
-    /// Which of the device's ports to apply it to, from the route's <c>devices</c> property.
+    /// <summary>Uses a route.</summary>
+    /// <param name="route">The route, from <see cref="EnumerateRoutesAsync"/> or <see cref="GetActiveRoutesAsync"/>.</param>
+    /// <param name="device">
+    /// The card's device it is to serve, one of its <see cref="PipeWireRoute.Devices"/>. Only needed for an offered route
+    /// that can serve several.
     /// </param>
-    /// <param name="save">
-    /// Whether the session manager should remember this route for the device, so it survives a
-    /// reboot. Off by default, for the same reason as on <see cref="SetProfileAsync"/>.
-    /// </param>
-    /// <param name="cancellationToken">
-    /// Abandons the wait. The request is already on its way, so cancelling does not recall
-    /// it: the daemon can still apply the change after this throws.
-    /// </param>
+    /// <param name="save">Whether the session manager remembers it for the device, over a restart too.</param>
+    /// <param name="cancellationToken">Abandons the wait. The daemon can still make the change.</param>
+    /// <exception cref="ArgumentException">The route can serve several devices, and none was named.</exception>
     public Task SetRouteAsync(
-        int routeIndex,
-        int devicePort,
+        PipeWireRoute route,
+        int? device = null,
         bool save = false,
         CancellationToken cancellationToken = default
-    ) =>
-        SetParameterAsync(
-            SpaParamType.Route,
-            new SpaObject(
-                SpaType.ObjectParamRoute,
-                SpaParamType.Route,
-                [
-                    new SpaPodProperty(SpaParamRoute.Index, 0, new SpaInt(routeIndex)),
-                    new SpaPodProperty(SpaParamRoute.Device, 0, new SpaInt(devicePort)),
-                    new SpaPodProperty(SpaParamRoute.Save, 0, new SpaBool(save)),
-                ]
-            ),
-            cancellationToken
-        );
+    ) => WriteRouteAsync(route, device, mixer: null, save, cancellationToken);
 
-    /// <summary>
-    /// Sets the hardware volume and mute of a route.
-    /// </summary>
-    /// <param name="routeIndex">The route index, from <see cref="EnumerateRoutesAsync"/>.</param>
-    /// <param name="devicePort">Which of the device's ports the route applies to.</param>
+    /// <summary>Sets the volume and mute of a route, on the mixer of the card itself.</summary>
+    /// <param name="route">The route, from <see cref="GetActiveRoutesAsync"/>.</param>
     /// <param name="channelVolumes">One linear amplitude per channel.</param>
     /// <param name="muted">Whether to mute it.</param>
-    /// <param name="cancellationToken">
-    /// Abandons the wait. The request is already on its way, so cancelling does not recall
-    /// it: the daemon can still apply the change after this throws.
-    /// </param>
-    /// <remarks>
-    /// This is the mixer control on the card itself, which is why it survives the application that
-    /// set it. A node's volume does not.
-    /// </remarks>
-    /// <param name="save">
-    /// Whether the daemon should persist this setting for the device, so it survives a reboot.
-    /// <para>
-    /// Off by default. Persisting is right for a change a person made in a mixer and wrong for one
-    /// a program made on its own, and only the caller knows which this is. A saved route
-    /// outlives the process and the session: undoing it means writing the old value back or
-    /// clearing the session manager's state, not restarting anything.
-    /// </para>
-    /// </param>
-    /// <exception cref="ArgumentException"><paramref name="channelVolumes"/> is empty or holds a negative value.</exception>
+    /// <param name="save">Whether the session manager remembers it for the device, over a restart too.</param>
+    /// <param name="cancellationToken">Abandons the wait. The daemon can still make the change.</param>
+    /// <remarks>The card keeps the setting after this program ends.</remarks>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="channelVolumes"/> is empty or holds a value that is no volume, or the route can serve several
+    /// devices and is not in use on one.
+    /// </exception>
     public Task SetRouteVolumeAsync(
-        int routeIndex,
-        int devicePort,
+        PipeWireRoute route,
         ReadOnlySpan<float> channelVolumes,
-        bool muted,
+        bool muted = false,
         bool save = false,
         CancellationToken cancellationToken = default
     )
     {
         if (channelVolumes.IsEmpty)
+        {
             throw new ArgumentException(
-                "at least one channel volume is required.",
+                "At least one channel volume is required.",
                 nameof(channelVolumes)
             );
+        }
 
-        var values = ImmutableArray.CreateBuilder<SpaValue>(channelVolumes.Length);
         foreach (float volume in channelVolumes)
         {
             if (float.IsNegative(volume) || float.IsNaN(volume))
+            {
                 throw new ArgumentException(
-                    "a channel volume must be a non-negative number.",
+                    "A channel volume must be a non-negative number.",
                     nameof(channelVolumes)
                 );
-            values.Add(new SpaFloat(volume));
+            }
         }
 
-        // The volume lives in a Props object nested inside the Route, because a route describes both
-        // which jack is selected and what its mixer is set to.
-        var props = new SpaObject(
+        // A route describes which jack is used and what its mixer is set to, so the volume is an object inside it.
+        var mixer = new SpaObject(
             SpaType.ObjectProps,
             SpaParamType.Props,
             [
@@ -241,23 +216,55 @@ public sealed partial class PipeWireDeviceProxy : PipeWireParameterObject
                 new SpaPodProperty(
                     SpaProp.ChannelVolumes,
                     0,
-                    new SpaArray(SpaType.Float, values.MoveToImmutable())
+                    SpaObjectValues.Array(channelVolumes)
                 ),
             ]
         );
+        return WriteRouteAsync(route, device: null, mixer, save, cancellationToken);
+    }
 
+    private async Task<ImmutableArray<PipeWireRoute>> ReadRoutesAsync(
+        SpaParamType parameter,
+        CancellationToken cancellationToken
+    )
+    {
+        ImmutableArray<SpaObject> routes = await EnumerateParametersAsync(
+                parameter,
+                cancellationToken: cancellationToken
+            )
+            .ConfigureAwait(false);
+        return [.. routes.Select(PipeWireRoute.From).OfType<PipeWireRoute>()];
+    }
+
+    private Task WriteRouteAsync(
+        PipeWireRoute route,
+        int? device,
+        SpaObject? mixer,
+        bool save,
+        CancellationToken cancellationToken
+    )
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        int served = device
+            ?? route.Device
+            ?? (
+                route.Devices is [int only]
+                    ? only
+                    : throw new ArgumentException(
+                        $"Route {route.Index} ('{route.Name}') can serve {route.Devices.Length} devices, so name one.",
+                        nameof(device)
+                    )
+            );
+
+        var members = ImmutableArray.CreateBuilder<SpaPodProperty>(4);
+        members.Add(new SpaPodProperty(SpaParamRoute.Index, 0, new SpaInt(route.Index)));
+        members.Add(new SpaPodProperty(SpaParamRoute.Device, 0, new SpaInt(served)));
+        if (mixer is not null)
+            members.Add(new SpaPodProperty(SpaParamRoute.Props, 0, mixer));
+        members.Add(new SpaPodProperty(SpaParamRoute.Save, 0, new SpaBool(save)));
         return SetParameterAsync(
             SpaParamType.Route,
-            new SpaObject(
-                SpaType.ObjectParamRoute,
-                SpaParamType.Route,
-                [
-                    new SpaPodProperty(SpaParamRoute.Index, 0, new SpaInt(routeIndex)),
-                    new SpaPodProperty(SpaParamRoute.Device, 0, new SpaInt(devicePort)),
-                    new SpaPodProperty(SpaParamRoute.Props, 0, props),
-                    new SpaPodProperty(SpaParamRoute.Save, 0, new SpaBool(save)),
-                ]
-            ),
+            new SpaObject(SpaType.ObjectParamRoute, SpaParamType.Route, members.ToImmutable()),
             cancellationToken
         );
     }
@@ -269,40 +276,52 @@ public sealed partial class PipeWireDeviceProxy : PipeWireParameterObject
         uint start,
         uint num,
         spa_pod* filter
-    ) => Native.pw_device_enum_params((pw_device*)proxy, seq, id, start, num, filter);
+    )
+    {
+        unsafe
+        {
+            return Native.pw_device_enum_params((pw_device*)proxy, seq, id, start, num, filter);
+        }
+    }
 
     private protected override unsafe int SetParamNative(
         void* proxy,
         uint id,
         uint flags,
         spa_pod* param
-    ) => Native.pw_device_set_param((pw_device*)proxy, id, flags, param);
+    )
+    {
+        unsafe
+        {
+            return Native.pw_device_set_param((pw_device*)proxy, id, flags, param);
+        }
+    }
 
-    private protected override unsafe int SubscribeParamsNative(
-        void* proxy,
-        uint* ids,
-        uint count
-    ) => Native.pw_device_subscribe_params((pw_device*)proxy, ids, count);
-
-    private protected override void OnHandlerFaulted(Exception exception) =>
-        LogHandlerFaulted(Id, exception);
+    private protected override unsafe int SubscribeParamsNative(void* proxy, uint* ids, uint count)
+    {
+        unsafe
+        {
+            return Native.pw_device_subscribe_params((pw_device*)proxy, ids, count);
+        }
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnInfoCallback(void* data, pw_device_info* info)
     {
-        // An exception escaping a reverse P/Invoke aborts the process, so nothing here may throw.
-        try
+        unsafe
         {
-            if (info is not null)
-                if (FromUserData<PipeWireDeviceProxy>(data) is { } self)
-                {
-                    self.OnInfo(info->@params, info->n_params);
-                    self.OnInfoProperties(info->props);
-                }
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            if (info is null || FromUserData<PipeWireDeviceProxy>(data) is not { } self)
+                return;
+
+            try
+            {
+                self.OnInfo(info->@params, info->n_params);
+                self.ObserveProperties(info->props);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
     }
 
@@ -316,20 +335,19 @@ public sealed partial class PipeWireDeviceProxy : PipeWireParameterObject
         spa_pod* param
     )
     {
-        try
+        unsafe
         {
-            FromUserData<PipeWireDeviceProxy>(data)?.OnParam(seq, param);
-        }
-        catch
-        {
-            // Deliberately not logged: the instance the logger belongs to is what failed to resolve.
+            if (FromUserData<PipeWireDeviceProxy>(data) is not { } self)
+                return;
+
+            try
+            {
+                self.OnParam(seq, param);
+            }
+            catch (Exception exception)
+            {
+                self.OnCallbackFaulted(exception);
+            }
         }
     }
-
-    [LoggerMessage(
-        EventId = 1210,
-        Level = LogLevel.Error,
-        Message = "a ParameterChanged handler for device {DeviceId} threw"
-    )]
-    private partial void LogHandlerFaulted(uint deviceId, Exception exception);
 }

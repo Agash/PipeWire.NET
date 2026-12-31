@@ -1,31 +1,22 @@
+using System.Runtime.InteropServices;
+
 namespace PipeWire.NET.Media;
 
-/// <summary>A DMA-BUF frame's explicit synchronisation points.</summary>
+/// <summary>When a frame is written and when it has been read, under explicit sync.</summary>
 /// <remarks>
-/// Explicit sync replaces the implicit fences a driver would otherwise attach to a buffer. The
-/// producer names a point on an acquire timeline that it will signal once the data is written, and a
-/// point on a release timeline that the consumer signals once it has stopped reading. Neither is a
-/// descriptor: the two timeline descriptors arrive as extra entries in the buffer's data array,
-/// which is why asking for this meta changes the buffer layout.
+/// The capture waits for the first point before it delivers a frame, unless
+/// <see cref="PipeWireVideoCapture.WaitAcquireOnGpu"/> is set, and signals the second one when the handler has returned or
+/// the last <see cref="OwnedVideoFrame"/> of it is disposed.
 /// </remarks>
-/// <param name="Flags">
-/// Producer flags. <see cref="SpaMetaSyncTimelineFlags.UnscheduledRelease"/> set means the producer has not scheduled the
-/// release point and the consumer is expected to clear it by promising to signal.
-/// </param>
-/// <param name="AcquirePoint">The point to wait for before reading the frame.</param>
-/// <param name="ReleasePoint">The point to signal once the frame is no longer being read.</param>
+/// <param name="AcquirePoint">The point on the acquire timeline at which the frame is written.</param>
+/// <param name="ReleasePoint">The point on the release timeline at which the frame has been read.</param>
 /// <param name="AcquireFd">
-/// The acquire timeline's descriptor, borrowed from the buffer, when the capture hands frames on before
-/// they are ready (<see cref="PipeWireVideoCapture.WaitAcquireOnGpu"/>): the reader's GPU waits for
-/// <paramref name="AcquirePoint"/> on it. -1 when the capture waited already.
+/// The acquire timeline, a DRM syncobj that lives as long as the frame, for a GPU to wait on; null when the capture has
+/// waited already.
 /// </param>
+[StructLayout(LayoutKind.Auto)]
 public readonly record struct VideoSyncTimeline(
-    SpaMetaSyncTimelineFlags Flags,
     ulong AcquirePoint,
     ulong ReleasePoint,
-    int AcquireFd = -1
-)
-{
-    /// <summary>True when the producer has not scheduled the release point.</summary>
-    public bool ReleaseIsUnscheduled => (Flags & SpaMetaSyncTimelineFlags.UnscheduledRelease) != 0;
-}
+    int? AcquireFd = null
+);

@@ -1,13 +1,7 @@
 <Project>
-  <!-- The runtime's own packages follow the target: each framework takes the release band it
-       ships with, so a net11.0 consumer gets the .NET 11 libraries and older targets stay on 10.
-       Directory.Packages.props names this version. It is set here, after the project body, because a
-       project with a single TargetFramework has not set it yet when the props are imported; items,
-       PackageVersion among them, are evaluated after every property, so they see this value. -->
-  <PropertyGroup>
-    <DotNetPackageVersion>10.0.16</DotNetPackageVersion>
-    <DotNetPackageVersion
-      Condition="'$(TargetFramework)' != '' and $([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0'))"
-      >11.0.1</DotNetPackageVersion>
+  <!-- .NET 11 alone. The memory safety rules are C# 15's, and with runtime async the runtime suspends and resumes async
+       methods instead of compiler-generated state machines. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <Features>$(Features);updated-memory-safety-rules;runtime-async=on</Features>
   </PropertyGroup>
 </Project>

@@ -1,11 +1,10 @@
+#pragma warning disable IDE0380 // The modifier makes the callers vouch for what they pass (see the safety notes); the rule only looks at the body.
 using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
-using PipeWire.NET.Interop;
-using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Graph;
 
@@ -17,20 +16,29 @@ namespace PipeWire.NET.Graph;
 /// daemon serves only the first client to subscribe, so hold this no longer than needed.
 /// </remarks>
 [SupportedOSPlatform("linux")]
-public sealed partial class PipeWireProfilerProxy : IDisposable, IAsyncDisposable
+[SuppressMessage(
+    "Design",
+    "CA1003",
+    Justification = "The event hands over one value, and EventHandler<T> takes any type: a class around it would only be unwrapped again."
+)]
+[SuppressMessage(
+    "Design",
+    "CA1031",
+    Justification = "An exception that leaves a native callback ends the process, so what the callback raised is recorded instead."
+)]
+public sealed partial class PipeWireProfilerProxy : PipeWireProxy
 {
+    // SAFETY: the callbacks are static functions, what PipeWire hands them is valid for the call, and the user
+    // data is a handle that is freed after the listener is removed. A call reaches the proxy under the loop's
+    // lock, while its handle is held, and strings and pods are pinned for it.
     private readonly ILogger _logger;
-    private BoundProxy? _bound;
-    private volatile bool _disposed;
 
-    private PipeWireProfilerProxy(uint id, ILogger logger)
+    internal PipeWireProfilerProxy(PipeWireContext context, uint id, ILogger logger)
+        : base(context, id, logger)
     {
-        Id = id;
         _logger = logger;
+        LoadProfilerModule(context);
     }
-
-    /// <summary>The profiler's global id.</summary>
-    public uint Id { get; }
 
     /// <summary>
     /// Raised for each report, on the loop thread.
@@ -39,206 +47,120 @@ public sealed partial class PipeWireProfilerProxy : IDisposable, IAsyncDisposabl
     /// The report as the daemon sent it. Its shape changes between versions, so it is not modelled
     /// further; read the fields you need out of the object.
     /// </remarks>
-    public event Action<PipeWireProfilerProxy, SpaObject>? ProfileReceived;
+    public event EventHandler<SpaObject>? ProfileReceived;
 
-    internal static unsafe PipeWireProfilerProxy Bind(
-        PipeWireContext ctx,
-        pw_registry* registry,
-        uint id,
-        uint version,
-        ILogger logger
+    private protected override string InterfaceType => PipeWireInterfaces.Profiler;
+
+    private protected override uint InterfaceVersion => NativeConstants.PW_VERSION_PROFILER;
+
+    private protected override int EventsSize
+    {
+        get
+        {
+            unsafe
+            {
+                return sizeof(pw_profiler_events);
+            }
+        }
+    }
+
+    /// <summary>Reads a report: a struct of Profiler objects, one for each driver in the cycle, or one such object.</summary>
+    /// <param name="pod">The report.</param>
+    /// <returns>The objects, none when it is not a report.</returns>
+    /// <safety>As for <see cref="ForeignPod.Bytes"/>.</safety>
+    internal static unsafe ImmutableArray<SpaObject> ParseReport(spa_pod* pod)
+    {
+        unsafe
+        {
+            _ = SpaPod.TryParse(ForeignPod.Bytes(pod), out SpaValue? value);
+            return value switch
+            {
+                SpaObject one => [one],
+                SpaStruct several => [.. several.Fields.OfType<SpaObject>()],
+                _ => [],
+            };
+        }
+    }
+
+    private protected override unsafe void FillEvents(void* events)
+    {
+        unsafe
+        {
+            var table = (pw_profiler_events*)events;
+            table->version = NativeConstants.PW_VERSION_PROFILER_EVENTS;
+            table->profile = &OnProfileCallback;
+        }
+    }
+
+    private protected override unsafe int AddListener(
+        void* proxy,
+        spa_hook* hook,
+        void* events,
+        void* data
     )
     {
-        // The profiler's protocol marshal lives in a module the client loads for itself; without
-        // it pw_proxy_new has nothing to build the proxy with and the bind returns null. Neither
-        // client.conf nor the daemon supplies it, which is why pw-top loads it by name too.
-        EnsureProfilerModule(ctx);
-
-        var reader = new PipeWireProfilerProxy(id, logger);
-        reader._bound = BoundProxy.Bind(
-            ctx,
-            registry,
-            id,
-            PipeWireKeys.PW_TYPE_INTERFACE_Profiler,
-            version,
-            NativeConstants.PW_VERSION_PROFILER,
-            sizeof(pw_profiler_events),
-            events =>
-            {
-                var table = (pw_profiler_events*)events;
-                table->version = NativeConstants.PW_VERSION_PROFILER_EVENTS;
-                table->profile = &OnProfileCallback;
-            },
-            (proxy, hook, events, data) =>
-                Native.pw_profiler_add_listener(
-                    (void*)proxy,
-                    (spa_hook*)hook,
-                    (pw_profiler_events*)events,
-                    (void*)data
-                ),
-            reader
-        );
-
-        reader._bound.Removed = reader.RaiseRemoved;
-
-        return reader;
-    }
-
-    /// <summary>Raised on the loop thread when the daemon destroys the object behind this proxy.</summary>
-    /// <remarks>
-    /// A bound object can go at any time. The proxy survives as a zombie and every call through it
-    /// fails from here on, so this is the signal to stop using it. A caller watching the whole graph
-    /// sees the same thing through the registry; one holding only this proxy has nothing else.
-    /// </remarks>
-    public event Action? Removed;
-
-    /// <summary>Whether the daemon has destroyed the object behind this proxy.</summary>
-    public bool IsRemoved => _bound?.IsRemoved ?? false;
-
-    private void RaiseRemoved()
-    {
-        Action? handler = Removed;
-        if (handler is null)
-            return;
-
-        // A native callback frame, so nothing may escape it.
-        try
+        unsafe
         {
-            handler();
-        }
-        catch (Exception)
-        { /* a subscriber that throws must not reach the daemon */
+            return Native.pw_profiler_add_listener(
+                (pw_profiler*)proxy,
+                hook,
+                (pw_profiler_events*)events,
+                data
+            );
         }
     }
 
-    /// <summary>Loads the profiler extension module into this context, once.</summary>
-    /// <remarks>Loading it twice is harmless; the module refcounts.</remarks>
-    private static unsafe void EnsureProfilerModule(PipeWireContext ctx)
+    /// <summary>Loads the module that knows the profiler's protocol, without which the bind fails.</summary>
+    /// <remarks>No configuration loads it, which is why pw-top does the same. Loading it again is harmless.</remarks>
+    private static void LoadProfilerModule(PipeWireContext ctx)
     {
         ReadOnlySpan<byte> name = "libpipewire-module-profiler\0"u8;
         using (ctx.Lock())
         {
-            fixed (byte* n = name)
-                _ = Native.pw_context_load_module(ctx.ContextHandle, (sbyte*)n, null, null);
+            unsafe
+            {
+                fixed (byte* n = name)
+                {
+                    _ = Native.pw_context_load_module(
+                        ctx.ContextHandle,
+                        (sbyte*)n,
+                        args: null,
+                        properties: null
+                    );
+                }
+            }
         }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnProfileCallback(void* data, spa_pod* pod)
     {
-        if (data is null || pod is null)
-            return;
-        PipeWireProfilerProxy? self;
-        try
+        unsafe
         {
-            if (GCHandle.FromIntPtr((nint)data).Target is not PipeWireProfilerProxy found)
+            if (pod is null || FromUserData<PipeWireProfilerProxy>(data) is not { } self)
+            {
                 return;
-            self = found;
-        }
-        catch (Exception)
-        {
-            // A freed handle throws out of the lookup, and this is a native frame.
-            return;
-        }
+            }
 
-        if (self._disposed)
-            return;
-
-        try
-        {
-            if (TryParseReport(pod, out ImmutableArray<SpaObject> reports, out int size))
+            try
             {
+                ImmutableArray<SpaObject> reports = ParseReport(pod);
+                if (reports.IsEmpty)
+                {
+                    self.LogUnparsedReport(pod->size);
+                    return;
+                }
+
                 foreach (SpaObject report in reports)
-                    self.Raise(report);
+                {
+                    self.Raise(self.ProfileReceived, report);
+                }
             }
-            else
+            catch (Exception exception)
             {
-                self.LogUnparsedReport(size);
+                self.OnCallbackFaulted(exception);
             }
         }
-        catch (Exception ex)
-        {
-            // A native callback frame: an escaping exception aborts the process rather than
-            // unwinding into a catch.
-            self.LogProfileDispatchFailed(ex);
-        }
-    }
-
-    /// <summary>Reads the Profiler objects out of one report pod.</summary>
-    /// <param name="pod">The pod the daemon handed the callback.</param>
-    /// <param name="reports">The objects it carried, when this returns true.</param>
-    /// <param name="size">The pod's total size, for diagnostics when this returns false.</param>
-    /// <returns>Whether <paramref name="pod"/> parsed and carried at least one object.</returns>
-    /// <remarks>
-    /// A report is a struct of Profiler objects, one per driver in the cycle, and a bare object is
-    /// accepted too. Split from the callback so hostile pods are testable without a daemon: the
-    /// size in the header is the daemon's word, and a wrong one must refuse rather than span.
-    /// </remarks>
-    internal static unsafe bool TryParseReport(
-        spa_pod* pod,
-        out ImmutableArray<SpaObject> reports,
-        out int size
-    )
-    {
-        reports = [];
-        size = 0;
-
-        if (pod is null)
-            return false;
-
-        // Checked before the cast. A size near uint.MaxValue casts to a negative length, and
-        // the span constructor is the one place that would not tell us so.
-        if (pod->size > int.MaxValue - 8)
-        {
-            size = int.MaxValue;
-            return false;
-        }
-
-        size = 8 + (int)pod->size;
-        var bytes = new ReadOnlySpan<byte>(pod, size);
-
-        if (!SpaPod.TryParse(bytes, out SpaValue? value))
-            return false;
-
-        switch (value)
-        {
-            case SpaObject single:
-                reports = [single];
-                return true;
-
-            case SpaStruct outer:
-                ImmutableArray<SpaObject> found = [.. outer.Fields.OfType<SpaObject>()];
-                reports = found;
-                return found.Length > 0;
-
-            default:
-                return false;
-        }
-    }
-
-    private void Raise(SpaObject report)
-    {
-        SafeCallback.Raise(ProfileReceived, h => h(this, report), ex => LogHandlerFaulted(Id, ex));
-    }
-
-    /// <inheritdoc/>
-    public void Dispose() => DisposeCore();
-
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
-    {
-        DisposeCore();
-        return ValueTask.CompletedTask;
-    }
-
-    private void DisposeCore()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        _bound?.Dispose();
-        _bound = null;
     }
 
     [LoggerMessage(
@@ -246,19 +168,5 @@ public sealed partial class PipeWireProfilerProxy : IDisposable, IAsyncDisposabl
         Level = LogLevel.Warning,
         Message = "a profiler report of {Size} bytes did not parse as an object"
     )]
-    private partial void LogUnparsedReport(int size);
-
-    [LoggerMessage(
-        EventId = 1261,
-        Level = LogLevel.Error,
-        Message = "dispatching a profiler report failed"
-    )]
-    private partial void LogProfileDispatchFailed(Exception ex);
-
-    [LoggerMessage(
-        EventId = 1262,
-        Level = LogLevel.Error,
-        Message = "a ProfileReceived handler for profiler {ProfilerId} threw"
-    )]
-    private partial void LogHandlerFaulted(uint profilerId, Exception ex);
+    private partial void LogUnparsedReport(uint size);
 }

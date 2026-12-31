@@ -1,6 +1,3 @@
-using System.Runtime.Versioning;
-using PipeWire.NET.Interop;
-
 namespace PipeWire.NET;
 
 /// <summary>How much PipeWire's own library logging says.</summary>

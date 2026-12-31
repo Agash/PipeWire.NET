@@ -1,6 +1,7 @@
+#pragma warning disable MSTEST0058 // What the machine lacks shows only as this exception.
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Media;
 
 namespace PipeWire.NET.Tests;
@@ -26,65 +27,11 @@ namespace PipeWire.NET.Tests;
 [TestClass]
 [OSCondition(OperatingSystems.Linux)]
 [SupportedOSPlatform("linux")]
-public sealed partial class StreamTransportContractTests : PipeWireTestBase
+public sealed class StreamTransportContractTests : PipeWireTestBase
 {
     private const int Width = 64;
     private const int Height = 32;
     private const int PoolCap = 8;
-
-    /// <summary>The inode a descriptor refers to; two descriptors onto one dmabuf share it.</summary>
-    /// <remarks>
-    /// Read from <c>/proc/self/fdinfo/N</c>, whose <c>ino:</c> line is the kernel's own answer, rather
-    /// than from <c>fstat</c> into a hand-declared <c>struct stat</c>. That struct is per-architecture:
-    /// the earlier 128-byte declaration was 16 bytes short of x86_64's 144, so every call wrote past
-    /// it on the stack of the test's async state machine and the process died with an access
-    /// violation in the continuation.
-    /// </remarks>
-    private static ulong? InodeOf(int fd)
-    {
-        try
-        {
-            foreach (string line in File.ReadLines($"/proc/self/fdinfo/{fd}"))
-            {
-                if (
-                    line.StartsWith("ino:", StringComparison.Ordinal)
-                    && ulong.TryParse(
-                        line.AsSpan(4).Trim(),
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out ulong ino
-                    )
-                )
-                {
-                    return ino;
-                }
-            }
-        }
-        catch (IOException)
-        {
-            // A descriptor that is not open has no fdinfo; that is the null the callers assert on.
-        }
-
-        return null;
-    }
-
-    /// <summary>The same identity check, for tests that prove zero-copy in the other direction.</summary>
-    internal static ulong? InodeOfForTests(int fd) => InodeOf(fd);
-
-    private static GbmAllocator RequireGbm()
-    {
-        if (!File.Exists("/dev/dri/renderD128"))
-            Assert.Inconclusive("No GPU render node.");
-
-        try
-        {
-            return new GbmAllocator("/dev/dri/renderD128");
-        }
-        catch (Exception ex)
-        {
-            Assert.Inconclusive($"libgbm unavailable ({ex.Message}).");
-            throw;
-        }
-    }
 
     /// <summary>
     /// A producer's pixels reach the consumer unaltered, frame after frame.
@@ -100,7 +47,7 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
     [TestCategory("RequiresDaemon")]
     public async Task AProducersPixels_ReachTheConsumerUnaltered()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-content",
@@ -108,7 +55,7 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        var produced = 0;
+        int produced = 0;
 
         await using var output = new PipeWireVideoOutput(
             ctx,
@@ -119,22 +66,27 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
             30
         );
 
-        output.FillFrame += (_, pixels, stride, width, height, _) =>
+        output.FillFrame = buffer =>
         {
             // A pattern that depends on the frame number and on the position, so a torn or stale
             // buffer cannot coincidentally match.
             byte tag = (byte)(Interlocked.Increment(ref produced) & 0xFF);
-            for (var y = 0; y < height; y++)
+            for (int y = 0; y < buffer.Height; y++)
             {
-                Span<byte> row = pixels.Slice(y * stride, width * 4);
-                for (var x = 0; x < row.Length; x++)
+                Span<byte> row = buffer.Pixels.Slice(y * buffer.Stride, buffer.Width * 4);
+                for (int x = 0; x < row.Length; x++)
+                {
                     row[x] = (byte)(tag ^ (x & 0xFF));
+                }
             }
 
             return true;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
@@ -145,18 +97,25 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
         capture.FrameReady += (_, f) =>
         {
             if (f.Pixels.IsEmpty || f.Width != Width || f.Height != Height)
+            {
                 return;
+            }
 
             // Recover the tag from the first pixel, then check the whole frame agrees with it.
             byte tag = (byte)(f.Pixels[0] ^ 0);
-            for (var y = 0; y < f.Height; y++)
+            for (int y = 0; y < f.Height; y++)
             {
                 ReadOnlySpan<byte> row = f.Pixels.Slice(y * f.Stride, f.Width * 4);
-                for (var x = 0; x < row.Length; x++)
+                for (int x = 0; x < row.Length; x++)
                 {
                     if (row[x] != (byte)(tag ^ (x & 0xFF)))
                     {
-                        mismatches.Add($"frame tag {tag} row {y} byte {x}");
+                        mismatches.Add(
+                            string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"frame tag {tag} row {y} byte {x}"
+                            )
+                        );
                         return;
                     }
                 }
@@ -165,13 +124,24 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
             verified.Increment();
         };
 
-        capture.Connect(PipeWireTarget.Id(nodeId), new() { PreferredFormats = [PixelFormat.Bgra] });
+        capture.Connect(
+            PipeWireTarget.Id(nodeId),
+            new() { PreferredFormats = [PixelFormat.Bgra] },
+            TestContext.CancellationToken
+        );
         await capture.WaitForStreamingAsync(cts.Token);
         _ = await verified.AtLeast(6).Within(TimeSpan.FromSeconds(5), cts.Token);
 
-        Assert.AreEqual(0, mismatches.Count, string.Join("; ", mismatches.Take(3)));
+        Assert.IsEmpty(mismatches, string.Join("; ", mismatches.Take(3)));
 
-        Assert.IsTrue(verified.Value > 5, $"only {verified.Value} frames arrived intact");
+        Assert.IsGreaterThan(
+            5,
+            verified.Value,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"only {verified.Value} frames arrived intact"
+            )
+        );
     }
 
     /// <summary>
@@ -195,9 +165,9 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
     [TestCategory("RequiresGpu")]
     public async Task TheConsumersFrame_IsTheProducersGpuBuffer()
     {
-        using GbmAllocator gbm = RequireGbm();
+        using var gbm = GbmAllocator.OpenOrSkip();
         var buffers = new List<GbmAllocator.Buffer>();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
 
         try
         {
@@ -207,7 +177,7 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
             );
             await ctx.StartAsync(cts.Token);
 
-            long modifier = (long)GbmAllocator.LinearModifier;
+            const ulong Modifier = GbmAllocator.LinearModifier;
 
             await using var output = new PipeWireVideoOutput(
                 ctx,
@@ -218,40 +188,52 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
                 30
             );
 
-            output.AllocateDmaBuf += (_, index, _, _, _, _, planes) =>
+            var outputMemory = new TestAllocator(request =>
             {
-                if (index >= PoolCap)
-                    return 0;
-                while (buffers.Count <= index)
-                    buffers.Add(gbm.CreateBgra(Width, Height));
-                GbmAllocator.Buffer b = buffers[index];
-                planes[0] = new VideoPlane(b.Fd, b.Offset, b.Stride, b.Size);
-                return 1;
-            };
+                if (request.BufferIndex >= PoolCap)
+                {
+                    return null;
+                }
 
-            output.FillDmaBuf += (_, _) => true;
-            output.ConnectDmaBufWithoutDevice([modifier]);
+                while (buffers.Count <= request.BufferIndex)
+                {
+                    buffers.Add(gbm.CreateBgra(Width, Height));
+                }
+
+                GbmAllocator.Buffer b = buffers[request.BufferIndex];
+                return new DmaBufAllocation([
+                    new VideoPlane((int)b.Fd, b.Offset, b.Stride, b.Size),
+                ]);
+            });
+
+            output.FillDmaBuf = _ => true;
+            output.ConnectDmaBufWithoutDevice(
+                outputMemory,
+                [Modifier],
+                cancellationToken: TestContext.CancellationToken
+            );
 
             uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
 
             await using var capture = new PipeWireVideoCapture(ctx, "pwnet-zerocopy-sink")
             {
-                Retention = FrameRetention.Borrowed,
+                KeepLatestFrame = true,
             };
 
             capture.Connect(
                 PipeWireTarget.Id(nodeId),
-                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [modifier] }
+                new() { PreferredFormats = [PixelFormat.Bgra], Modifiers = [Modifier] },
+                TestContext.CancellationToken
             );
 
-            (bool got, BorrowedVideoFrame frame) = await capture.TakeFdBackedAsync(
+            using OwnedVideoFrame? frame = await capture.TakeSharedAsync(
                 TimeSpan.FromMilliseconds(6000),
                 cts.Token
             );
 
-            Assert.IsTrue(got, "no fd-backed frame ever arrived");
+            Assert.IsNotNull(frame, "no fd-backed frame ever arrived");
 
-            ulong? consumerInode = InodeOf((int)frame[0].Fd);
+            ulong? consumerInode = InodeOf(frame.Frame.Planes[0].Fd);
             Assert.IsNotNull(
                 consumerInode,
                 "the consumer's descriptor could not be stat'd, so it is not live"
@@ -261,16 +243,16 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
             foreach (GbmAllocator.Buffer b in buffers)
             {
                 if (InodeOf((int)b.Fd) is { } ino)
+                {
                     producerInodes.Add(ino);
+                }
             }
 
-            Assert.IsTrue(
-                producerInodes.Count > 0,
-                "none of the producer's buffers could be stat'd"
-            );
+            Assert.IsNotEmpty(producerInodes, "none of the producer's buffers could be stat'd");
 
-            Assert.IsTrue(
-                producerInodes.Contains(consumerInode!.Value),
+            Assert.Contains(
+                consumerInode.Value,
+                producerInodes,
                 "the consumer's frame does not name any buffer the producer allocated, so the path "
                     + "copied rather than passing the GPU buffer through"
             );
@@ -278,7 +260,9 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
         finally
         {
             foreach (GbmAllocator.Buffer b in buffers)
+            {
                 b.Dispose();
+            }
         }
     }
 
@@ -296,9 +280,9 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
     [TestCategory("RequiresDaemon")]
     public async Task AProducersSamples_ReachTheConsumerUnalteredAndStamped()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        const int rate = 48000,
-            channels = 1;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45), TimeProvider.System);
+        const int Rate = 48000,
+            ChannelCount = 1;
 
         await using var ctx = new PipeWireContext(
             "pwnet-audiocontent",
@@ -306,7 +290,10 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
 
-        string nodeName = $"pwnet-audiocontent-{Environment.ProcessId}";
+        string nodeName = string.Create(
+            CultureInfo.InvariantCulture,
+            $"pwnet-audiocontent-{Environment.ProcessId}"
+        );
 
         // A ramp the consumer can check exactly: value n is n, so any reordering or loss shows.
         uint next = 0;
@@ -314,49 +301,65 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
         await using var output = new PipeWireAudioOutput(
             ctx,
             nodeName,
-            rate,
-            channels,
+            Rate,
+            ChannelCount,
             AudioSampleFormat.F32Le
         );
 
-        output.FillSamples += (_, samples, _, _, _) =>
+        output.FillSamples = buffer =>
         {
-            Span<float> floats = MemoryMarshal.Cast<byte, float>(samples);
-            for (var i = 0; i < floats.Length; i++)
-                floats[i] = next++;
-            return samples.Length;
+            unsafe
+            {
+                Span<float> floats = MemoryMarshal.Cast<byte, float>(buffer.Samples);
+                for (int i = 0; i < floats.Length; i++)
+                {
+                    floats[i] = next++;
+                }
+            }
+
+            return buffer.Samples.Length;
         };
 
-        output.Connect(options: new() { AutoConnect = false });
+        output.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
 
         var got = new List<float>();
         var heard = new Tally();
         long stampedFrames = 0;
-        var badRate = 0;
+        int badRate = 0;
 
         await using var capture = new PipeWireAudioCapture(ctx, $"{nodeName}-sink");
         capture.FrameReady += (_, f) =>
         {
-            if (f.SampleRate != rate || f.Channels != channels)
+            if (f.SampleRate != Rate || f.Channels != ChannelCount)
             {
                 Interlocked.Increment(ref badRate);
                 return;
             }
             // The queued time, not the header timestamp: no audio converter copies the header, so an
             // audio consumer stamps its packets with the cycle time its buffer was queued in.
-            if (f.QueuedTimeNs is > 0)
-                Interlocked.Increment(ref stampedFrames);
-
-            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
-            lock (got)
+            if (f.Timing.QueuedTime.InNs() is > 0)
             {
-                if (got.Count < 20000)
+                Interlocked.Increment(ref stampedFrames);
+            }
+
+            unsafe
+            {
+                ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(f.Samples);
+                lock (got)
                 {
-                    foreach (float v in floats)
+                    if (got.Count < 20000)
                     {
-                        got.Add(v);
-                        if (v != 0f)
-                            heard.Increment();
+                        foreach (float v in floats)
+                        {
+                            got.Add(v);
+                            if (v != 0f)
+                            {
+                                heard.Increment();
+                            }
+                        }
                     }
                 }
             }
@@ -366,10 +369,11 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
             PipeWireTarget.Id(await output.WaitForNodeIdAsync(cts.Token)),
             new()
             {
-                SampleRate = rate,
-                Channels = channels,
+                SampleRate = Rate,
+                Channels = ChannelCount,
                 Format = AudioSampleFormat.F32Le,
-            }
+            },
+            TestContext.CancellationToken
         );
 
         await capture.WaitForStreamingAsync(cts.Token);
@@ -379,24 +383,37 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
 
         float[] samplesSeen;
         lock (got)
+        {
             samplesSeen = [.. got];
+        }
 
         Assert.AreEqual(
             0,
             Volatile.Read(ref badRate),
             "a frame arrived with the wrong rate or channel count"
         );
-        Assert.IsTrue(samplesSeen.Length > 2000, $"only {samplesSeen.Length} samples arrived");
+        Assert.IsGreaterThan(
+            2000,
+            samplesSeen.Length,
+            $"only {samplesSeen.Length} samples arrived"
+        );
 
         int start = 0;
         while (start < samplesSeen.Length && samplesSeen[start] == 0f)
+        {
             start++;
-        Assert.IsTrue(samplesSeen.Length - start > 1000, "the stream was silence throughout");
+        }
 
-        var breaks = 0;
+        Assert.IsGreaterThan(1000, samplesSeen.Length - start, "the stream was silence throughout");
+
+        int breaks = 0;
         for (int i = start + 1; i < samplesSeen.Length; i++)
+        {
             if (samplesSeen[i] != samplesSeen[i - 1] + 1f)
+            {
                 breaks++;
+            }
+        }
 
         Assert.AreEqual(
             0,
@@ -404,9 +421,52 @@ public sealed partial class StreamTransportContractTests : PipeWireTestBase
             $"the sample sequence broke {breaks} times, so audio was lost or duplicated in transit"
         );
 
-        Assert.IsTrue(
-            Volatile.Read(ref stampedFrames) > 0,
+        Assert.IsGreaterThan(
+            0,
+            Volatile.Read(ref stampedFrames),
             "no audio frame carried a queued time, so a sender could not stamp its packets"
         );
+    }
+
+    /// <summary>The same identity check, for tests that prove zero-copy in the other direction.</summary>
+    internal static ulong? InodeOfForTests(int fd) => InodeOf(fd);
+
+    /// <summary>The inode a descriptor refers to; two descriptors onto one dmabuf share it.</summary>
+    /// <remarks>
+    /// Read from <c>/proc/self/fdinfo/N</c>, whose <c>ino:</c> line is the kernel's own answer, rather
+    /// than from <c>fstat</c> into a hand-declared <c>struct stat</c>. That struct is per-architecture:
+    /// the earlier 128-byte declaration was 16 bytes short of x86_64's 144, so every call wrote past
+    /// it on the stack of the test's async state machine and the process died with an access
+    /// violation in the continuation.
+    /// </remarks>
+    private static ulong? InodeOf(int fd)
+    {
+        try
+        {
+            foreach (
+                string line in File.ReadLines(
+                    string.Create(CultureInfo.InvariantCulture, $"/proc/self/fdinfo/{fd}")
+                )
+            )
+            {
+                if (
+                    line.StartsWith("ino:", StringComparison.Ordinal)
+                    && ulong.TryParse(
+                        line.AsSpan(4).Trim(),
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out ulong ino
+                    )
+                )
+                {
+                    return ino;
+                }
+            }
+        }
+        catch (IOException)
+        {
+            // A descriptor that is not open has no fdinfo; that is the null the callers assert on.
+        }
+
+        return null;
     }
 }

@@ -23,8 +23,11 @@ TestResults/
 
 # Upstream sources kept locally for reference only: PipeWire, WirePlumber, GStreamer
 # and anything else worth reading while working on the bindings. Cloned by
-# build/fetch-upstream.sh, never committed - the pin that matters is generate/HEADER-VERSION.
+# eng/FetchUpstream.cs, never committed.
 external/
+
+# Downloads and scratch of the generator (pinned by generate/inputs.json)
+generate/.cache/
 
 # Reproduction programs for upstream bugs; scratch, not part of the library.
 repro/

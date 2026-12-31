@@ -1,7 +1,8 @@
+using System.Globalization;
 using System.Runtime.Versioning;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Graph;
 using PipeWire.NET.Media;
+using PipeWire.NET.Spa;
 
 namespace PipeWire.NET.Tests;
 
@@ -16,12 +17,45 @@ namespace PipeWire.NET.Tests;
 [SupportedOSPlatform("linux")]
 public sealed class LifetimeInvariantTests : PipeWireTestBase
 {
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan _budget = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// A context takes its nodes out of the graph even when the application forgot to dispose a stream. Left there, they
+    /// belong to a client that never answers again, and the session manager waits for it.
+    /// </summary>
+    [TestMethod]
+    public async Task DisposingAContext_WithAStreamStillOpen_TakesItsNodeOutOfTheGraph()
+    {
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using var watcher = new PipeWireContext(
+            "pwnet-hangup-watch",
+            ConsoleTestLoggerFactory.Instance
+        );
+        await watcher.StartAsync(cts.Token);
+        await using var registry = new PipeWireRegistry(watcher);
+
+        var ctx = new PipeWireContext("pwnet-hangup", ConsoleTestLoggerFactory.Instance);
+        await ctx.StartAsync(cts.Token);
+        var forgotten = new PipeWireAudioCapture(ctx, "pwnet-hangup-node");
+        forgotten.Connect(
+            options: new() { AutoConnect = false },
+            cancellationToken: TestContext.CancellationToken
+        );
+        uint node = await forgotten.WaitForNodeIdAsync(cts.Token);
+        _ = await registry.WaitUntilAsync(g => g.GetNode(node) is not null, cts.Token);
+
+        await ctx.DisposeAsync();
+
+        _ = await registry.WaitUntilAsync(g => g.GetNode(node) is null, cts.Token);
+
+        // The stream still disposes cleanly after its connection.
+        await forgotten.DisposeAsync();
+    }
 
     [TestMethod]
     public async Task TheSnapshotVersionNeverGoesBackwards_AcrossEveryEventPath()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-monotonic",
@@ -37,39 +71,54 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
         registry.GraphChanged += (_, snapshot) =>
         {
             if (snapshot.Version <= highest)
-                faults.Add($"version went {highest} -> {snapshot.Version}");
+            {
+                faults.Add(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"version went {highest} -> {snapshot.Version}"
+                    )
+                );
+            }
+
             highest = snapshot.Version;
 
             // The invariant that makes publish-before-notify worth having: a handler must never see
             // an event describing a graph that Current does not yet contain.
             if (registry.Current.Version < snapshot.Version)
+            {
                 faults.Add(
-                    $"Current is behind the event: {registry.Current.Version} < {snapshot.Version}"
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Current is behind the event: {registry.Current.Version} < {snapshot.Version}"
+                    )
                 );
+            }
         };
 
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
 
-        PipeWireNode sink = await registry
-            .CreateVirtualSink("Monotonic")
-            .WithName("pwnet_monotonic_sink")
-            .ExecuteAsync(cts.Token);
-        PipeWireNode source = await registry
-            .CreateVirtualSink("MonotonicSrc")
-            .WithName("pwnet_monotonic_src")
-            .ExecuteAsync(cts.Token);
+        PipeWireNode sink = await registry.CreateVirtualSinkAsync(
+            "Monotonic",
+            new() { Name = "pwnet_monotonic_sink" },
+            cts.Token
+        );
+        PipeWireNode source = await registry.CreateVirtualSinkAsync(
+            "MonotonicSrc",
+            new() { Name = "pwnet_monotonic_src" },
+            cts.Token
+        );
 
-        await registry.DestroyGlobalAsync(source.NodeId, cts.Token);
-        await registry.DestroyGlobalAsync(sink.NodeId, cts.Token);
+        await registry.DestroyAsync(source.Id, cts.Token);
+        await registry.DestroyAsync(sink.Id, cts.Token);
 
-        Assert.IsTrue(faults.Count == 0, string.Join("; ", faults));
-        Assert.IsTrue(highest > 0, "nothing was published, so nothing was actually checked");
+        Assert.IsEmpty(faults, string.Join("; ", faults));
+        Assert.IsGreaterThan(0, highest, "nothing was published, so nothing was actually checked");
     }
 
     [TestMethod]
     public async Task ACreationWaiterCannotMissItsGlobal_HoweverTheEventsInterleave()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         // The race is between the bound event registering a waiter and OnGlobal completing it. It
         // has no deterministic trigger from outside, so it is provoked by creating repeatedly and
@@ -88,10 +137,17 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
                 .. Enumerable
                     .Range(0, 6)
                     .Select(i =>
-                        registry
-                            .CreateVirtualSink($"Waiter{round}_{i}")
-                            .WithName($"pwnet_waiter_{round}_{i}")
-                            .ExecuteAsync(cts.Token)
+                        registry.CreateVirtualSinkAsync(
+                            string.Create(CultureInfo.InvariantCulture, $"Waiter{round}_{i}"),
+                            new()
+                            {
+                                Name = string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"pwnet_waiter_{round}_{i}"
+                                ),
+                            },
+                            cts.Token
+                        )
                     ),
             ];
 
@@ -100,10 +156,10 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
             foreach (PipeWireNode node in created)
             {
                 Assert.IsNotNull(
-                    registry.Current.GetNode(node.NodeId),
-                    $"node {node.NodeId} was reported created but is not in the graph"
+                    registry.Current.GetNode(node.Id),
+                    $"node {node.Id} was reported created but is not in the graph"
                 );
-                await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
+                await registry.DestroyAsync(node.Id, cts.Token);
             }
         }
     }
@@ -111,19 +167,20 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
     [TestMethod]
     public async Task DisposingTheContextFirst_LeavesBoundControlsSafeToDispose()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         var ctx = new PipeWireContext("pwnet-order", ConsoleTestLoggerFactory.Instance);
         await ctx.StartAsync(cts.Token);
         var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
 
-        PipeWireNode node = await registry
-            .CreateVirtualSink("Order")
-            .WithName("pwnet_order_sink")
-            .ExecuteAsync(cts.Token);
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Order",
+            new() { Name = "pwnet_order_sink" },
+            cts.Token
+        );
 
-        PipeWireNodeProxy control = registry.BindNode(node.NodeId);
+        PipeWireNodeProxy control = await registry.BindAsync(node, cts.Token);
 
         // Deliberately the wrong order. The handle chain is what makes this survive: the bound proxy
         // holds the core, which holds the context, which holds the loop, so none of them can have
@@ -137,7 +194,7 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
     public async Task DisposingTheContextConcurrentlyWithTeardown_DoesNotThrowOutOfDispose()
     {
         // Its own budget: eight rounds need more than 20s.
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60), TimeProvider.System);
 
         // The window this targets: a teardown path checks the context is alive, then takes the loop
         // lock, and disposing between the two must not throw out of a Dispose.
@@ -145,29 +202,39 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
         {
             // Per-round token: a cancellation from a torn-down context propagates as an
             // ObjectDisposedException once the in-flight creation hooks the shutdown token.
-            using var roundCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var roundCts = new CancellationTokenSource(
+                TimeSpan.FromSeconds(10),
+                TimeProvider.System
+            );
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
                 cts.Token,
                 roundCts.Token
             );
 
             var ctx = new PipeWireContext(
-                $"pwnet-teardown-{round}",
+                string.Create(CultureInfo.InvariantCulture, $"pwnet-teardown-{round}"),
                 ConsoleTestLoggerFactory.Instance
             );
             await ctx.StartAsync(linkedCts.Token);
             var registry = new PipeWireRegistry(ctx);
 
-            Task creating = Task.Run(
+            var creating = Task.Run(
                 async () =>
                 {
                     try
                     {
-                        PipeWireNode node = await registry
-                            .CreateVirtualSink($"Teardown{round}")
-                            .WithName($"pwnet_teardown_{round}")
-                            .ExecuteAsync(linkedCts.Token);
-                        await registry.DestroyGlobalAsync(node.NodeId, linkedCts.Token);
+                        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+                            string.Create(CultureInfo.InvariantCulture, $"Teardown{round}"),
+                            new()
+                            {
+                                Name = string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"pwnet_teardown_{round}"
+                                ),
+                            },
+                            linkedCts.Token
+                        );
+                        await registry.DestroyAsync(node.Id, linkedCts.Token);
                     }
                     catch (ObjectDisposedException) { }
                     catch (Exception e) when (e is InvalidOperationException or PipeWireException)
@@ -177,7 +244,7 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
                 linkedCts.Token
             );
 
-            Task disposing = Task.Run(async () => await ctx.DisposeAsync(), linkedCts.Token);
+            var disposing = Task.Run(async () => await ctx.DisposeAsync(), linkedCts.Token);
 
             await Task.WhenAll(creating, disposing);
             await registry.DisposeAsync();
@@ -187,7 +254,7 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
     [TestMethod]
     public async Task DisposingTheContextWithACreationInFlight_FailsTheCreationFast()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         var ctx = new PipeWireContext(
             "pwnet-disposing-inflight",
@@ -195,16 +262,17 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
         );
         await ctx.StartAsync(cts.Token);
         var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        await registry.ReadyAsync(cts.Token);
 
         // No delay: the creation needs a full daemon round trip while disposal only needs to
         // signal, so disposal wins and the shutdown hook surfaces ObjectDisposedException to the
         // in-flight wait instead of leaving it parked on a stopped loop.
         Task<PipeWireNode> creation = Task.Run(() =>
-            registry
-                .CreateVirtualSink("Disposing")
-                .WithName("pwnet_disposing_inflight")
-                .ExecuteAsync(cts.Token)
+            registry.CreateVirtualSinkAsync(
+                "Disposing",
+                new() { Name = "pwnet_disposing_inflight" },
+                cts.Token
+            )
         );
         await ctx.DisposeAsync();
 
@@ -218,7 +286,7 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
         // Disposal wins over a start that never happened: there is no loop thread to start and
         // no connection to make, so the call fails at the gate rather than halfway through
         // native setup.
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
         var ctx = new PipeWireContext("pwnet-deadstart", ConsoleTestLoggerFactory.Instance);
         await ctx.DisposeAsync();
@@ -231,86 +299,75 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
     [TestMethod]
     public async Task AControlLeftToTheFinalizer_ReleasesWithoutAborting()
     {
-        using var cts = new CancellationTokenSource(Budget);
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
 
-        await using var ctx = new PipeWireContext(
+        await using GraphSession session = await GraphSession.ConnectAsync(
             "pwnet-finalize",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await ctx.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(ctx);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = session.Registry;
 
-        PipeWireNode node = await registry
-            .CreateVirtualSink("Finalize")
-            .WithName("pwnet_finalize_sink")
-            .ExecuteAsync(cts.Token);
+        PipeWireNode node = await registry.CreateVirtualSinkAsync(
+            "Finalize",
+            new() { Name = "pwnet_finalize_sink" },
+            cts.Token
+        );
 
         // Bound and dropped without disposing, which is what an application will eventually do by
         // accident. The SafeHandle chain has to hold everything alive until the finalizer runs.
-        BindAndAbandon(registry, node.NodeId);
+        await BindAndAbandonAsync(registry, node.Id, cts.Token);
 
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
+        Garbage.CollectAndFinalize();
 
         // Still usable afterwards: the finalizer must not have taken anything shared with it.
-        Assert.IsNotNull(registry.Current.GetNode(node.NodeId));
-        await registry.DestroyGlobalAsync(node.NodeId, cts.Token);
-    }
-
-    private static void BindAndAbandon(PipeWireRegistry registry, uint nodeId)
-    {
-        PipeWireNodeProxy control = registry.BindNode(nodeId);
-        GC.KeepAlive(control.Id);
+        Assert.IsNotNull(registry.Current.GetNode(node.Id));
+        await registry.DestroyAsync(node.Id, cts.Token);
     }
 
     [TestMethod]
     public async Task DisposingAFilterWhileItsCallbackIsRunning_DoesNotFreeWhatTheCallbackIsUsing()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60), TimeProvider.System);
 
         // Callback state is freed by the handle after the native object is destroyed, and the loop
         // lock serialises destruction against dispatch.
         for (int round = 0; round < 8; round++)
         {
-            await using var ctx = new PipeWireContext(
-                $"pwnet-cb-{round}",
-                ConsoleTestLoggerFactory.Instance
+            await using GraphSession session = await GraphSession.ConnectAsync(
+                string.Create(CultureInfo.InvariantCulture, $"pwnet-cb-{round}"),
+                cts.Token
             );
-            await ctx.StartAsync(cts.Token);
-            await using var registry = new PipeWireRegistry(ctx);
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
+            PipeWireContext ctx = session.Context;
+            PipeWireRegistry registry = session.Registry;
 
             long entered = 0;
             long inside = 0;
 
-            PipeWireFilter filter = PipeWireFilter.Create(
+            var filter = new PipeWireFilter(
                 ctx,
-                $"pwnet_cb_{Environment.ProcessId}_{round}"
-            );
-            filter.ProcessCallback = (f, samples, in _) =>
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"pwnet_cb_{Environment.ProcessId}_{round}"
+                )
+            )
             {
-                Interlocked.Increment(ref inside);
-                Interlocked.Increment(ref entered);
-
-                // Touch state the disposal would free, for as long as the callback is on the stack.
-                foreach (PipeWireFilterPort port in f.Ports)
+                ProcessCallback = (f, cycle) =>
                 {
-                    try
-                    {
-                        GC.KeepAlive(port.GetSamples(samples).Length);
-                    }
-                    catch (ObjectDisposedException)
-                    { /* the documented answer once the filter is gone. */
-                    }
-                }
+                    Interlocked.Increment(ref inside);
+                    Interlocked.Increment(ref entered);
 
-                Interlocked.Decrement(ref inside);
+                    // Touch state the disposal would free, for as long as the callback is on the stack.
+                    foreach (PipeWireFilterPort port in f.Ports)
+                    {
+                        GC.KeepAlive(((PipeWireAudioPort)port).GetSamples(cycle).Length);
+                    }
+
+                    Interlocked.Decrement(ref inside);
+                },
             };
 
-            filter.AddAudioPort(PipeWirePortDirection.In, "in");
-            filter.AddAudioPort(PipeWirePortDirection.Out, "out");
+            filter.AddAudioPort(SpaDirection.Input, "in");
+            filter.AddAudioPort(SpaDirection.Output, "out");
             await filter.ConnectAsync(cancellationToken: cts.Token);
 
             // Dispose without waiting for quiet: the point is to overlap.
@@ -323,8 +380,8 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
             );
 
             // And the graph is still usable, which a corrupted listener list would not leave it.
-            await registry.WaitForInitialEnumerationAsync(cts.Token);
-            Assert.IsTrue(registry.Current.Version > 0);
+            await registry.ReadyAsync(cts.Token);
+            Assert.IsGreaterThan(0, registry.Current.Version);
         }
     }
 
@@ -349,20 +406,18 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
     [TestMethod]
     public async Task AStreamWhoseNodeTheDaemonDestroys_ReportsItAndStaysSafeToUse()
     {
-        using var cts = new CancellationTokenSource(Budget * 2);
+        using var cts = new CancellationTokenSource(_budget * 2, TimeProvider.System);
 
         await using var ctx = new PipeWireContext(
             "pwnet-destroyed-stream",
             ConsoleTestLoggerFactory.Instance
         );
         await ctx.StartAsync(cts.Token);
-        await using var other = new PipeWireContext(
+        await using GraphSession otherSession = await GraphSession.ConnectAsync(
             "pwnet-destroyer",
-            ConsoleTestLoggerFactory.Instance
+            cts.Token
         );
-        await other.StartAsync(cts.Token);
-        await using var registry = new PipeWireRegistry(other);
-        await registry.WaitForInitialEnumerationAsync(cts.Token);
+        PipeWireRegistry registry = otherSession.Registry;
 
         var states = new List<PipeWireStreamState>();
         var output = new PipeWireAudioOutput(
@@ -371,19 +426,26 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
             48000,
             1,
             AudioSampleFormat.F32Le
-        );
-        output.FillSamples += (_, samples, _, _, _) =>
+        )
         {
-            samples.Clear();
-            return samples.Length;
+            FillSamples = buffer =>
+            {
+                buffer.Samples.Clear();
+                return buffer.Samples.Length;
+            },
         };
         var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        output.StateChanged += (_, _, now) =>
+        output.StateChanged += (_, now) =>
         {
             lock (states)
-                states.Add(now);
-            if (now is PipeWireStreamState.Error or PipeWireStreamState.Unconnected)
+            {
+                states.Add(now.Current);
+            }
+
+            if (now.Current is PipeWireStreamState.Error or PipeWireStreamState.Unconnected)
+            {
                 ended.TrySetResult();
+            }
         };
 
         // A sink of our own to play into, rather than whatever the session happens to route to.
@@ -395,12 +457,15 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
             cancellationToken: cts.Token
         );
 
-        output.Connect(PipeWireTarget.Id(sink.NodeId));
+        output.Connect(
+            PipeWireTarget.Id(sink.Id),
+            cancellationToken: TestContext.CancellationToken
+        );
 
         uint nodeId = await output.WaitForNodeIdAsync(cts.Token);
         await output.WaitForStreamingAsync(cts.Token);
 
-        await registry.DestroyGlobalAsync(nodeId, cts.Token);
+        await registry.DestroyAsync(nodeId, cts.Token);
 
         bool reported = await ended.Task.Within(TimeSpan.FromSeconds(5), cts.Token);
 
@@ -409,8 +474,8 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
         // Everything a caller could still do. None of it may throw for the daemon's reason, and
         // none of it may reach the proxy the daemon removed.
         _ = output.UpdateProperties(new Dictionary<string, string> { ["media.name"] = "after" });
-        output.SetRate(1.0);
-        _ = output.DriveAt(TimeSpan.FromMilliseconds(10));
+        _ = output.TrySetRate(1.0, TestContext.CancellationToken);
+        output.DriveInterval = TimeSpan.FromMilliseconds(10);
         _ = output.Queue;
         _ = output.GraphClock;
         await output.DisposeAsync();
@@ -424,17 +489,31 @@ public sealed class LifetimeInvariantTests : PipeWireTestBase
             1,
             AudioSampleFormat.F32Le
         );
-        next.FillSamples += (_, samples, _, _, _) =>
+        next.FillSamples = buffer =>
         {
-            samples.Clear();
-            return samples.Length;
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
         };
         // The same explicit target as the first stream: this one is proving the context still
         // works, not that the session manager can find somewhere to route to.
-        next.Connect(PipeWireTarget.Id(sink.NodeId));
+        next.Connect(PipeWireTarget.Id(sink.Id), cancellationToken: TestContext.CancellationToken);
         await next.WaitForStreamingAsync(cts.Token);
 
         await next.DisposeAsync();
-        await registry.DestroyGlobalAsync(sink.NodeId, cts.Token);
+        await registry.DestroyAsync(sink.Id, cts.Token);
+    }
+
+    private static async Task BindAndAbandonAsync(
+        PipeWireRegistry registry,
+        uint nodeId,
+        CancellationToken cancellationToken
+    )
+    {
+        // ! The graph held it when this was reached; without it the test fails here.
+        PipeWireNodeProxy control = await registry.BindAsync(
+            registry.Current.GetNode(nodeId)!,
+            cancellationToken
+        );
+        GC.KeepAlive(control.Id);
     }
 }

@@ -1,16 +1,19 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
-    <!-- The frameworks run at the same time, so each writes its coverage report to its own directory. -->
-    <TestingPlatformCommandLineArguments>--results-directory $(MSBuildProjectDirectory)/TestResults/$(TargetFramework)</TestingPlatformCommandLineArguments>
-    <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <NoWarn>$(NoWarn);CS1591</NoWarn>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The frameworks run at the same time, so each writes its reports to its own directory. -->
+    <TestingPlatformCommandLineArguments>--results-directory $(MSBuildProjectDirectory)/TestResults/$(TargetFramework)</TestingPlatformCommandLineArguments>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\PipeWire.NET\PipeWire.NET.csproj" />
-    <ProjectReference Include="..\..\src\PipeWire.NET.Media\PipeWire.NET.Media.csproj" />
-    <ProjectReference Include="..\..\src\PipeWire.NET.Portal\PipeWire.NET.Portal.csproj" />
+    <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
+    <PackageReference Include="MSTest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/PipeWire.NET/PipeWire.NET.csproj" />
+    <ProjectReference Include="../../src/PipeWire.NET.Media/PipeWire.NET.Media.csproj" />
+    <ProjectReference Include="../../src/PipeWire.NET.Portal/PipeWire.NET.Portal.csproj" />
   </ItemGroup>
 </Project>

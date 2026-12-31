@@ -1,5 +1,4 @@
 using System.Text;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using PipeWire.NET.Interop;
 using PipeWire.NET.Media;
 using PipeWire.NET.Spa;
@@ -14,16 +13,6 @@ namespace PipeWire.NET.Tests;
 [TestClass]
 public sealed class DrmFormatTests
 {
-    /// <summary>Renders a fourcc back into the four characters it packs, for readable failures.</summary>
-    private static string Tag(uint fourcc)
-    {
-        uint v = fourcc & ~NativeLibdrm.DRM_FORMAT_BIG_ENDIAN;
-        StringBuilder sb = new(4);
-        for (int i = 0; i < 4; i++)
-            sb.Append((char)((v >> (8 * i)) & 0xFF));
-        return sb.ToString();
-    }
-
     [TestMethod]
     public void FourccPacksItsCharactersLittleEndian()
     {
@@ -132,7 +121,9 @@ public sealed class DrmFormatTests
         {
             uint fourcc = DrmFormat.FromVideoFormat(format);
             if (fourcc == DrmFormat.Invalid)
+            {
                 continue;
+            }
 
             mapped++;
             Assert.IsFalse(
@@ -167,5 +158,18 @@ public sealed class DrmFormatTests
     {
         Assert.AreEqual(DrmFormat.FromVideoFormat(spa), DrmFormat.FromPixelFormat(pixel));
         Assert.AreNotEqual(DrmFormat.Invalid, DrmFormat.FromPixelFormat(pixel));
+    }
+
+    /// <summary>Renders a fourcc back into the four characters it packs, for readable failures.</summary>
+    private static string Tag(uint fourcc)
+    {
+        uint v = fourcc & ~NativeLibdrm.DRM_FORMAT_BIG_ENDIAN;
+        StringBuilder sb = new(4);
+        for (int i = 0; i < 4; i++)
+        {
+            sb.Append((char)((v >> (8 * i)) & 0xFF));
+        }
+
+        return sb.ToString();
     }
 }
