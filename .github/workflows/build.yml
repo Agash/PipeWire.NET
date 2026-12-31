@@ -21,10 +21,8 @@ env:
 jobs:
   build_and_test:
     name: Build, Test, and Pack
-    # Not ubuntu-latest: that is still 24.04, whose PipeWire is 1.0.5, and the upstream PPA only
-    # reaches 1.0.7 there. 26.04 ships 1.6.2, which is the series these bindings are generated
-    # against. Anything older is refused at pw_init rather than hanging, so a runner that drifts
-    # back says so immediately.
+    # 24.04 has PipeWire 1.0.5, which the library refuses; 26.04 has 1.6.2, enough for the tests without a daemon. Those
+    # with one run in a container with the current release.
     runs-on: ubuntu-26.04
 
     permissions:
