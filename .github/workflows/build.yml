@@ -150,9 +150,7 @@ jobs:
           --filter "TestCategory=RequiresGpu&TestCategory!=RequiresGStreamer"
           --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output dmabuf.cobertura.xml
 
-      # Not gating: a hosted runner does not reliably keep a pipewiresink producer going.
       - name: End-to-end tests with GStreamer
-        continue-on-error: true
         run: >-
           docker run --rm --cap-add SYS_PTRACE -v "$HOME:$HOME" -v "$DOTNET_ROOT:$DOTNET_ROOT:ro" -w "$PWD"
           -e HOME -e PATH -e DOTNET_ROOT -e CI -e RUNNER_TEMP -e PWNET_TEST_LOG_LEVEL
@@ -170,8 +168,8 @@ jobs:
           if-no-files-found: warn
           path: "**/*.cobertura.xml"
 
+      # On every run, as packing also checks the package's API against each framework.
       - name: Pack
-        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         run: |
           dotnet pack src/PipeWire.NET/PipeWire.NET.csproj --no-build -c Release -o ${{ env.NuGetDirectory }}
           dotnet pack src/PipeWire.NET.Media/PipeWire.NET.Media.csproj --no-build -c Release -o ${{ env.NuGetDirectory }}

@@ -4,4 +4,10 @@
   <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
     <Features>$(Features);updated-memory-safety-rules;runtime-async=on</Features>
   </PropertyGroup>
+
+  <!-- .NET 11 needs no async state machines, so their attribute is on the methods of net10.0 alone. It is no part of the
+       API. -->
+  <ItemGroup>
+    <ApiCompatExcludeAttributesFile Include="$(MSBuildThisFileDirectory)PackageValidation.ExcludedAttributes.txt" />
+  </ItemGroup>
 </Project>
