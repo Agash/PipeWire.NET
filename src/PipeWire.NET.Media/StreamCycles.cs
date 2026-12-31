@@ -22,8 +22,6 @@ internal sealed partial class StreamCycles(PipeWireStreamCore core, ILogger logg
     private unsafe spa_io_position* _position;
     private unsafe spa_io_rate_match* _rateMatch;
 
-    private PipeWireStreamState _state;
-
     /// <summary>Gets a value indicating whether the daemon has made this stream the driver of its graph.</summary>
     internal bool IsDriving
     {
@@ -195,7 +193,7 @@ internal sealed partial class StreamCycles(PipeWireStreamCore core, ILogger logg
     /// <param name="state">The state.</param>
     internal void OnStateChanged(PipeWireStreamState state)
     {
-        _state = state;
+        _timer.State = state;
         ApplyTimer();
     }
 
@@ -254,7 +252,7 @@ internal sealed partial class StreamCycles(PipeWireStreamCore core, ILogger logg
 
     private void ApplyTimer()
     {
-        if (!_timer.Apply(_state))
+        if (!_timer.Apply())
         {
             LogTimerRefused();
         }

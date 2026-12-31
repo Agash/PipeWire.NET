@@ -22,18 +22,22 @@ internal sealed class DriveTimer(PipeWireStreamCore core)
     /// <summary>Gets or sets how long from one cycle to the next, null for none.</summary>
     internal TimeSpan? Interval { get; set; }
 
+    /// <summary>Gets or sets the stream's state.</summary>
+    internal PipeWireStreamState State { get; set; }
+
     /// <summary>Starts or stops the timer to match the interval and the stream's state.</summary>
-    /// <param name="state">The state.</param>
     /// <returns>False when the loop has no timers, or refused this one.</returns>
-    internal bool Apply(PipeWireStreamState state)
+    internal bool Apply()
     {
-        TimeSpan? interval = state == PipeWireStreamState.Streaming ? Interval : null;
         using StreamAccess access = core.Enter();
         if (!access.IsOpen)
         {
             return true;
         }
 
+        // Read under the lock: the interval is set on any thread and the state on the loop, and whichever applies last
+        // has to see both.
+        TimeSpan? interval = State == PipeWireStreamState.Streaming ? Interval : null;
         unsafe
         {
             if (_timer is null && interval is null)

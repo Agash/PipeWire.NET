@@ -82,6 +82,7 @@ A project that turns on C# 15's memory safety rules sees which members are `unsa
 
 ### Fixed
 
+- `DriveInterval` set while the stream was starting could leave the timer off.
 - A video output lost frames that were removed while they were written, and stamped synchronisation points late or not
   at all.
 - `RequestFormat` on a DMA-BUF output went back to frames in memory, and the allocator got the size of the constructor

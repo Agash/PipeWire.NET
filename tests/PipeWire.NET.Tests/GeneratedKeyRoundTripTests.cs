@@ -342,7 +342,7 @@ public sealed class GeneratedKeyRoundTripTests
             CultureInfo.InvariantCulture,
             $"pwnet-drivetimer-{Environment.ProcessId}"
         );
-        int cycles = 0;
+        var cycles = new Tally();
 
         await using var output = new PipeWireAudioOutput(
             ctx,
@@ -354,7 +354,7 @@ public sealed class GeneratedKeyRoundTripTests
 
         output.FillSamples = buffer =>
         {
-            Interlocked.Increment(ref cycles);
+            cycles.Increment();
             buffer.Samples.Clear();
             return buffer.Samples.Length;
         };
@@ -380,26 +380,82 @@ public sealed class GeneratedKeyRoundTripTests
 
         Assert.IsTrue(output.IsDriving, "the stream asked to drive the graph and does not");
 
-        // Nothing else runs cycles, so all that come from here on are the timer's.
-        output.DriveInterval = TimeSpan.FromMilliseconds(20);
-        Volatile.Write(ref cycles, 0);
-        // A measured window: the cycles counted in it give the driving rate.
-        await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, cts.Token);
+        // Nothing else runs cycles, so all that come from here on are the timer's. Set while the output may still be
+        // starting, as a producer would.
+        var interval = TimeSpan.FromMilliseconds(20);
+        output.DriveInterval = interval;
+        const int Expected = 25;
+        int before = cycles;
+        long start = TimeProvider.System.GetTimestamp();
+        await cycles
+            .AtLeast(before + Expected)
+            .WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token)
+            .OrFail("the drive timer ran no 25 cycles");
 
-        int seen = Volatile.Read(ref cycles);
-
-        // 20ms over 500ms is about 25 cycles. Asserting a lower bound well under that keeps this
-        // from failing on a loaded box while still catching a timer that never fires at all.
+        // A machine under load runs them late, never early.
         Assert.IsGreaterThan(
-            4,
-            seen,
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"the drive timer produced only {seen} cycles in 500ms"
-            )
+            interval * (Expected - 5),
+            TimeProvider.System.GetElapsedTime(start),
+            "the cycles came faster than the interval"
         );
 
         // And the stream survived being driven, rather than erroring out partway.
         Assert.IsNotNull(output.Queue, "the stream stopped answering after being put on a timer");
+    }
+
+    /// <summary>The interval is set at the very moment the stream starts running, and the timer runs all the same.</summary>
+    [TestMethod]
+    public async Task DriveInterval_SetWhileTheStreamStarts_StillDrives()
+    {
+        using var cts = new CancellationTokenSource(_budget, TimeProvider.System);
+        await using var ctx = new PipeWireContext(
+            "pwnet-driverace",
+            ConsoleTestLoggerFactory.Instance
+        );
+        await ctx.StartAsync(cts.Token);
+        string name = $"pwnet-driverace-{Guid.NewGuid():N}";
+        var cycles = new Tally();
+        await using var output = new PipeWireAudioOutput(
+            ctx,
+            name,
+            Rate,
+            Channels,
+            AudioSampleFormat.F32Le
+        );
+        output.FillSamples = buffer =>
+        {
+            cycles.Increment();
+            buffer.Samples.Clear();
+            return buffer.Samples.Length;
+        };
+        bool running = false;
+        output.StateChanged += (_, change) =>
+            Volatile.Write(ref running, change.Current == PipeWireStreamState.Streaming);
+        output.Connect(
+            options: new() { AutoConnect = false, Driver = true },
+            cancellationToken: TestContext.CancellationToken
+        );
+        uint node = await output.WaitForNodeIdAsync(cts.Token);
+
+        // Setting it takes the lock the loop holds while it changes the state, so the last of these spans the change.
+        var setting = Task.Run(
+            () =>
+            {
+                while (!Volatile.Read(ref running))
+                {
+                    cts.Token.ThrowIfCancellationRequested();
+                    output.DriveInterval = TimeSpan.FromMilliseconds(20);
+                }
+            },
+            cts.Token
+        );
+        await using var capture = new PipeWireAudioCapture(ctx, $"{name}-sink");
+        capture.Connect(PipeWireTarget.Id(node), cancellationToken: TestContext.CancellationToken);
+        await setting;
+
+        await cycles
+            .AtLeast(cycles + 5)
+            .WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System, cts.Token)
+            .OrFail("the timer was switched off by the state from before");
     }
 }
