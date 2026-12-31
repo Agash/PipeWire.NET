@@ -91,6 +91,10 @@ public sealed class ExportedNodeGStreamerTests : PipeWireTestBase
         // min-buffers: pipewiresrc asks for one by default and negotiates two, so any moment
         // GStreamer holds both (filesink writing, the machine loaded) drops a whole cycle. Sixteen
         // is the headroom upstream's property exists to give a consumer that must not drop.
+        // stream.is-live=false: a live pipewiresrc holds each buffer until the pipeline's clock reaches its time, counted
+        // from the first one. That clock follows the graph's driver, so a driver that changes in between can leave it
+        // waiting for good. What arrives is the point here and not when; async=false, as no buffer comes before the
+        // pipeline plays.
         // GST_DEBUG has pipewiresrc's own account of each buffer, and PIPEWIRE_DEBUG its stream's warnings: an input
         // stream with no free buffer drops the cycle and says so ("out of buffers on port", audioconvert), which is
         // what tells a consumer overrun from data lost at this end.
@@ -101,19 +105,21 @@ public sealed class ExportedNodeGStreamerTests : PipeWireTestBase
                     "-q",
                     "pipewiresrc",
                     $"target-object={name}",
+                    "stream-properties=props,stream.is-live=false",
                     "num-buffers=40",
                     "min-buffers=16",
                     "!",
                     $"audio/x-raw,format=F32LE,channels={Stereo},rate={Rate}",
                     "!",
                     "filesink",
+                    "async=false",
                     $"location={output}",
                 ],
                 cts.Token,
                 _budget,
                 new Dictionary<string, string>
                 {
-                    ["GST_DEBUG"] = "pipewiresrc:6",
+                    ["GST_DEBUG"] = "pipewiresrc:6,basesrc:6,pipewireclock:5",
                     ["GST_DEBUG_NO_COLOR"] = "1",
                     ["PIPEWIRE_DEBUG"] = "2",
                 }
