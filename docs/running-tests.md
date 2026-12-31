@@ -21,6 +21,9 @@ the socket, configuration, state and data. WirePlumber keeps defaults, routes an
 folder, so a separate socket alone would still write into the desktop's. `--without-hardware` leaves the
 sound cards to the desktop session, and `--null-audio` adds null devices in their place.
 
+On a machine with an older PipeWire, `eng/session/Dockerfile` has the current one; its first lines show
+how to run a session in it.
+
 ## Everything
 
 ```bash

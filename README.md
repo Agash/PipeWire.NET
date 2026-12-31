@@ -328,8 +328,8 @@ CI regenerates them and fails if the committed files differ.
 
 ### PipeWire version policy
 
-`dotnet run eng/Verify.cs` runs every test on a desktop machine with the pinned release. CI runs the
-PipeWire of its Ubuntu runner (1.6.2 on Ubuntu 26.04).
+`dotnet run eng/Verify.cs` runs every test on a desktop machine with the pinned release. CI runs
+the daemon tests in a Debian testing container, which has the current release.
 
 Older daemons are not rejected and should mostly work: the library binds a small, long-stable part
 of the protocol. What an older daemon can lack is usually a whole interface, and binding one that is

@@ -98,6 +98,13 @@ jobs:
           tail -120 "$RUNNER_TEMP/pw-native-nodaemon.log" 2>/dev/null || echo "(no native log)"
           echo "::endgroup::"
 
+      # Ubuntu 26.04 has PipeWire 1.6.2, whose daemon stops reading a client for good when a metadata store it is binding
+      # goes away (fixed in 1.6.9). With WirePlumber as that client the whole session stands still.
+      - name: Prepare a container with the current PipeWire
+        run: |
+          docker build --pull --build-arg USER_ID="$(id -u)" -t pipewire-session eng/session
+          docker run --rm pipewire-session sh -c 'pipewire --version; wireplumber --version'
+
       - name: Graph tests against a real daemon
         env:
           # The image installs the tools, so one that is missing is a broken image and no reason to skip.
@@ -105,7 +112,9 @@ jobs:
           PWNET_TEST_TRACE: ${{ runner.temp }}/daemon.trace
         timeout-minutes: 25
         run: >-
-          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --limit 900 --
+          docker run --rm --cap-add SYS_PTRACE -v "$HOME:$HOME" -v "$DOTNET_ROOT:$DOTNET_ROOT:ro" -w "$PWD"
+          -e HOME -e PATH -e DOTNET_ROOT -e CI -e RUNNER_TEMP -e PWNET_TEST_LOG_LEVEL -e PWNET_REQUIRE_TOOLS -e PWNET_TEST_TRACE
+          pipewire-session dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --limit 900 --
           dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1
           --filter "TestCategory=RequiresDaemon&TestCategory!=RequiresGpu&TestCategory!=RequiresGStreamer&TestCategory!=PenTest&TestCategory!=KillsTheDaemon"
           --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output daemon.cobertura.xml
@@ -136,7 +145,9 @@ jobs:
       - name: DMA-BUF lifetime tests
         continue-on-error: true
         run: >-
-          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
+          docker run --rm --cap-add SYS_PTRACE -v "$HOME:$HOME" -v "$DOTNET_ROOT:$DOTNET_ROOT:ro" -w "$PWD"
+          -e HOME -e PATH -e DOTNET_ROOT -e CI -e RUNNER_TEMP -e PWNET_TEST_LOG_LEVEL
+          pipewire-session dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
           dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1
           --filter "TestCategory=RequiresGpu&TestCategory!=RequiresGStreamer"
           --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output dmabuf.cobertura.xml
@@ -145,7 +156,9 @@ jobs:
       - name: End-to-end tests with GStreamer
         continue-on-error: true
         run: >-
-          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
+          docker run --rm --cap-add SYS_PTRACE -v "$HOME:$HOME" -v "$DOTNET_ROOT:$DOTNET_ROOT:ro" -w "$PWD"
+          -e HOME -e PATH -e DOTNET_ROOT -e CI -e RUNNER_TEMP -e PWNET_TEST_LOG_LEVEL
+          pipewire-session dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
           dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1
           --filter "TestCategory=RequiresGStreamer&TestCategory!=RequiresGpu&TestCategory!=PenTest"
           --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output gstreamer.cobertura.xml

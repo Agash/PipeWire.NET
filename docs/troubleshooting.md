@@ -103,6 +103,11 @@ touched. Ordinary desktop sessions grant everything; portals and security contex
 registers the type is not loaded. Devices need `libpipewire-module-client-device`, which
 `client.conf` loads unless it has been turned off. Nodes and metadata are loaded by default.
 
+**The whole session stops linking after a store of mine went away.** A PipeWire defect, fixed in
+1.6.9. An older daemon never reads a client again when the metadata store that client is binding goes
+away, and the session manager binds every store it sees. Afterwards `wpctl` and `pw-dump` hang until
+WirePlumber is restarted. Keep a store published for as long as the program runs, or update PipeWire.
+
 **A device I served is selectable but carries no audio.** Expected: a device announces its child
 nodes separately, and this library does not publish them for you. For audio, publish a virtual sink
 instead. [serving.md](serving.md) explains the split.
