@@ -6,7 +6,7 @@
 //   --without-hardware   leave the sound cards to the machine's desktop session
 //   --null-audio         give the session null devices to play to and record from
 //   --logs <folder>      where the daemons' logs go (default artifacts/session)
-//   --limit <seconds>    show the stacks of a command that takes longer, and end it with 124
+//   --limit <seconds>    show what a command that takes longer and the session are doing, and end it with 124
 //
 // The exit code is the command's own.
 
@@ -88,15 +88,10 @@ async Task<int> RunAsync(string[] command)
     }
     catch (OperationCanceledException)
     {
-        // Only root may read the stacks of a process that is not the reader's own child.
-        CommandOutput stacks = await Commands.CaptureAsync([
-            "sudo",
-            "-n",
-            "eu-stack",
-            "-p",
-            process.Id.ToString(CultureInfo.InvariantCulture),
-        ]);
-        Report.Group("stacks of the command", [stacks.Text, stacks.Errors]);
+        // Before the command ends: a client that hangs can be what the session waits for.
+        await session.ShowStateAsync();
+        await session.ShowStacksAsync();
+        await Commands.ShowStacksAsync(process.Id);
         Report.Error($"{command[0]} was still running after {limit.TotalSeconds} s.");
         process.Kill(entireProcessTree: true);
         await process.WaitForExitAsync();

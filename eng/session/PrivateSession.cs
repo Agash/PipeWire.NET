@@ -102,6 +102,13 @@ sealed partial class PrivateSession : IAsyncDisposable
         }
     }
 
+    // What the daemon and the session manager are doing.
+    public async Task ShowStacksAsync()
+    {
+        await Commands.ShowStacksAsync(DaemonId);
+        await Commands.ShowStacksAsync(ManagerId);
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (Process? process in new[] { _manager, _daemon, _bus })

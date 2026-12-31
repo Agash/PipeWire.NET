@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 
 // Runs other programs.
 static class Commands
@@ -55,6 +56,22 @@ static class Commands
         catch (Win32Exception missing)
         {
             return new(127, "", $"{command[0]}: {missing.Message}");
+        }
+    }
+
+    // The stacks of a process and of everything it started.
+    public static async Task ShowStacksAsync(int process)
+    {
+        string id = process.ToString(CultureInfo.InvariantCulture);
+        string name = (await CaptureAsync(["ps", "-o", "args=", "-p", id])).Text.Trim();
+
+        // Only root may read a process that is not the reader's own child.
+        CommandOutput stacks = await CaptureAsync(["sudo", "-n", "eu-stack", "-p", id]);
+        Report.Group($"stacks of {id}: {name}", [stacks.Text, stacks.Errors]);
+        CommandOutput children = await CaptureAsync(["pgrep", "-P", id]);
+        foreach (string child in children.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            await ShowStacksAsync(int.Parse(child, CultureInfo.InvariantCulture));
         }
     }
 }
