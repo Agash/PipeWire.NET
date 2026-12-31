@@ -235,13 +235,14 @@ public sealed class GStreamerIntegrationTests : PipeWireTestBase
     [TestMethod]
     [TestCategory("Integration")]
     [TestCategory("RequiresDaemon")]
+    [ExpectsLibraryError("target not found")]
     public async Task AConsumerThatStaysWithItsSource_EndsWhenTheSourceGoes()
     {
         // By default the daemon reattaches a stream whose source disappears to another one. For a
         // media player that is convenient; for anything that cares which device it is reading it is
         // silent substitution, with frames still arriving from somewhere else. The opt-out has to
-        // actually reach the connect flags, which is what this checks: the stream must leave
-        // Streaming when its only source goes, rather than carrying on against a different node.
+        // actually reach the connect flags, which is what this checks: the session manager ends the
+        // stream with an error when its only source goes, rather than linking it to a different node.
         GstTestSource.RequireGStreamer();
 
         await using var ctx = new PipeWireContext("test", ConsoleTestLoggerFactory.Instance);
@@ -250,7 +251,9 @@ public sealed class GStreamerIntegrationTests : PipeWireTestBase
         const string Node = "gst-stay";
         var states = new System.Collections.Concurrent.ConcurrentQueue<PipeWireStreamState>();
         var streamed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var left = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource<string?>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
 
         await using var cap = new PipeWireVideoCapture(ctx, $"{Node}-sink");
         cap.StateChanged += (_, s) =>
@@ -260,9 +263,9 @@ public sealed class GStreamerIntegrationTests : PipeWireTestBase
             {
                 streamed.TrySetResult();
             }
-            else if (streamed.Task.IsCompleted)
+            else if (s.Current == PipeWireStreamState.Error)
             {
-                left.TrySetResult();
+                ended.TrySetResult(s.Error);
             }
         };
 
@@ -293,17 +296,14 @@ public sealed class GStreamerIntegrationTests : PipeWireTestBase
             await src.DisposeAsync();
         }
 
-        await left.Task.WaitAsync(
+        // The links go first, so the stream may pause before the session manager's answer comes.
+        string? error = await ended.Task.WaitAsync(
             TimeSpan.FromSeconds(15),
             TimeProvider.System,
             TestContext.CancellationToken
         );
 
-        Assert.AreNotEqual(
-            PipeWireStreamState.Streaming,
-            states.Last(),
-            $"the stream stayed streaming after its source went: {string.Join(" -> ", states)}"
-        );
+        Assert.AreEqual("target not found", error, string.Join(" -> ", states));
     }
 
     [TestMethod]
