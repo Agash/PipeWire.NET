@@ -213,9 +213,9 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
 
     // ------------------------------------------------------------------ producers behaving badly
     [TestMethod]
-    // With no fallback allowed, WirePlumber answers the lost target by erroring the stream: the
-    // consumer being told, which is what "rather than hanging" below asks for.
-    [ExpectsLibraryError("defined target not found")]
+    // WirePlumber answers the lost target by erroring the stream: the consumer being told, which is what "rather than
+    // left hanging" below asks for.
+    [ExpectsLibraryError("target not found")]
     public async Task AProducerThatDisappearsMidStream_LeavesTheConsumerUsable()
     {
         Require();
@@ -230,14 +230,10 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
         var frames = new Tally();
         var states = new List<PipeWireStreamState>();
 
-        // node.dont-fallback: once its producer is gone WirePlumber would otherwise move the
-        // consumer to the default video source, which is some other device (on the lab box an
-        // unfed loopback camera that fails to start). Surviving the loss is the subject here, and
-        // with the fallback refused the loss is reported to the stream as an error.
-        await using var capture = new PipeWireVideoCapture(ctx, "pwnet-vanish-consumer")
-        {
-            ExtraProperties = new Dictionary<string, string> { ["node.dont-fallback"] = "true" },
-        };
+        // EndsWithTarget: once its producer is gone WirePlumber would otherwise move the consumer to the default video
+        // source, which is some other device (on the lab box an unfed loopback camera that fails to start). Surviving the
+        // loss is the subject here, and a stream that ends with its target is told of it with an error.
+        await using var capture = new PipeWireVideoCapture(ctx, "pwnet-vanish-consumer");
         capture.FrameReady += (_, _) => frames.Increment();
         var errored = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         capture.StateChanged += (_, s) =>
@@ -265,7 +261,7 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
 
             capture.Connect(
                 PipeWireTarget.Id(nodeId),
-                new() { PreferredFormats = [PixelFormat.Bgra] },
+                new() { PreferredFormats = [PixelFormat.Bgra], EndsWithTarget = true },
                 TestContext.CancellationToken
             );
             await frames
@@ -279,9 +275,8 @@ public sealed class RealProducerMatrixTests : PipeWireTestBase
             .WaitUntilAsync(g => g.GetNode(nodeId) is null, cts.Token)
             .WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
 
-        // The consumer must survive its producer, and must be told rather than left hanging: with
-        // no fallback allowed, the session manager's answer to the lost target is a stream error,
-        // and that has to reach this stream's state.
+        // The consumer must survive its producer, and must be told rather than left hanging: the session manager's
+        // answer to the lost target is a stream error, and that has to reach this stream's state.
         await errored.Task.WaitAsync(TimeSpan.FromSeconds(20), TimeProvider.System, cts.Token);
         lock (states)
         {

@@ -55,7 +55,7 @@ internal sealed class CliTool
     public static CliTool Require(string name) => Find(name) ?? SkipBecauseMissing(name);
 
     /// <summary>Runs the tool to completion and captures both streams.</summary>
-    /// <exception cref="TimeoutException">It did not exit within <paramref name="timeout"/>.</exception>
+    /// <exception cref="TimeoutException">It did not exit within <paramref name="timeout"/>, or the test was over before.</exception>
     public async Task<(int ExitCode, string Stdout, string Stderr)> RunAsync(
         string[] args,
         CancellationToken cancellationToken,
@@ -82,8 +82,9 @@ internal sealed class CliTool
         using Process proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"failed to start {Path}");
 
-        Task<string> stdout = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> stderr = proc.StandardError.ReadToEndAsync(cancellationToken);
+        // Read to the end whatever happens: what a tool said before it hung is the only account of why.
+        Task<string> stdout = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        Task<string> stderr = proc.StandardError.ReadToEndAsync(CancellationToken.None);
 
         using var timer = new CancellationTokenSource(
             timeout ?? TimeSpan.FromSeconds(15),
@@ -109,12 +110,11 @@ internal sealed class CliTool
             { /* already gone */
             }
 
-            if (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-
-            throw new TimeoutException($"{Name} did not exit", exception);
+            string said = (await stdout) + (await stderr);
+            throw new TimeoutException(
+                $"{Name} did not exit; the end of its output: {said[Math.Max(0, said.Length - 6000)..]}",
+                exception
+            );
         }
 
         return (proc.ExitCode, await stdout, await stderr);
