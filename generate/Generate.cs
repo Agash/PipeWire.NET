@@ -126,8 +126,8 @@ Task<string> FetchAsync(string name) =>
     PinnedHeaders.FetchAsync(
         cache,
         name,
-        inputs[name]!["url"]!.GetValue<string>(),
-        inputs[name]!["sha256"]!.GetValue<string>()
+        inputs[name]!["repository"]!.GetValue<string>(),
+        inputs[name]!["commit"]!.GetValue<string>()
     );
 
 static string SourcePath([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;

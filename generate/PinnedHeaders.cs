@@ -1,57 +1,30 @@
-using System.Formats.Tar;
-using System.IO.Compression;
-using System.Security.Cryptography;
+using System.Diagnostics;
 
-// The native headers the bindings come from, at the versions inputs.json pins.
+// The native headers the bindings come from, at the commits inputs.json pins. A commit's id is the hash of everything in
+// it and git checks it, while the archives a forge makes of a commit change with the forge.
 static class PinnedHeaders
 {
     public static async Task<string> FetchAsync(
         string cacheDir,
         string name,
-        string url,
-        string sha256
+        string repository,
+        string commit
     )
     {
         string dir = Path.Combine(cacheDir, name);
-        string archive = Path.Combine(cacheDir, $"{name}.tar.gz");
-        string marker = Path.Combine(dir, ".sha256");
-        if (File.Exists(marker) && (await File.ReadAllTextAsync(marker)).Trim() == sha256)
+        string marker = Path.Combine(dir, ".commit");
+        if (File.Exists(marker) && (await File.ReadAllTextAsync(marker)).Trim() == commit)
         {
-            return SingleSubdirectory(dir);
-        }
-
-        Directory.CreateDirectory(cacheDir);
-        using (HttpClient http = new())
-        {
-            await using Stream body = await http.GetStreamAsync(new Uri(url));
-            await using FileStream file = File.Create(archive);
-            await body.CopyToAsync(file);
-        }
-
-        string actual;
-        await using (FileStream hashed = File.OpenRead(archive))
-        {
-            actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(hashed));
-        }
-
-        if (!string.Equals(actual, sha256, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidDataException(
-                $"{name}: {url} hashed to {actual}, inputs.json pins {sha256}."
-            );
+            return dir;
         }
 
         Folders.Delete(dir);
         Directory.CreateDirectory(dir);
-        await using (FileStream file = File.OpenRead(archive))
-        await using (GZipStream gzip = new(file, CompressionMode.Decompress))
-        {
-            await TarFile.ExtractToDirectoryAsync(gzip, dir, overwriteFiles: true);
-        }
-
-        await File.WriteAllTextAsync(marker, sha256);
-        File.Delete(archive);
-        return SingleSubdirectory(dir);
+        await GitAsync(dir, "init", "--quiet");
+        await GitAsync(dir, "fetch", "--quiet", "--depth", "1", repository, commit);
+        await GitAsync(dir, "checkout", "--quiet", "--detach", commit);
+        await File.WriteAllTextAsync(marker, commit);
+        return dir;
     }
 
     // pipewire/version.h is written by meson from version.h.in; the numbers are the pinned release's.
@@ -67,8 +40,17 @@ static class PinnedHeaders
         File.WriteAllText(Path.Combine(directory, "version.h"), header);
     }
 
-    private static string SingleSubdirectory(string dir) =>
-        Directory.GetDirectories(dir) is [string only]
-            ? only
-            : throw new InvalidDataException($"{dir} should hold one extracted root.");
+    private static async Task GitAsync(string dir, params string[] arguments)
+    {
+        using Process git = Process.Start(
+            new ProcessStartInfo("git", arguments) { WorkingDirectory = dir }
+        )!;
+        await git.WaitForExitAsync();
+        if (git.ExitCode != 0)
+        {
+            throw new InvalidOperationException(
+                $"git {string.Join(' ', arguments)} ended with {git.ExitCode}."
+            );
+        }
+    }
 }
