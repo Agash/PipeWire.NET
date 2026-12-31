@@ -43,32 +43,16 @@ jobs:
         with:
           fetch-depth: 0   # MinVer needs full history
 
-      - name: Install PipeWire, session tools, dev headers, libclang
-        # One update and one install for everything this job needs later: the dev headers for
-        # the build and binding check, the daemon plus session manager plus GStreamer sinks for
-        # the test legs. Installing the daemons early starts nothing; each leg starts its own
-        # throwaway session through build/session.sh.
+      # The daemons start with the legs that need them: each runs in a session of its own (eng/Session.cs).
+      - name: Install PipeWire and the tools the tests drive
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            libpipewire-0.3-0 \
-            libpipewire-0.3-dev \
-            libclang-dev \
-            pkg-config \
-            dbus \
-            pipewire wireplumber pipewire-bin \
-            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire             elfutils
-
-      - name: Report the PipeWire that was installed
-        run: |
-          echo "libpipewire: $(pkg-config --modversion libpipewire-0.3 2>/dev/null || echo unknown)"
-          echo "pinned:      $(tr -d '[:space:]' < generate/HEADER-VERSION)"
+            pipewire wireplumber pipewire-bin dbus elfutils \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire
 
       - uses: actions/setup-dotnet@v6
         with:
-          # net11.0 target requires the .NET 11 preview SDK alongside the .NET 10 SDK.
-          # global.json (rollForward latestFeature, allowPrerelease) then selects the 11 SDK,
-          # which builds both the net10.0 and net11.0 target frameworks.
           dotnet-version: |
             10.0.x
             11.0.x
@@ -85,53 +69,8 @@ jobs:
         run: dotnet build PipeWire.NET.slnx --no-restore -c Release
 
       - name: Test (non-integration on host runner)
-        run: dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output unit.cobertura.xml
+        run: dotnet test --solution PipeWire.NET.slnx --no-build -c Release --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output unit.cobertura.xml
              --filter "TestCategory!=Integration"
-
-      - name: Install ClangSharpPInvokeGenerator + native runtime packages
-        run: |
-          dotnet tool install --global ClangSharpPInvokeGenerator --version 23.1.5
-          # The dotnet tool packaging does not bundle libclang/libClangSharp;
-          # pull matching native packages and let generate.sh point LD at them.
-          mkdir -p /tmp/clangsharp-bootstrap
-          cd /tmp/clangsharp-bootstrap
-          dotnet new console -o dummy -n dummy --force
-          cd dummy
-          dotnet add package libclang.runtime.linux-x64        --version 23.1.5
-          dotnet add package libClangSharp.runtime.linux-x64   --version 23.1.5
-
-      - name: Verify generated bindings are up to date
-        run: |
-          # The committed bindings are generated against one PipeWire version, recorded in
-          # generate/HEADER-VERSION. Regenerating against a different one produces a diff that says
-          # nothing about whether the bindings are current, only that the runner's distribution is
-          # on another release, so the comparison is only run when the runner can actually provide
-          # the pinned headers. Skipping loudly beats failing for a reason nobody can act on.
-          PINNED="$(tr -d '[:space:]' < generate/HEADER-VERSION)"
-          HAVE="$(pkg-config --modversion libpipewire-0.3 2>/dev/null || echo unknown)"
-
-          if [ "$PINNED" != "$HAVE" ]; then
-            echo "::notice::Skipping the binding check: pinned to PipeWire $PINNED, this runner has $HAVE."
-            echo "Regenerate on a machine with $PINNED, or move the pin with --allow-version-change."
-
-            # Pin rot. A skip that can never fail turns a green check into "never checked", so the
-            # one case that is not a runner accident is called out: a pin older than what every
-            # runner offers means nobody has regenerated for at least a release.
-            OLDEST="$(printf '%s\n%s\n' "$PINNED" "$HAVE" | sort -V | head -n1)"
-            if [ "$OLDEST" = "$PINNED" ] && [ "$PINNED" != "$HAVE" ]; then
-              echo "::warning::The binding pin ($PINNED) is older than this runner's PipeWire ($HAVE)."
-            fi
-
-            exit 0
-          fi
-
-          bash generate/generate.sh
-          if ! git diff --quiet -- src/PipeWire.NET/generated/; then
-            echo "::error::Generated bindings are out of date."
-            echo "Run 'bash generate/generate.sh' locally and commit the result."
-            git diff -- src/PipeWire.NET/generated/
-            exit 1
-          fi
 
       - name: Run Linux integration tests (against installed runtime, no daemon required)
         # Bounded, and traced. A test that hangs here produces no output at all - the runner shows
@@ -145,7 +84,7 @@ jobs:
           PIPEWIRE_DEBUG: "3"
           PIPEWIRE_LOG: ${{ runner.temp }}/pw-native-nodaemon.log
         timeout-minutes: 10
-        run: dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release
+        run: dotnet test --solution PipeWire.NET.slnx --no-build -c Release
              --filter "TestCategory=Integration&TestCategory!=RequiresDaemon&TestCategory!=PenTest&TestCategory!=KillsTheDaemon" --max-parallel-test-modules 1 --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output no-daemon.cobertura.xml
 
       - name: Name the test that hung
@@ -160,110 +99,50 @@ jobs:
           echo "::endgroup::"
 
       - name: Graph tests against a real daemon
-        # Gating. Registry enumeration, object creation and linking need only the daemon and the
-        # SPA support plugins, both of which a headless runner hosts reliably.
         env:
-          # The image installs pipewire-bin, so a missing pw-cli or wpctl here is a broken image,
-          # not a machine without the tools. Fail instead of quietly skipping the category.
+          # The image installs the tools, so one that is missing is a broken image and no reason to skip.
           PWNET_REQUIRE_TOOLS: "1"
-        run: |
-          source build/session.sh
-          pwnet_session_start
-          pwnet_session_run dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release \
-            --filter "TestCategory=RequiresDaemon&TestCategory!=RequiresGpu&TestCategory!=RequiresGStreamer&TestCategory!=PenTest&TestCategory!=KillsTheDaemon" --max-parallel-test-modules 1             --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output daemon.cobertura.xml
-          exit $PWNET_LAST_RC
-
-      - name: Session diagnostics
-        if: failure()
-        # "test timed out" is not diagnosable from a log. This is the state the daemon was in.
-        run: |
-          echo "::group::pipewire.log";    tail -300 "$RUNNER_TEMP/pipewire.log"    2>/dev/null || true; echo "::endgroup::"
-          echo "::group::wireplumber.log"; tail -300 "$RUNNER_TEMP/wireplumber.log" 2>/dev/null || true; echo "::endgroup::"
-          echo "::group::pw-dump"; pw-dump 2>&1 | head -400 || true; echo "::endgroup::"
-          echo "::group::wpctl status"; wpctl status 2>&1 || true; echo "::endgroup::"
-          echo "::group::links"; pw-link -l -I 2>&1 || true; echo "::endgroup::"
-          echo "::group::clients"; pw-cli ls Client 2>&1 || true; echo "::endgroup::"
-          echo "::group::metadata"; pw-metadata -n default 2>&1 || true; echo "::endgroup::"
+        run: >-
+          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
+          dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1
+          --filter "TestCategory=RequiresDaemon&TestCategory!=RequiresGpu&TestCategory!=RequiresGStreamer&TestCategory!=PenTest&TestCategory!=KillsTheDaemon"
+          --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output daemon.cobertura.xml
 
       - name: Native AOT publish and run
         timeout-minutes: 20
         env:
-          # The library's own log, at debug. The sample builds no logger, so without this there is
-          # nothing between "connected to daemon" and the point it stops.
           PIPEWIRE_DEBUG: "3"
-          PIPEWIRE_LOG: ${{ runner.temp }}/pw-native.log
-        # IsAotCompatible is an analyzer switch. This is the only thing that proves the graph
-        # actually links and that the published binary can talk to a daemon.
+        # The analyzers check the code; only a published binary that talks to a daemon shows that it links and runs.
+        # The sample ends with 1 where nothing sends video, which is every runner.
         run: |
-          dotnet publish samples/PipeWire.NET.SampleConsole/PipeWire.NET.SampleConsole.csproj             -f net11.0 -r linux-x64 -c Release -p:PublishAot=true -o "$RUNNER_TEMP/aot"
+          dotnet publish samples/PipeWire.NET.SampleConsole/PipeWire.NET.SampleConsole.csproj \
+            -f net11.0 -r linux-x64 -c Release -p:PublishAot=true -o "$RUNNER_TEMP/aot"
+          sample="$RUNNER_TEMP/aot/PipeWire.NET.SampleConsole"
+          if ldd "$sample" | grep -q libcoreclr; then echo "::error::not a native AOT binary"; exit 1; fi
 
-          BIN="$RUNNER_TEMP/aot/PipeWire.NET.SampleConsole"
-          test -x "$BIN"
-          ldd "$BIN" | grep -q libcoreclr && { echo "not a native AOT binary"; exit 1; }
+          status=0
+          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --limit 60 -- "$sample" > "$RUNNER_TEMP/aot.txt" || status=$?
+          cat "$RUNNER_TEMP/aot.txt"
+          grep -q "connected to daemon" "$RUNNER_TEMP/aot.txt"
+          test "$status" -le 1
 
-          source build/session.sh
-          pwnet_session_start
-
-          # Exit 1 is the sample's "no video source", which a headless runner has. Connecting and
-          # enumerating is what is being checked. Output goes through a file: a command
-          # substitution would run the helper in a subshell and lose PWNET_LAST_RC.
-          # Bounded, and the output is shown whichever way it goes. If the binary is still alive
-          # when the budget runs out, its stack is dumped before it is killed: the sample connects
-          # and then stops, and where it stops is the only thing that says why.
-          run_with_stack() {
-            "$BIN" >"$RUNNER_TEMP/aot-output.txt" 2>&1 &
-            local pid=$!
-            local waited=0
-            while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
-              sleep 2; waited=$((waited + 2))
-            done
-
-            if kill -0 "$pid" 2>/dev/null; then
-              echo "::group::stack of the hung sample (pid $pid)"
-              eu-stack -p "$pid" 2>&1 | head -80 || cat /proc/$pid/task/*/stack 2>/dev/null || true
-              echo "::endgroup::"
-              kill -9 "$pid" 2>/dev/null || true
-              wait "$pid" 2>/dev/null || true
-              return 124
-            fi
-
-            wait "$pid"
-          }
-
-          pwnet_session_run run_with_stack || true
-          OUT=$(cat "$RUNNER_TEMP/aot-output.txt")
-          echo "::group::sample output"
-          echo "$OUT"
-          echo "::endgroup::"
-
-          echo "$OUT" | grep -q "connected to daemon" || { echo "AOT binary did not reach the daemon"; exit 1; }
-          test $PWNET_LAST_RC -le 1
-
-      - name: DMA-BUF lifetime tests (no GPU required)
-        # The zero-copy path is excluded from every daemon leg by TestCategory!=RequiresGpu, so the
-        # shipped ConnectDmaBuf surface rides on nothing in CI. The lifetime assertions - buffer
-        # index reuse, descriptors returned on teardown - need a daemon and not a GPU, so they can
-        # run here; the import itself still cannot.
+      # A hosted runner has no GPU to import with, so only the lifetime of the buffers is checked here.
+      - name: DMA-BUF lifetime tests
         continue-on-error: true
-        run: |
-          source build/session.sh
-          pwnet_session_start
-          pwnet_session_run dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release \
-            --filter "TestCategory=RequiresGpu&TestCategory!=RequiresGStreamer" --max-parallel-test-modules 1             --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output dmabuf.cobertura.xml
-          echo "::notice::DMA-BUF leg exit $PWNET_LAST_RC (non-gating: a hosted runner has no GPU to import with)"
+        run: >-
+          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
+          dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1
+          --filter "TestCategory=RequiresGpu&TestCategory!=RequiresGStreamer"
+          --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output dmabuf.cobertura.xml
 
-      - name: Daemon end-to-end tests (GStreamer real sources)
-        # Non-gating, and now actually so. These exercise a real GStreamer to PipeWire graph and
-        # pass in a proper session, but GitHub's headless runners cannot reliably host a
-        # pipewiresink producer, so frames never arrive and the tests time out. Kept for signal;
-        # run locally for authoritative end-to-end validation.
+      # Not gating: a hosted runner does not reliably keep a pipewiresink producer going.
+      - name: End-to-end tests with GStreamer
         continue-on-error: true
-        run: |
-          source build/session.sh
-          pwnet_session_start
-          pwnet_session_run dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release \
-            --filter "TestCategory=RequiresGStreamer&TestCategory!=RequiresGpu&TestCategory!=PenTest" --max-parallel-test-modules 1             --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output gstreamer.cobertura.xml
-          exit $PWNET_LAST_RC
+        run: >-
+          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --
+          dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1
+          --filter "TestCategory=RequiresGStreamer&TestCategory!=RequiresGpu&TestCategory!=PenTest"
+          --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output gstreamer.cobertura.xml
 
       - name: Upload coverage reports
         # Every leg above writes its own report; the coverage job merges them with the Windows leg's.
@@ -324,7 +203,7 @@ jobs:
         run: dotnet build PipeWire.NET.slnx -c Release
 
       - name: Unit tests
-        run: dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release --filter "TestCategory!=Integration" --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output windows.cobertura.xml
+        run: dotnet test --solution PipeWire.NET.slnx --no-build -c Release --filter "TestCategory!=Integration" --coverage --coverage-settings coverage.settings.xml --coverage-output-format cobertura --coverage-output windows.cobertura.xml
 
       - name: Upload coverage reports
         if: always()
@@ -369,6 +248,39 @@ jobs:
             dotnet build "$project" -c Release -p:TargetFrameworks=net10.0
           done
 
+  generated:
+    name: Generated bindings are current
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+
+      # The headers come from the sources generate/inputs.json pins. The generator reads clang's own headers, of the
+      # major its libclang has.
+      - name: Install clang 23
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          sudo bash "$RUNNER_TEMP/llvm.sh" 23
+
+      - name: Regenerate
+        run: |
+          dotnet tool restore
+          dotnet run generate/Generate.cs
+
+      - name: Compare with the committed bindings
+        run: |
+          if [ -n "$(git status --porcelain -- src/PipeWire.NET/generated)" ]; then
+            echo "::error::The committed bindings differ from what generate/Generate.cs produces. Regenerate and commit."
+            git status --short -- src/PipeWire.NET/generated
+            git diff -- src/PipeWire.NET/generated | head -200
+            exit 1
+          fi
+
   aot_arm64:
     name: Native AOT and ABI on arm64
     # The reason to run arm64 at all is that the parts most likely to differ are the parts nothing
@@ -391,7 +303,7 @@ jobs:
       - name: Install PipeWire runtime and headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             libpipewire-0.3-0 libpipewire-0.3-dev pipewire wireplumber pipewire-bin elfutils
+          sudo apt-get install -y --no-install-recommends             pipewire wireplumber pipewire-bin dbus elfutils
 
       - uses: actions/setup-dotnet@v6
         with:
@@ -405,63 +317,27 @@ jobs:
       - name: ABI and unit tests
         # The struct layouts and enum widths are what arm64 is here to disagree about, and these
         # need no daemon.
-        run: |
-          dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings --no-build -c Release             --filter "TestCategory!=Integration"
+        run: dotnet test --solution PipeWire.NET.slnx --no-build -c Release --filter "TestCategory!=Integration"
 
       - name: Native AOT publish and run
         timeout-minutes: 20
         env:
-          # The library's own log, at debug. The sample builds no logger, so without this there is
-          # nothing between "connected to daemon" and the point it stops.
           PIPEWIRE_DEBUG: "3"
-          PIPEWIRE_LOG: ${{ runner.temp }}/pw-native.log
-        # Not on pull requests: it needs a session, and an arm64 runner for every push buys little
-        # against how rarely the interop layout moves.
+        # The analyzers check the code; only a published binary that talks to a daemon shows that it links and runs.
+        # The sample ends with 1 where nothing sends video, which is every runner.
+        # An arm64 session for every pull request buys little against how rarely the interop layout moves.
         if: github.event_name != 'pull_request'
         run: |
-          dotnet publish samples/PipeWire.NET.SampleConsole/PipeWire.NET.SampleConsole.csproj             -f net11.0 -r linux-arm64 -c Release -p:PublishAot=true -o "$RUNNER_TEMP/aot"
+          dotnet publish samples/PipeWire.NET.SampleConsole/PipeWire.NET.SampleConsole.csproj \
+            -f net11.0 -r linux-arm64 -c Release -p:PublishAot=true -o "$RUNNER_TEMP/aot"
+          sample="$RUNNER_TEMP/aot/PipeWire.NET.SampleConsole"
+          if ldd "$sample" | grep -q libcoreclr; then echo "::error::not a native AOT binary"; exit 1; fi
 
-          BIN="$RUNNER_TEMP/aot/PipeWire.NET.SampleConsole"
-          test -x "$BIN"
-          ldd "$BIN" | grep -q libcoreclr && { echo "not a native AOT binary"; exit 1; }
-          file "$BIN" | grep -q "ARM aarch64" || { echo "not an arm64 binary"; exit 1; }
-
-          source build/session.sh
-          pwnet_session_start
-
-          # Through a file, not a command substitution: the helper's exit code would not
-          # survive the subshell.
-          # Bounded, and the output is shown whichever way it goes. If the binary is still alive
-          # when the budget runs out, its stack is dumped before it is killed: the sample connects
-          # and then stops, and where it stops is the only thing that says why.
-          run_with_stack() {
-            "$BIN" >"$RUNNER_TEMP/aot-output.txt" 2>&1 &
-            local pid=$!
-            local waited=0
-            while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
-              sleep 2; waited=$((waited + 2))
-            done
-
-            if kill -0 "$pid" 2>/dev/null; then
-              echo "::group::stack of the hung sample (pid $pid)"
-              eu-stack -p "$pid" 2>&1 | head -80 || cat /proc/$pid/task/*/stack 2>/dev/null || true
-              echo "::endgroup::"
-              kill -9 "$pid" 2>/dev/null || true
-              wait "$pid" 2>/dev/null || true
-              return 124
-            fi
-
-            wait "$pid"
-          }
-
-          pwnet_session_run run_with_stack || true
-          OUT=$(cat "$RUNNER_TEMP/aot-output.txt")
-          echo "::group::sample output"
-          echo "$OUT"
-          echo "::endgroup::"
-
-          echo "$OUT" | grep -q "connected to daemon" || { echo "AOT binary did not reach the daemon"; exit 1; }
-          test $PWNET_LAST_RC -le 1
+          status=0
+          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" --limit 60 -- "$sample" > "$RUNNER_TEMP/aot.txt" || status=$?
+          cat "$RUNNER_TEMP/aot.txt"
+          grep -q "connected to daemon" "$RUNNER_TEMP/aot.txt"
+          test "$status" -le 1
 
   coverage:
     name: Coverage (every leg merged)
@@ -488,30 +364,7 @@ jobs:
           path: coverage
 
       - name: Merge
-        shell: pwsh
-        run: |
-          $reports = @(Get-ChildItem coverage -Recurse -Filter '*.cobertura.xml' | ForEach-Object FullName)
-          $totals = ./eng/merge-coverage.ps1 -Reports $reports -Output merged.cobertura.xml
-          [xml]$merged = Get-Content -Raw merged.cobertura.xml
-          $rows = foreach ($package in $merged.coverage.packages.package | Sort-Object name) {
-            "| $($package.name) | $(([double]$package.'line-rate').ToString('P1')) | $(([double]$package.'branch-rate').ToString('P1')) |"
-          }
-          @(
-            '### Coverage, every leg merged'
-            ''
-            '| Metric | Covered | Total | Rate |'
-            '| --- | ---: | ---: | ---: |'
-            "| Lines | $($totals.LinesCovered) | $($totals.LinesValid) | $($totals.Lines.ToString('P1')) |"
-            "| Branches | $($totals.BranchesCovered) | $($totals.BranchesValid) | $($totals.Branches.ToString('P1')) |"
-            ''
-            '<details><summary>Per assembly</summary>'
-            ''
-            '| Assembly | Lines | Branches |'
-            '| --- | ---: | ---: |'
-            $rows
-            ''
-            '</details>'
-          ) | Add-Content $env:GITHUB_STEP_SUMMARY
+        run: dotnet run eng/MergeCoverage.cs -- coverage merged.cobertura.xml "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -567,48 +420,25 @@ jobs:
           {
             echo "### Daemon skew: ${{ matrix.os }}"
             echo ""
-            echo "- pinned headers: \`$(tr -d '[:space:]' < generate/HEADER-VERSION)\`"
             echo "- daemon: \`$PW\`"
             echo "- session manager: \`$WP\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Tests tagged RequiresPipeWire168 skip themselves on an older daemon.
       - name: Graph tests against this daemon
         run: |
-          source build/session.sh
-          pwnet_session_start
-          pwnet_session_run dotnet test --solution PipeWire.NET.slnx --settings tests.runsettings -c Release             --filter "TestCategory=RequiresDaemon&TestCategory!=RequiresGpu&TestCategory!=RequiresGStreamer&TestCategory!=PenTest&TestCategory!=KillsTheDaemon"             --max-parallel-test-modules 1
-
-          if [ $PWNET_LAST_RC -eq 0 ]; then
-            echo "- result: passed" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "- result: **failed** (this job is non-gating)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          # A daemon that dies partway fails every remaining test with the same connect error, so
-          # the failure count says how far into the leg it got and nothing about interface skew.
-          # Saying so on the summary is the difference between a diagnosis and a wall of red.
-          if [ "${PWNET_SESSION_DIED:-0}" -eq 1 ]; then
-            echo "- **the daemon did not survive the leg**: failures after that point are all the" >> "$GITHUB_STEP_SUMMARY"
-            echo "  same dead session, not separate results" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          echo "- note: tests tagged \`RequiresPipeWire168\` self-skip below PipeWire 1.6.8" >> "$GITHUB_STEP_SUMMARY"
-          echo "  (racy destroy-during-create aborts older daemons, and a few behaviors changed;" >> "$GITHUB_STEP_SUMMARY"
-          echo "  unrelated to interface skew)" >> "$GITHUB_STEP_SUMMARY"
-
-          exit $PWNET_LAST_RC
-
-      - name: Session diagnostics
-        if: failure()
-        run: |
-          echo "::group::pipewire.log";    tail -300 "$RUNNER_TEMP/pipewire.log"    2>/dev/null || true; echo "::endgroup::"
-          echo "::group::wireplumber.log"; tail -300 "$RUNNER_TEMP/wireplumber.log" 2>/dev/null || true; echo "::endgroup::"
-          echo "::group::pw-dump"; pw-dump 2>&1 | head -400 || true; echo "::endgroup::"
-          echo "::group::wpctl status"; wpctl status 2>&1 || true; echo "::endgroup::"
+          dotnet build PipeWire.NET.slnx -c Release
+          status=0
+          dotnet run eng/Session.cs -- --logs "$RUNNER_TEMP" -- \
+            dotnet test --solution PipeWire.NET.slnx --no-build -c Release --max-parallel-test-modules 1 \
+            --filter "TestCategory=RequiresDaemon&TestCategory!=RequiresGpu&TestCategory!=RequiresGStreamer&TestCategory!=PenTest&TestCategory!=KillsTheDaemon" \
+            || status=$?
+          echo "- result: $([ $status -eq 0 ] && echo passed || echo "failed with $status, see the log")" >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   publish_nuget:
     name: Publish NuGet Packages
-    needs: [build_and_test, sdk10_build]
+    needs: [build_and_test, generated, sdk10_build]
     # Publishing runs only when a GitHub release is published, matching the other Agash packages.
     # Requires a NuGet.org trusted-publishing policy for this package.
     #

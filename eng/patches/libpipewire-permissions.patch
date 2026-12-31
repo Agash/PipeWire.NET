@@ -1,0 +1,58 @@
+diff --git a/src/pipewire/global.c b/src/pipewire/global.c
+index 1973f88..7fbf373 100644
+--- a/src/pipewire/global.c
++++ b/src/pipewire/global.c
+@@ -341,7 +341,8 @@ int pw_global_update_permissions(struct pw_global *global, struct pw_impl_client
+ 		uint32_t old_permissions, uint32_t new_permissions)
+ {
+ 	struct pw_context *context = global->context;
+-	struct pw_resource *resource, *t;
++	struct pw_resource *resource;
++	uint32_t global_id = global->id;
+ 	bool do_hide, do_show;
+ 
+ 	do_hide = PW_PERM_IS_R(old_permissions) && !PW_PERM_IS_R(new_permissions);
+@@ -373,14 +374,36 @@ int pw_global_update_permissions(struct pw_global *global, struct pw_impl_client
+ 		}
+ 	}
+ 
+-	spa_list_for_each_safe(resource, t, &global->resource_list, link) {
+-		if (resource->client != client)
+-			continue;
+-
+-		/* don't ever destroy the core resource */
+-		if (!PW_PERM_IS_R(new_permissions) && global->id != PW_ID_CORE)
++	/* don't ever destroy the core resource */
++	if (!PW_PERM_IS_R(new_permissions) && global_id != PW_ID_CORE) {
++		/* A destroy runs hooks that can destroy other resources of this client, and
++		 * this global with them (an object the client exported goes when its resource
++		 * does, and pw_global_destroy frees it). So nothing reached through the list
++		 * or the global is used after the first destroy: the client's resource ids
++		 * are collected first, and each is looked up again before it goes. */
++		struct pw_array ids;
++		uint32_t *id;
++
++		pw_array_init(&ids, 16 * sizeof(uint32_t));
++		spa_list_for_each(resource, &global->resource_list, link) {
++			if (resource->client != client)
++				continue;
++			if ((id = pw_array_add(&ids, sizeof(uint32_t))) != NULL)
++				*id = resource->id;
++		}
++		pw_array_for_each(id, &ids) {
++			resource = pw_impl_client_find_resource(client, *id);
++			if (resource == NULL || resource->destroyed ||
++			    resource->global == NULL || resource->global->id != global_id)
++				continue;
+ 			pw_resource_destroy(resource);
+-		else
++		}
++		pw_array_clear(&ids);
++		return 0;
++	}
++
++	spa_list_for_each(resource, &global->resource_list, link) {
++		if (resource->client == client)
+ 			resource->permissions = new_permissions;
+ 	}
+ 	return 0;

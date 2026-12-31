@@ -1,0 +1,123 @@
+From 043042f21d0cbc087a93c3da8cd91a95bbb22176 Mon Sep 17 00:00:00 2001
+From: Agash <agash.thamotharampillai@gmail.com>
+Date: Wed, 16 Sep 2026 07:23:08 +0200
+Subject: [PATCH] module-metadata: do not lose live changes during a bind
+
+While a bind to a metadata object is pending, metadata_property forwards
+an event only to the binding resource. Any change the implementation
+sends in that window is therefore dropped for every client already
+listening, permanently: nothing resends it, and a clear is lost the same
+way.
+
+The window is not rare. It is open from the moment a client binds until
+the exporter's pong comes back, so an exporter that sets a property at
+the same time as an unrelated client binds silently fails to inform the
+clients that were already there.
+
+The filter exists to keep one binder's replay from reaching everyone, so
+tell a replay from a live change rather than assuming everything in the
+window is a replay. Ping before requesting the replay as well as after:
+the exporter answers in order, so its events before the first pong are
+live changes it had already made, and only those between the two pongs
+are the replay. Live changes then go to every binder as they should, and
+a binder still waiting for its replay receives the replay's newer state
+afterwards anyway.
+---
+ src/modules/module-metadata/metadata.c | 40 +++++++++++++++++++++-----
+ 1 file changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/src/modules/module-metadata/metadata.c b/src/modules/module-metadata/metadata.c
+index 39f07beda..d4c1c5d8e 100644
+--- a/src/modules/module-metadata/metadata.c
++++ b/src/modules/module-metadata/metadata.c
+@@ -20,6 +20,7 @@ struct impl {
+ 	struct pw_resource *resource;
+ 	struct spa_hook resource_listener;
+ 	int pending;
++	int replaying;
+ };
+ 
+ struct resource_data {
+@@ -30,7 +31,9 @@ struct resource_data {
+ 	struct spa_hook object_listener;
+ 	struct spa_hook metadata_listener;
+ 	struct spa_hook impl_resource_listener;
++	int sync_seq;
+ 	int pong_seq;
++	unsigned int replaying:1;
+ };
+ 
+ #define pw_metadata_resource(r,m,v,...)      \
+@@ -50,7 +53,12 @@ static int metadata_property(void *data,
+ 	struct pw_impl_client *client = pw_resource_get_client(resource);
+ 	struct impl *impl = d->impl;
+ 
+-	if (impl->pending == 0 || d->pong_seq != 0) {
++	/* While a binder is being sent the exporter's replay - between its two pongs, see
++	 * global_bind - the events are that replay, and only binders in that state take them.
++	 * Otherwise they are live changes and go to every binder: an established one would
++	 * lose them for good, a clear included, and one still waiting for its replay gets the
++	 * replay's newer state after them anyway. */
++	if (impl->replaying == 0 || d->replaying) {
+ 		int res = pw_impl_client_check_permissions(client, subject, PW_PERM_R);
+ 		if (res >= 0 ||
+ 		    (res == -ENOENT && key == NULL && type == NULL && value == NULL))
+@@ -104,6 +112,11 @@ static const struct pw_metadata_methods metadata_methods = {
+ 
+ static void remove_pending(struct resource_data *d)
+ {
++	d->sync_seq = 0;
++	if (d->replaying) {
++		d->replaying = false;
++		d->impl->replaying--;
++	}
+ 	if (d->pong_seq != 0) {
+ 		pw_impl_client_set_busy(pw_resource_get_client(d->resource), false);
+ 		d->pong_seq = 0;
+@@ -137,7 +150,13 @@ static void impl_resource_destroy(void *data)
+ static void impl_resource_pong(void *data, int seq)
+ {
+ 	struct resource_data *d = data;
+-	if (d->pong_seq == seq)
++	if (d->sync_seq != 0 && d->sync_seq == seq) {
++		/* Everything the exporter sent before it read the ADD_LISTENER has arrived;
++		 * what follows, up to the second pong, is the replay for this binder. */
++		d->sync_seq = 0;
++		d->replaying = true;
++		d->impl->replaying++;
++	} else if (d->pong_seq == seq)
+ 		remove_pending(d);
+ }
+ 
+@@ -177,16 +196,23 @@ global_bind(void *object, struct pw_impl_client *client, uint32_t permissions,
+ 
+ 	pw_impl_client_set_busy(client, true);
+ 
++	pw_resource_add_listener(impl->resource,
++			&data->impl_resource_listener,
++			&impl_resource_events, data);
++
++	/* A ping ahead of the replay request as well as after it. The exporter answers in
++	 * order, so its events before the first pong are live changes it made before it saw
++	 * the request, and only those between the two pongs are the replay. Without the
++	 * first, a live change in flight when a client binds is taken for replay and never
++	 * reaches the binders already established. */
++	data->sync_seq = pw_resource_ping(impl->resource, 0);
++
+ 	/* implementation events -> resource */
+ 	pw_metadata_add_listener(impl->metadata,
+ 			&data->metadata_listener,
+ 			&metadata_events, data);
+ 
+-	pw_resource_add_listener(impl->resource,
+-			&data->impl_resource_listener,
+-			&impl_resource_events, data);
+-
+-	data->pong_seq = pw_resource_ping(impl->resource, data->pong_seq);
++	data->pong_seq = pw_resource_ping(impl->resource, 0);
+ 	impl->pending++;
+ 
+ 	return 0;
+-- 
+2.55.0.windows.3
+
